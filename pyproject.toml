@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slm-agentic-training-pipeline"
+version = "0.0.0"
+description = "Agentic SLM orchestrator pipeline (grounded SDG -> verified traces -> SFT -> GRPO)"
+requires-python = ">=3.10"
+
+# Intentionally NO dependencies here: the container images pin the full
+# torch / transformers / vllm / verl stack. Install with `pip install -e . --no-deps`
+# so this editable package never touches that pinned stack. Imports also work at
+# runtime via PYTHONPATH=/app (baked into the sdg/training images + set in compose).
+
+[tool.setuptools]
+# Importable stage packages (flat layout). serving/ops/tools are script dirs (run by path), not packages.
+packages = ["data_pipeline", "training_pipeline", "evaluation", "sdg_pipeline"]
+
+[tool.pytest.ini_options]
+# `pytest` from the repo root — the tests import the stage packages, so the root goes on sys.path (the
+# same PYTHONPATH=. the scripts use). The verifier suite needs the tau2 venv + the generated db_bahn
+# fixtures (tests/conftest.py skips with the regenerate command otherwise); the collator test needs torch.
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,305 @@
+# =============================================================================
+# docker-compose.yml – Agentic SLM Training Pipeline
+# =============================================================================
+# Services:
+#   sdg        – public-dataset acquisition (CPU)
+#   training   – LoRA-SFT finetuning + converters (GPU)
+#   grpo       – Stage-2 verl stack (GPU; DORMANT until the agentic re-wire)
+#   vllm       – local vLLM server: teacher for SDG, merged student for eval (GPU)
+#   mlflow     – optional UI (port 5000) over the shared file-store ../mlruns
+#
+# Usage (agentic pipeline):
+#   docker compose run --rm sdg python data_pipeline/prepare_agentic_data.py --config config/pipeline_config.yaml
+#   docker compose run --rm training python3 training_pipeline/train_traj.py --config config/pipeline_config.yaml
+#   bash ops/teacher_bakeoff.sh          # teacher bake-off (serves candidates via the vllm service)
+#   bash ops/gen_traces.sh               # serve winner -> rollout -> format (the db_bahn leg)
+#   bash ops/traj_sft_pipeline.sh        # before-eval -> traj_sft -> merge -> after-eval
+#
+# Optional teacher model (local vLLM):
+#   docker compose --profile vllm up -d vllm
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # SDG Service – Synthetic data generation (no GPU needed)
+  # ---------------------------------------------------------------------------
+  sdg:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.sdg
+    image: text2sql-sdg:latest
+    container_name: text2sql_sdg
+
+    volumes:
+      # Project code (live mount for development – remove for production)
+      - ..:/app
+      # Data directories (read-write, persist between runs)
+      - ../data:/app/data
+      - ../logs:/app/logs
+      # HuggingFace model cache (shared with training service)
+      - ../data/hf_cache:/data/hf_cache
+
+    environment:
+      - PYTHONUNBUFFERED=1
+      - HF_HOME=/data/hf_cache
+      - HF_TOKEN=${HF_TOKEN}
+      - PYTHONPATH=/app
+      # API keys can also be passed as env vars (alternative to config file)
+      # - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      # - OPENAI_API_KEY=${OPENAI_API_KEY}
+
+    # No deploy section as teacher called via API
+
+  # ---------------------------------------------------------------------------
+  # Training Service – Training Hub LoRA/SFT (GPU required)
+  # ---------------------------------------------------------------------------
+  training:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.training
+    image: text2sql-training:latest
+    container_name: text2sql_training
+
+    volumes:
+      - ..:/app
+      - ../data:/app/data
+      - ../logs:/app/logs
+      - ../mlruns:/app/mlruns
+      - ../data/hf_cache:/data/hf_cache
+
+    environment:
+      - PYTHONUNBUFFERED=1
+      - HF_HOME=/data/hf_cache
+      - HF_TOKEN=${HF_TOKEN}
+      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+      - PYTHONPATH=/app
+      # TensorBoard logs
+      - TENSORBOARD_LOGDIR=/app/logs/tensorboard
+      # MLflow: same store as the eval + GRPO runs (mounted ../mlruns -> /app/mlruns above)
+      - MLFLOW_TRACKING_URI=file:///app/mlruns
+      - MLFLOW_EXPERIMENT_NAME=db_bahn_traj_sft
+      - MLFLOW_ALLOW_FILE_STORE=true          # mlflow>=3.14 gates the plain file backend behind this
+
+    # GPU access for training
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all    # Use all available GPUs (GB10 has 1)
+              capabilities: [gpu]
+
+    # Increase shared memory for DataLoader workers
+    shm_size: '16gb'
+
+  # ---------------------------------------------------------------------------
+  # GRPO Service – verl (LoRA, async server-mode) on GB10/sm_121.
+  # Stage 2 runs the db_bahn tool-agent loop with trajectory_reward as the reward;
+  # launcher + all load-bearing flags: ops/grpo_smoke.sh.
+  # image text2sql-grpo:verl = the validated verl+vLLM-0.23-nightly+torch-2.11 stack
+  #   (frozen via `docker commit grpo_gate text2sql-grpo:verl`; Dockerfile.grpo is the
+  #    from-scratch reproducible fallback — nightly vLLM rolls, so prefer the committed image).
+  # Run (GPU): docker compose --profile grpo run --rm grpo <runner.py> …
+  # (entrypoint is python3, so pass the script path directly — NOT `python3 ...`.)
+  # ---------------------------------------------------------------------------
+  grpo:
+    image: ${GRPO_IMAGE:-text2sql-grpo:verl}   # agentic Stage-2: GRPO_IMAGE=agentic-grpo:verl (= this stack + tau2, docker/Dockerfile.grpo-agentic)
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.grpo
+    container_name: text2sql_grpo
+    profiles: ["grpo"]            # only with: docker compose --profile grpo ...
+    # NGC entrypoint, then python3 (the committed image's own entrypoint/CMD are grpo_gate's keep-alive probe).
+    # The NGC entrypoint re-runs the CUDA forward-compat check (/etc/shinit_v2) for the HOST's driver. The image
+    # was committed with the compat symlink of its June host (driver 580.95.05) frozen in; started straight into
+    # python3, every container loaded that old libcuda and failed with CUDA error 803 once the host got driver
+    # 580.173 (2026-09-10). Through the entrypoint the check runs per container and the host's libcuda loads.
+    entrypoint: ["/opt/nvidia/nvidia_entrypoint.sh", "python3"]
+
+    volumes:
+      - ..:/app                   # repo: runner imports the reward fn, reads config
+      - ../data:/app/data
+      - ../mlruns:/app/mlruns     # MLflow store shared with the SFT/eval runs
+      - ../data/hf_cache:/data/hf_cache
+
+    environment:
+      - PYTHONUNBUFFERED=1
+      - HF_HOME=/data/hf_cache
+      - HF_TOKEN=${HF_TOKEN}
+      - MLFLOW_TRACKING_URI=file:///app/mlruns   # land beside the SFT runs
+      - PYTHONPATH=/app                          # frozen grpo image has no PYTHONPATH baked; reward import needs it
+      - RAY_memory_monitor_refresh_ms=0          # Ray OOM-killer false-positives on unified memory
+      - HYDRA_FULL_ERROR=1
+      - VLLM_USE_FLASHINFER_SAMPLER=0            # GB10 sm_121 FlashInfer top-k/top-p sampler race (vLLM #43885) -> PyTorch-native sampler. THE GB10 rollout-wedge fix (enforce_eager was a red herring; cudagraph stays ON). Container-level so it reaches verl's colocated Ray rollout worker (verified via /proc/<worker>/environ) + survives supervisor resume.
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    shm_size: '16gb'
+
+  # ---------------------------------------------------------------------------
+  # Optional: Local vLLM Teacher Model
+  # ---------------------------------------------------------------------------
+  # Use this if you want to run the teacher model locally (no API costs).
+  # The GB10's 128GB VRAM can run Qwen2.5-72B-Instruct in fp8/int4.
+  # Start with: docker compose up -d vllm
+  # Then set teacher.backend: vllm_local in config.
+  # ---------------------------------------------------------------------------
+  vllm:
+    # Pinned to v0.21.0 by DIGEST (the local tag `0.21.0` is a hand-made retag; Docker Hub calls it
+    # `v0.21.0`). Until 2026-11-06 this was an unpinned `:latest`, which became v0.30.0 on 2026-09-23.
+    # The pin keeps the measuring instrument fixed. v0.30 enforces valid tool calls under tool_choice=auto
+    # only when a tool carries "strict": true (tau2 never sets it; opt-in via TAU2_STRICT_TOOLS=1 in
+    # ops/eval_tau2.sh, see docs/tau2-benchmark.md). Another version only on purpose via VLLM_IMAGE; the
+    # eval scripts record the served version (evaluation/serve_info.py).
+    image: ${VLLM_IMAGE:-vllm/vllm-openai@sha256:a230095847e93bd4df9888b33dab956fa9504537b828a23657d2b26fed57b5c9}
+    container_name: text2sql_vllm_teacher
+    profiles: ["vllm"]   # Only starts with: docker compose --profile vllm up
+
+    volumes:
+      - ../data/hf_cache:/data/hf_cache
+      # serve locally-merged checkpoints (e.g. the merged SFT student) for eval
+      # rollouts. VLLM_MODEL points into /app/data.
+      - ../data:/app/data
+
+    environment:
+      - HF_HOME=/data/hf_cache
+      - HF_TOKEN=${HF_TOKEN}
+      - VLLM_WORKER_MULTIPROC_METHOD=spawn
+      # gpt-oss (Harmony) loads its tiktoken vocab at the first request; the download fails inside the container
+      # -> pre-placed files (o200k_base / cl100k_base .tiktoken) in the mounted HF cache. Other models ignore it.
+      - TIKTOKEN_ENCODINGS_BASE=${TIKTOKEN_ENCODINGS_BASE:-/data/hf_cache/tiktoken_encodings}
+      # RLVR-GRPO pilot: allow runtime LoRA load/unload (3a hot-swap weight-sync spike)
+      - VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
+      # GB10 sm_121 FlashInfer top-k/top-p sampler race (vLLM #43885): PyTorch-native sampler so
+      # SDG / eval rollouts don't wedge (~96% util / ~13 W / throughput->0) under sustained
+      # top_k/top_p sampling. THE fix (not enforce_eager). Drop once the image ships #44405 / flashinfer#3615.
+      - VLLM_USE_FLASHINFER_SAMPLER=0
+
+    command: >
+      --model ${VLLM_MODEL:-Qwen/Qwen3-4B}
+      --dtype bfloat16
+      --max-model-len ${VLLM_MAX_MODEL_LEN:-16384}
+      --gpu-memory-utilization ${VLLM_GPU_UTIL:-0.85}
+      --served-model-name ${VLLM_MODEL:-Qwen/Qwen3-4B}
+      ${VLLM_EXTRA_ARGS:-}
+      --host 0.0.0.0
+      --port 8000
+
+    ports:
+      - "8000:8000"
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    shm_size: '16gb'
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s   # vLLM takes a while to load
+
+  # ---------------------------------------------------------------------------
+  # Second vLLM instance (port 8001): tau2-bench user-simulator / NL-judge model.
+  # tau2 needs agent AND user LLM live in the SAME episode (dual control), which
+  # the single `vllm` service cannot provide (fixed port 8000, torn down by every
+  # ops script). Separate service so BFCL/heldout/SDG serving stays untouched.
+  # GPU budget: both instances see the whole GB10 card -> VLLM_GPU_UTIL (agent)
+  # + VLLM_USER_GPU_UTIL must stay <= ~0.85 total (the validated single-model
+  # ceiling). Defaults here assume 35B-A3B sim + 4B agent.
+  # ---------------------------------------------------------------------------
+  vllm-user:
+    # Same v0.21.0 digest pin as the `vllm` service, but its OWN variable: the user simulator is part
+    # of the measuring instrument, so VLLM_IMAGE (agent) can change without moving the simulator.
+    image: ${VLLM_USER_IMAGE:-vllm/vllm-openai@sha256:a230095847e93bd4df9888b33dab956fa9504537b828a23657d2b26fed57b5c9}
+    container_name: text2sql_vllm_user
+    profiles: ["vllm-user"]
+
+    volumes:
+      - ../data/hf_cache:/data/hf_cache
+      - ../data:/app/data
+
+    environment:
+      - HF_HOME=/data/hf_cache
+      - HF_TOKEN=${HF_TOKEN}
+      - VLLM_WORKER_MULTIPROC_METHOD=spawn
+      # same GB10 sm_121 FlashInfer sampler race as on the vllm service (vLLM #43885)
+      - VLLM_USE_FLASHINFER_SAMPLER=0
+
+    command: >
+      --model ${VLLM_USER_MODEL:-Qwen/Qwen3.6-35B-A3B}
+      --dtype bfloat16
+      --max-model-len ${VLLM_USER_MAX_MODEL_LEN:-20480}
+      --gpu-memory-utilization ${VLLM_USER_GPU_UTIL:-0.64}
+      --served-model-name ${VLLM_USER_MODEL:-Qwen/Qwen3.6-35B-A3B}
+      ${VLLM_USER_EXTRA_ARGS:-}
+      --host 0.0.0.0
+      --port 8001
+
+    ports:
+      - "8001:8001"
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    shm_size: '16gb'
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s   # 35B weights take longer to load than the 4B agent
+
+  # ---------------------------------------------------------------------------
+  # Optional: MLflow Tracking UI
+  # ---------------------------------------------------------------------------
+  # View training runs at http://localhost:5000
+  # Start with: docker compose --profile mlflow up -d mlflow
+  # ---------------------------------------------------------------------------
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:latest
+    container_name: text2sql_mlflow
+    profiles: ["mlflow"]
+
+    environment:
+      - MLFLOW_ALLOW_FILE_STORE=true          # mlflow>=3.14 gates the plain file backend behind this
+
+    command: >
+      mlflow ui
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri file:///mlruns
+
+    ports:
+      - "5000:5000"
+
+    volumes:
+      - ../mlruns:/mlruns
+
+# ---------------------------------------------------------------------------
+# HF model cache: every service binds the repo-local, gitignored ../data/hf_cache
+# to /data/hf_cache (= HF_HOME inside the containers); ops/eval_bfcl.sh and
+# ops/eval_tau2.sh default the host HF_HOME to the same directory. It replaced a
+# machine-wide host cache that other workloads on this box share and prune.
+# Create it as your user before the first container start (the eval scripts do)
+# — otherwise Docker creates it root-owned.
+# ---------------------------------------------------------------------------

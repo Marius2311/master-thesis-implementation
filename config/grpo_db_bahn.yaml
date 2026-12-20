@@ -1,0 +1,117 @@
+# =============================================================================
+# Stage-2 GRPO on db_bahn — configuration for the frozen verl 0.8.0 stack.
+#
+# `base` holds the defaults of a real run; a profile overrides only what differs. A profile is a
+# configuration VARIANT, not a run: the run name is given on the command line (or `run_default`
+# for the smokes) and every run keeps its resolved configuration in runs/<run>/resolved_config.json.
+# training_pipeline/grpo_config.py renders a profile into the verl Hydra flags, ops/grpo_run.sh runs it,
+# training_pipeline/grpo_preflight.py gates it.
+#
+#   bash ops/grpo_run.sh smoke [<run-name>]          # 2 steps, dynamic sampler, 24-task validation
+#   bash ops/grpo_run.sh smoke_static                # 1 step, static sampler
+#   bash ops/grpo_run.sh default <run-name>          # a real run; same command again = resume
+#
+# The smokes inherit the whole base recipe (KL, scheduler, log-prob mismatch, loss) and only shrink it.
+#
+# Paths are CONTAINER paths (repo mounted at /app, data at /app/data — docker/docker-compose.yml).
+# =============================================================================
+
+image: agentic-grpo:verl          # frozen verl 0.8.0 + vLLM cu130 nightly + tau2 (docker/Dockerfile.grpo-agentic)
+
+paths:
+  init_model: /app/data/final/checkpoints/db_bahn_traj_merged_qwen3-4b/ep3   # merged SFT checkpoint = RL basis
+  init_fingerprint: 521cd9dd8b805ceb     # sha256_16(config.json + safetensors index + generation_config) of init_model
+  init_weights_fingerprint: 2f5737417bcebc72   # sha256_16 over the *.safetensors bytes (the config hash above is
+                                               #   the same for every 4B merge; this one tells ep3 from a GRPO merge)
+  pool_dir: /app/data/final/grpo/db_bahn_pool/corridor_ep3_k8_20260902      # build_grpo_pool.py output
+  corridor_file: /app/data/generated/eval/rl_corridor_ep3_corridor_k8.json  # pool_manifest.corridor_sha256_16 must match
+  runs_root: /app/data/final/grpo/runs        # <run>/{resolved_config.json, ledger, sampler, rollout_dump, val_dump}
+  ckpt_root: /app/data/final/grpo/verl_ckpt   # verl checkpoints: <run>/global_step_N/
+  tool_config: /app/training_pipeline/grpo_tool_config.yaml
+  reward_fn: /app/evaluation/grpo_reward.py
+  dataset_cls: /app/training_pipeline/grpo_dataset.py
+
+base:
+  pool:                            # -> +data.grpo_* (read by CorridorDataset)
+    sampling: dynamic              # dynamic = ledger-driven weights | static = corridor weights frozen
+    epoch_size: 128                # draws per epoch = 8 steps x 16 prompts
+    eps: 0.005                     # weight floor (saturated tasks still get probed occasionally)
+    mix: 0.7                       # own rate : template rate = 7:3 in the smoothed success rate (siblings of a wobbly
+                                   #   template still get probed, siblings of a mastered one fall to eps)
+    max_wait: 2                    # aging: a failed task not drawn for 2 epochs is forced in the next one
+    seed: 42
+    val_file: val.parquet          # full heldout
+  train:
+    prompts_per_step: 16           # data.train_batch_size; optimizer updates per step = prompts_per_step / mini_batch
+    mini_batch: 8                  # actor.ppo_mini_batch_size in prompts (verl multiplies by n) -> 2 updates per step;
+                                   #   the PPO clip (0.2) covers the slightly off-policy second half
+    n: 8                           # rollouts per prompt = the GRPO group
+    lr: 2.0e-5                     # LoRA adapters need ~10x the lr of full fine-tuning (verl default 1e-6):
+                                   #   Adam moves every weight by ~lr per update, whatever the gradient size
+    warmup_steps: 4                # actor.optim.lr_warmup_steps: linear warmup (verl counts from 0: step 1 trains at lr 0)
+    lr_schedule: cosine            # actor.optim.lr_scheduler_type: after the warmup the lr decays along a half cosine to
+    min_lr_ratio: 0.1              #   min_lr_ratio x lr at total_training_steps — late steps move the policy less
+    lora_rank: 16
+    lora_alpha: 32
+    micro_bs: 1                    # actor.ppo_micro_batch_size_per_gpu; without remove_padding (sm_121) larger
+    logprob_micro_bs: 1            #   micro-batches only pad to the longest sequence -> slower and more memory
+    total_epochs: 15               # upper bound for verl's dataloader; total_training_steps ends the run earlier
+    total_training_steps: 40       # fixed horizon = the cosine's end (null = epochs x steps/epoch); a multiple of save_freq
+    save_freq: 8                   # one checkpoint per epoch, aligned with test_freq
+    test_freq: 8
+    val_before_train: true         # step-0 validation = baseline of the run and end-to-end gate of the reward path
+    kl: true                       # KL anchor in the loss (low_var_kl); the reference is the actor with the LoRA switched
+    kl_coef: 0.01                  #   off = the init model, so the anchor costs one extra forward pass, no second model
+    conf_weight:                   # confidence weighting of negative-advantage tokens (training_pipeline/grpo_conf_loss.py)
+      enabled: false               #   switched on only by the diagnosis (evaluation/conf_diagnosis.py decide)
+      tau: null                    #   in a rollout with advantage < 0, tokens the policy sampled with p > tau ...
+      factor: 0.2                  #   ... get factor x the gradient; all other tokens keep weight 1
+  rollout:
+    temperature: 1.0               # RL sampling (the corridor measurement uses the same); NO repetition_penalty
+    top_p: 0.95
+    top_k: 20
+    calculate_log_probs: true      # vLLM returns the sampling log-probs -> training/rollout_probs_diff_* (rollout vs actor)
+    logprobs_mode: raw_logprobs    #   raw = full softmax like the actor (verl's default processed_logprobs is renormalised
+                                   #   after top-k/top-p and therefore biased upwards)
+    gpu_memory_utilization: 0.30   # share of the unified memory reserved by the rollout vLLM (weights + KV pool)
+    max_num_seqs: 48
+    max_num_batched_tokens: 8192
+    prompt_len: 6144               # policy + working rules + template tools section + ticket (preflight gate)
+    response_len: 8192             # whole episode incl. tool results
+    max_assistant_turns: 15        # same cap as the heldout eval
+    max_user_turns: 15             # tool-result turns count as user turns in verl's loop
+    max_parallel_calls: 10         # verl's default 1 silently drops parallel tool calls
+    max_tool_response_length: 4000 # = rollout.py MAX_TOOL_CONTENT
+  val:                             # actor_rollout_ref.rollout.val_kwargs — verl's default is greedy, n=1
+    n: 8                           # -> mean@8 and (bootstrap) worst@8; exact pass^8 from the val dumps (= heldout eval K)
+    batch_size: 16                 # tasks per validation batch (x n = 128 live episodes): every live episode holds its own
+                                   #   tau2 env in host RAM, so the whole heldout at once exhausts the memory
+    temperature: 0.6               # eval recipe
+    top_p: 0.95
+    top_k: 20
+  stop:                            # evaluated by training_pipeline/grpo_metrics.py (verl has no early stop) — advisory
+    patience_validations: 3        # stop when the best heldout pass^8 lies >= 3 validations back
+    min_informative_share: 0.20    # stop when < 20 % of an epoch's groups carry gradient
+    entropy_factor: 2.0            # divergence alarm: actor/entropy > factor x its epoch-0 mean (from epoch 1 on) ...
+    clip_ratio_max: 0.05           #   ... or response_length/clip_ratio > this (from step 1 on) ...
+    consecutive: 2                 #   ... in this many consecutive steps; the run continues, but checkpoints from the
+                                   #   first of those steps on are excluded from --select
+  memory:                          # preflight budget: gmu*total + actor + overhead < limit
+    total_gb: 128
+    actor_gb: 31                   # FSDP actor peak (weights + LoRA + optimizer + activations)
+    overhead_gb: 12                # Ray, agent-loop workers, tau2 envs, dataloader (0 workers)
+    limit_gb: 110
+  mlflow:
+    project: db_bahn_grpo          # MLflow experiment; the MLflow run name = the run
+
+profiles:
+  default: {}                      # = base; run name required on the command line
+  smoke:                           # dynamic sampler, 2 steps, tiny validation
+    run_default: grpo_smoke
+    pool: {val_file: smoke_val.parquet, epoch_size: 32}
+    train: {prompts_per_step: 8, mini_batch: 4, n: 4, total_training_steps: 2, save_freq: 1, test_freq: 1}
+  smoke_static:                    # static sampler, 1 step, micro-batch 2 (memory/speed probe)
+    run_default: grpo_smoke_static
+    pool: {sampling: static, val_file: smoke_val.parquet, epoch_size: 32}
+    train: {prompts_per_step: 8, n: 4, total_training_steps: 1, save_freq: 1, test_freq: 1,
+            micro_bs: 2, logprob_micro_bs: 2, val_before_train: false}
