@@ -122,21 +122,21 @@ def _selftest():
     tok = AutoTokenizer.from_pretrained(STUDENT_MODEL_DEFAULT, trust_remote_code=True)
     msgs = [
         {"role": "system", "content": "SYS"},
-        {"role": "user", "content": "Wo ist ICE 7?"},
-        {"role": "assistant", "content": "<plan>Standort prüfen.</plan>",
+        {"role": "user", "content": "Where is ICE 7?"},
+        {"role": "assistant", "content": "<plan>Check the position.</plan>",
          "tool_calls": [{"id": "c00000001", "type": "function",
-                         "function": {"name": "zugstandort", "arguments": {"zugnummer": "ICE 7"}}}]},
-        {"role": "tool", "tool_call_id": "c00000001", "content": '{"lat": 50.1, "naechster_halt": "Kassel"}'},
-        {"role": "assistant", "content": "ICE 7 ist kurz vor Kassel."},
+                         "function": {"name": "get_train_position", "arguments": {"train_number": "ICE 7"}}}]},
+        {"role": "tool", "tool_call_id": "c00000001", "content": '{"lat": 50.1, "next_stop": "Kassel"}'},
+        {"role": "assistant", "content": "ICE 7 is shortly before Kassel."},
     ]
     ids, labels = build_masked_labels(tok, msgs)
     trained = tok.decode([i for i, l in zip(ids, labels) if l != -100])
     masked = tok.decode([i for i, l in zip(ids, labels) if l == -100])
-    assert "zugstandort" in trained, "tool_call must be trained"
-    assert "kurz vor Kassel" in trained, "final answer must be trained"
-    assert "Standort prüfen" in trained, "<plan> must be trained"
-    assert "Wo ist ICE 7" in masked and "Wo ist ICE 7" not in trained, "user must be masked"
-    assert "naechster_halt" in masked and "naechster_halt" not in trained, "tool observation must be masked"
+    assert "get_train_position" in trained, "tool_call must be trained"
+    assert "shortly before Kassel" in trained, "final answer must be trained"
+    assert "Check the position" in trained, "<plan> must be trained"
+    assert "Where is ICE 7" in masked and "Where is ICE 7" not in trained, "user must be masked"
+    assert "next_stop" in masked and "next_stop" not in trained, "tool observation must be masked"
     assert "SYS" in masked, "system must be masked"
     frac = sum(1 for l in labels if l != -100) / len(labels)
 

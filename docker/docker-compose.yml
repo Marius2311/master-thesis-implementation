@@ -131,7 +131,7 @@ services:
       - PYTHONPATH=/app                          # frozen grpo image has no PYTHONPATH baked; reward import needs it
       - RAY_memory_monitor_refresh_ms=0          # Ray OOM-killer false-positives on unified memory
       - HYDRA_FULL_ERROR=1
-      - VLLM_USE_FLASHINFER_SAMPLER=0            # GB10 sm_121 FlashInfer top-k/top-p sampler race (vLLM #43885) -> PyTorch-native sampler. THE GB10 rollout-wedge fix (enforce_eager was a red herring; cudagraph stays ON). Container-level so it reaches verl's colocated Ray rollout worker (verified via /proc/<worker>/environ) + survives supervisor resume.
+      - VLLM_USE_FLASHINFER_SAMPLER=${HW_VLLM_USE_FLASHINFER_SAMPLER:?source ops/lib/hw_profile.sh first}   # hardware profile (vllm.flashinfer_sampler); gb10: 0 = the sm_121 sampler-race fix (vLLM #43885)
 
     deploy:
       resources:
@@ -177,10 +177,9 @@ services:
       - TIKTOKEN_ENCODINGS_BASE=${TIKTOKEN_ENCODINGS_BASE:-/data/hf_cache/tiktoken_encodings}
       # RLVR-GRPO pilot: allow runtime LoRA load/unload (3a hot-swap weight-sync spike)
       - VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
-      # GB10 sm_121 FlashInfer top-k/top-p sampler race (vLLM #43885): PyTorch-native sampler so
-      # SDG / eval rollouts don't wedge (~96% util / ~13 W / throughput->0) under sustained
-      # top_k/top_p sampling. THE fix (not enforce_eager). Drop once the image ships #44405 / flashinfer#3615.
-      - VLLM_USE_FLASHINFER_SAMPLER=0
+      # from the hardware profile (vllm.flashinfer_sampler). gb10 = 0: the sm_121 FlashInfer top-k/top-p
+      # sampler race (vLLM #43885) wedged SDG/eval rollouts; the PyTorch-native sampler is the fix there.
+      - VLLM_USE_FLASHINFER_SAMPLER=${HW_VLLM_USE_FLASHINFER_SAMPLER:?source ops/lib/hw_profile.sh first}
 
     command: >
       --model ${VLLM_MODEL:-Qwen/Qwen3-4B}
@@ -236,8 +235,8 @@ services:
       - HF_HOME=/data/hf_cache
       - HF_TOKEN=${HF_TOKEN}
       - VLLM_WORKER_MULTIPROC_METHOD=spawn
-      # same GB10 sm_121 FlashInfer sampler race as on the vllm service (vLLM #43885)
-      - VLLM_USE_FLASHINFER_SAMPLER=0
+      # from the hardware profile, as on the vllm service
+      - VLLM_USE_FLASHINFER_SAMPLER=${HW_VLLM_USE_FLASHINFER_SAMPLER:?source ops/lib/hw_profile.sh first}
 
     command: >
       --model ${VLLM_USER_MODEL:-Qwen/Qwen3.6-35B-A3B}

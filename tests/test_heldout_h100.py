@@ -271,14 +271,14 @@ def test_native_system_prompt_and_markup_detector():
     pytest.importorskip("tau2")
     import sdg_pipeline.db_bahn.rollout as ro
     nat = ro.SYSTEM_TEMPLATE_NATIVE
-    assert nat.startswith("{policy}\n\n## Arbeitsweise") and "<tool_call>" not in nat and "{tools_block}" not in nat
-    assert nat.endswith(ro.SYSTEM_TEMPLATE[ro.SYSTEM_TEMPLATE.index("- Nach jedem Werkzeug-Ergebnis"):])
+    assert nat.startswith("{policy}\n\n## Way of working") and "<tool_call>" not in nat and "{tools_block}" not in nat
+    assert nat.endswith(ro.SYSTEM_TEMPLATE[ro.SYSTEM_TEMPLATE.index("- After every tool result"):])
     for leak in ("<|tool_call>call:f{a:1}<tool_call|>",                       # Gemma 4
                  '<atem:function_calls>\n<atem:invoke name="f">',               # Muse (ATEM)
                  'to=functions.f <|constrain|>json{"a": 1}',                   # gpt-oss (Harmony)
                  '<tool_call>{"name": "f", "argume'):                          # abgerissenes Hermes-JSON
         assert ro.TOOL_MARKUP_RE.search(leak), leak
-    assert not ro.TOOL_MARKUP_RE.search("Der ICE 123 fährt um 10:15 ab.")
+    assert not ro.TOOL_MARKUP_RE.search("ICE 123 departs at 10:15.")
 
 
 def _scripted(*turns):
@@ -293,7 +293,7 @@ def test_native_rollout_uses_native_prompt_and_flags_format_errors(tasks, keys):
     nat = run_rollout(tasks[tid], keys[tid], _scripted(leak), 5, 60.0, native=True)
     assert nat["finish_reason"] == "tool_format_error"
     sys_nat = nat["messages"][0]["content"]
-    assert "<tools>" not in sys_nat and "Funktionsaufruf-Schnittstelle" in sys_nat
+    assert "<tools>" not in sys_nat and "function-calling interface" in sys_nat
     old = run_rollout(tasks[tid], keys[tid], _scripted(leak), 5, 60.0)        # Prompt-Modus: Verhalten wie bisher
     assert old["finish_reason"] == "final_answer" and "<tools>" in old["messages"][0]["content"]
 

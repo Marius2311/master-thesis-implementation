@@ -15,6 +15,7 @@
 # CI runs the same tests from requirements/tau2.lock.txt (.github/workflows/tests.yml).
 set -uo pipefail   # KEIN -e: both stages must run; the exit code is their sum
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 TAU2PY=${TAU2PY:-.venv-tau2/bin/python}
 COMPOSE_CPU="docker compose -f docker/docker-compose.yml -f docker/docker-compose.cpu.yml"   # training/grpo services WITHOUT the GPU
 rc=0

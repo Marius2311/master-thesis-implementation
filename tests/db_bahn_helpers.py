@@ -3,7 +3,7 @@ import json
 
 
 def mk_call(i, _name, **args):
-    # positional is _name so tool arguments literally named `name` (mitarbeiter_suchen, wave 3)
+    # positional is _name so tool arguments literally named `name` (search_employees)
     # don't collide with the parameter
     return {"id": f"call_{i}", "type": "function",
             "function": {"name": _name, "arguments": json.dumps(args, ensure_ascii=False)}}

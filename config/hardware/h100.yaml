@@ -1,0 +1,25 @@
+# Hardware profile: NVIDIA H100 80 GB (sm_90) — the machine for final training and evaluation.
+# All conditions and ablations of the final comparison run with THIS profile (implementation brief §2).
+# verified: false until each switch has passed a GPU smoke test on the H100; record the result in the
+# status log of docs/implementation-brief.md and then set it to true.
+name: h100
+gpu: NVIDIA H100 80GB (sm_90)
+verified: false
+vllm:
+  flashinfer_sampler: true         # the sm_121 sampler race does not apply to sm_90
+  gdn_prefill_backend: null        # vLLM default kernel for hybrid GDN models
+sft:
+  attn_implementation: flash_attention_2
+grpo:
+  attn_implementation: flash_attention_2
+  use_remove_padding: true         # packs sequences -> no padding waste
+  micro_bs: 4                      # starting point; tune by smoke test (memory) before the final runs
+  logprob_micro_bs: 4
+  rollout_gpu_memory_utilization: 0.45   # share of the 80 GB HBM for the colocated rollout vLLM
+  memory:                         # GRPO preflight budget: gmu*total + actor + overhead < limit (HBM of one H100; host RAM is separate)
+    total_gb: 80
+    limit_gb: 76
+merge:
+  max_shard_size: 5GB
+serving:
+  max_models_at_once: 1            # a 35B teacher in bf16 fills the card

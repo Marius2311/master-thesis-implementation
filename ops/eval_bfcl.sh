@@ -69,6 +69,7 @@
 # landet beim Teardown (auch bei Abbruch) als $ROOT/logs/vllm_server_<UTC>.log.gz.
 set -uo pipefail   # KEIN -e: `compose down` scheitert legitim ohne Container, und `timeout` liefert 124
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 COMPOSE="docker compose -f docker/docker-compose.yml"
 BFCLPY=${BFCLPY:-$REPO/.venv-bfcl/bin/python}   # bfcl laeuft via run_bfcl.py-Shim (Injektion)

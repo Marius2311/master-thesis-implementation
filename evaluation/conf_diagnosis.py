@@ -2,7 +2,7 @@
 """Confidence diagnosis — decides whether r3 trains with the confidence-weighted loss
 (training_pipeline/grpo_conf_loss.py, YAML train.conf_weight).
 
-The question: when the model gets an arrival time wrong (t_info_ankunft*: scheduled arrival + delay,
+The question: when the model gets an arrival time wrong (t_info_arrival*: scheduled arrival + delay,
 carried over the hour wrongly), was it UNSURE at the wrong digit — a dent in an otherwise confident
 attempt — or confidently wrong? Only in the first case does "keep the full negative gradient for the
 uncertain tokens, scale it down for the confident ones" aim at the mistake.
@@ -78,27 +78,27 @@ def _mins(t: str) -> int:
 
 
 def time_verdict(rec: dict) -> dict | None:
-    """A failed t_info_ankunft* attempt whose final answer carries ungrounded times:
+    """A failed t_info_arrival* attempt whose final answer carries ungrounded times:
     {"kind": "wrong", "written", "want", "wrap"} when one of them is neither scheduled arrival + delay nor an
     observed time (`wrap`: observed times >= 24:00 written mod 24 h — the reference when the model was
-    converting the planned time, t_info_ankunft_suche) (all compared as minutes mod 24 h), {"kind": "artefact", "written"} when every one is
+    converting the planned time, t_info_arrival_search) (all compared as minutes mod 24 h), {"kind": "artefact", "written"} when every one is
     such a correct value the verifier could not ground (the 24-h wrap: tool 33:11 written as 09:11), else
     None. Otherwise the logic of the K=8 comparison (logs/k8/compare_trained_k8.py, grounding section)."""
     from evaluation.trajectory_reward import _final_answer, _grounding_corpus, _grounding_pass
     comps = (rec.get("score") or {}).get("components") or {}
     if (rec.get("score") or {}).get("score", 0) >= 1 or comps.get("grounding", True) \
-            or not rec.get("template", "").startswith("t_info_ankunft"):
+            or not rec.get("template", "").startswith("t_info_arrival"):
         return None
     msgs = rec["messages"]
     ticket = next((m["content"] for m in msgs if m.get("role") == "user"), "")
     _, missing = _grounding_pass(_final_answer(msgs), _grounding_corpus(msgs, ticket))
     raw = "\n".join(m.get("content") or "" for m in msgs if m.get("role") == "tool")
     want, observed, wrap = set(), set(), set()
-    for h, mi in re.findall(r'"ankunft":\s*"(\d{1,2}):(\d{2})"', raw):
+    for h, mi in re.findall(r'"arrival":\s*"(\d{1,2}):(\d{2})"', raw):
         observed.add((int(h) * 60 + int(mi)) % 1440)
         if int(h) >= 24:                                   # the planned time as it should be written (33:11 -> 09:11)
             wrap.add(f"{int(h) % 24:02d}:{mi}")
-        for d in (int(x) for x in re.findall(r'"verspaetung_minuten":\s*(\d+)', raw)):
+        for d in (int(x) for x in re.findall(r'"delay_minutes":\s*(\d+)', raw)):
             tot = int(h) * 60 + int(mi) + d
             want.add(f"{(tot // 60) % 24:02d}:{tot % 60:02d}")
     times = [t for t in missing if re.fullmatch(r"\d{1,2}:\d{2}", t)]

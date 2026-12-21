@@ -18,6 +18,7 @@
 # =============================================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 RUN=${1:?usage: grpo_export.sh <run-name> <global_step|selected>}
 STEP=${2:?usage: grpo_export.sh <run-name> <global_step|selected>}

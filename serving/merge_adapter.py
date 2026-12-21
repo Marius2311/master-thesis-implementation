@@ -35,6 +35,9 @@ def main():
     parser.add_argument("--adapter-path", required=True)
     parser.add_argument("--output-path", required=True)
     parser.add_argument("--config", default="config/pipeline_config.yaml")
+    parser.add_argument("--hw-profile", default=None,
+                        help="hardware profile (config/hardware/<name>.yaml) for merge.max_shard_size; "
+                             "default $HW_PROFILE, else generic")
     args = parser.parse_args()
 
     adapter_path = Path(args.adapter_path)
@@ -92,7 +95,9 @@ def main():
     output_path.mkdir(parents=True, exist_ok=True)
     logger.info(f"Speichere gemergtes Modell (sharded): {output_path}")
     # SHARDED save (max_shard_size) — single-file safetensors stalls verl's 0.23-nightly vLLM loader.
-    model.save_pretrained(str(output_path), safe_serialization=True, max_shard_size="5GB")
+    from training_pipeline import hw_profile
+    max_shard = hw_profile.load(args.hw_profile)["merge"]["max_shard_size"]
+    model.save_pretrained(str(output_path), safe_serialization=True, max_shard_size=max_shard)
     # carry the chat template (Qwen3 thinking) if the base/adapter shipped one as a sidecar
     import shutil
     for src in (adapter_path / "chat_template.jinja",):

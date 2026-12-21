@@ -9,6 +9,7 @@
 # Modellstring aus build_sft_data.sh) — Training auf dem Mix eines anderen Modells bricht ab.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 COMPOSE="docker compose -f docker/docker-compose.yml"
 export TAU2PY=${TAU2PY:-$REPO/.venv-tau2/bin/python}   # exportiert: ops/eval_heldout.sh erbt den Override
@@ -59,7 +60,7 @@ echo "== [1/3] TRAIN traj_sft ($(wc -l < "$DATA" 2>/dev/null || echo '?') traces
 $COMPOSE run --rm -T training python3 training_pipeline/train_traj.py \
   --config config/pipeline_config.yaml --data "$DATA" --val-file "$VAL" \
   --model "$BASE" --out "$ADAPTER" --epochs "$EPOCHS" --max-seq-len 12288 \
-  --attn flash_attention_2 --liger --neftune 5 --save-epoch-adapters --eval-steps 300 2>&1 | grep -vE "Copyright|NVIDIA|reserved|GOVERNING|found at|PyTorch|Idiap|Google|Caffe|Facebook|Deepmind|NEC|NYU|Yangqing|Various|====" | tail -20
+  --attn "$HW_SFT_ATTN" --hw-profile "$HW_PROFILE" --liger --neftune 5 --save-epoch-adapters --eval-steps 300 2>&1 | grep -vE "Copyright|NVIDIA|reserved|GOVERNING|found at|PyTorch|Idiap|Google|Caffe|Facebook|Deepmind|NEC|NYU|Yangqing|Various|====" | tail -20
 
 echo "== [2/3] MERGE all $EPOCHS epoch adapters -> ${MERGED_HOST}/ep{1..$EPOCHS} (sharded) =="
 # one folder per run: <adapter>/ep{N} -> <merged>/ep{N}; the winner gets a 'selected' symlink below.

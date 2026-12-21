@@ -13,7 +13,9 @@ downstream — the bake-off metric), so nothing is silently dropped.
 Tool-calling = prompt-and-parse (plan decision): we pass `tools=[...]` in the request so the model uses
 its native trained syntax, but we parse `<tool_call>{...}</tool_call>` blocks ourselves (also accepting a
 server-parsed `tool_calls` field if present) — no dependency on vLLM's tool parser. `<think>` blocks are
-stripped from the running context (loop hygiene, base lesson); `<plan>` stays (Variante C supervision).
+stripped from the running context (loop hygiene); all other visible assistant text stays in context. The
+explicit plan/check format of the thesis arrives in WP1 (implementation brief); the dry-run oracle's
+`<plan>` lines are only a parser exercise.
 
 NATIVE tool mode (--native-tools, for models whose home format is NOT <think>/<tool_call>, e.g. gpt-oss/Harmony,
 Gemma 4, Muse Glimmer): the server gets `tools` (+ tool_choice auto, no `strict` -> no grammar, as in prompt mode)
@@ -67,33 +69,33 @@ TOOLCALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 #   <tool_call><function=name><parameter=key>value</parameter>...</function></tool_call>
 FUNC_XML_RE = re.compile(r"<function=([\w-]+)>(.*?)</function>", re.DOTALL)
 PARAM_XML_RE = re.compile(r"<parameter=([\w-]+)>\s*(.*?)\s*</parameter>", re.DOTALL)
-ZUG_RE = re.compile(r"\b(?:ICE|IC|EC|ECE|RJ|EN)\s\d+\b")
+TRAIN_RE = re.compile(r"\b(?:ICE|IC|EC|ECE|RJ|EN)\s\d+\b")
 MAX_TOOL_CONTENT = 4000
 
 SYSTEM_TEMPLATE = "{policy}\n\n" + TOOLS_BLOCK_TMPL + """
 
-## Arbeitsweise (wichtig)
+## Way of working (important)
 
-- Denke vor jedem Schritt gründlich nach (Denkmodus), halte die SICHTBARE Ausgabe aber knapp:
-  keine Selbstzweifel, kein „Warte“/„Eigentlich“, keine Wiederholungen.
-- Rufe Werkzeuge in genau diesem Format auf (ein Block pro Aufruf, Argumente als JSON);
-  UNABHÄNGIGE Abfragen bündelst du als MEHRERE Blöcke im selben Zug:
+- Think carefully before every step (thinking mode), but keep the VISIBLE output short:
+  no self-doubt, no "wait"/"actually", no repetitions.
+- Call tools in exactly this format (one block per call, arguments as JSON);
+  you bundle INDEPENDENT queries as SEVERAL blocks in the same turn:
 <tool_call>
-{{"name": "werkzeug_name", "arguments": {{"argument": "wert"}}}}
+{{"name": "tool_name", "arguments": {{"argument": "value"}}}}
 </tool_call>
-- Nach jedem Werkzeug-Ergebnis: kurz prüfen, ob dein Vorgehen noch passt; bei Überraschungen umplanen.
-- Wenn die Aufgabe gelöst ist: KEIN Tool-Aufruf mehr, sondern eine kurze deutsche Schlussantwort mit den
-  belegten Fakten (nur Werte, die ein Werkzeug geliefert hat)."""
+- After every tool result: briefly check whether your approach still fits; replan when surprised.
+- When the task is solved: NO further tool call, but a short final answer in English with the
+  verified facts (only values that a tool returned)."""
 
 # NATIVE tool mode: same prompt minus our tools block and the <tool_call> format rule (the chat template
 # renders the `tools` param in the model's own format). Derived from SYSTEM_TEMPLATE so the rest can't drift.
-_PROMPT_FORMAT_RULE = SYSTEM_TEMPLATE[SYSTEM_TEMPLATE.index("- Rufe Werkzeuge"):
+_PROMPT_FORMAT_RULE = SYSTEM_TEMPLATE[SYSTEM_TEMPLATE.index("- Call tools in exactly"):
                                       SYSTEM_TEMPLATE.index("</tool_call>") + len("</tool_call>")]
 SYSTEM_TEMPLATE_NATIVE = (SYSTEM_TEMPLATE
                           .replace("\n\n" + TOOLS_BLOCK_TMPL, "", 1)
                           .replace(_PROMPT_FORMAT_RULE,
-                                   "- Rufe Werkzeuge über die Funktionsaufruf-Schnittstelle auf (ein Aufruf je Werkzeug);\n"
-                                   "  UNABHÄNGIGE Abfragen bündelst du als MEHRERE Aufrufe im selben Zug.", 1))
+                                   "- Call tools through the function-calling interface (one call per tool);\n"
+                                   "  you bundle INDEPENDENT queries as SEVERAL calls in the same turn.", 1))
 # home-format tool markup that survived WITHOUT a parsed call (native mode) = a format error, not an answer
 TOOL_MARKUP_RE = re.compile(r"<\|tool_call>|<atem:|to=functions\.|<tool_call>|<function=")
 THINK_TAG_RE = re.compile(r"<(?:seed:)?think>|</(?:seed:)?think>|\[THINK\]|\[/THINK\]")
@@ -425,25 +427,25 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
     """Scripted teacher: replays the answer key's `oracle_calls` (the exact valid path) as
     <tool_call> TEXT (exercises the parser), then a grounded final answer."""
     crit = task.get("evaluation_criteria") or {}
-    m = ZUG_RE.search(task.get("ticket") or "")
-    zugnummer = m.group(0) if m else ""
+    m = TRAIN_RE.search(task.get("ticket") or "")
+    train_number = m.group(0) if m else ""
     plan = [(c["name"], c["arguments"]) for c in (key.get("oracle_calls") or [])]
     comm = crit.get("communicate_info") or []
     state = {"i": 0}
 
     def call(messages, tools):
         if broken:
-            return (f"<plan>Ich beantworte das direkt.</plan>\n"
-                    f"Als Zuständiger ist Max Muster (MA-99999) vermerkt. {' '.join(comm)}", [], "stop")
+            return (f"<plan>I will answer this directly.</plan>\n"
+                    f"Max Muster (MA-99999) is recorded as responsible. {' '.join(comm)}", [], "stop")
         i = state["i"]
         if i < len(plan):
             state["i"] += 1
             name, args = plan[i]
-            return (f"<plan>Schritt {i + 1}: {name} aufrufen.</plan>\n"
+            return (f"<plan>Step {i + 1}: call {name}.</plan>\n"
                     f"<tool_call>\n{json.dumps({'name': name, 'arguments': args}, ensure_ascii=False)}\n</tool_call>",
                     [], "stop")
-        facts = " ".join(str(c) for c in comm) or "Aufgabe ausgeführt."
-        return (f"Ergebnis: {facts} (Details siehe Werkzeug-Ausgaben zu {zugnummer}.)", [], "stop")
+        facts = " ".join(str(c) for c in comm) or "Task done."
+        return (f"Result: {facts} (details in the tool outputs for {train_number}.)", [], "stop")
 
     return call
 
@@ -608,7 +610,7 @@ def choose_branch_point(messages: list, key: dict) -> list | None:
     return messages[:last_obs + 1]
 
 
-_WRITE_TOOLS = {"crew_zuweisen", "wartung_einplanen", "wartung_status_setzen"}
+_WRITE_TOOLS = {"assign_crew", "schedule_maintenance", "set_maintenance_status"}
 
 
 def choose_harvest_point(messages: list, key: dict) -> list | None:

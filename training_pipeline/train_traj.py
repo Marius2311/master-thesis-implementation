@@ -83,8 +83,12 @@ def main():
     ap.add_argument("--max-seq-len", type=int, default=12288)  # 3-leg mix: db_bahn<=5.9k, AReaL trimmed@12288
     ap.add_argument("--val-file", default=None, help="held-out val JSONL -> eval_loss (never in gradient)")
     ap.add_argument("--eval-steps", type=int, default=300)  # overfit-diag only (no early-stop) -> few eval points suffice
-    ap.add_argument("--attn", default="flash_attention_2",
-                    help="attention impl; falls back to sdpa if it fails to load (e.g. FA2 unbuilt on sm_121)")
+    ap.add_argument("--attn", default=None,
+                    help="attention impl; default = the hardware profile's sft.attn_implementation "
+                         "(HW_PROFILE / --hw-profile). Falls back to sdpa if it fails to load; the impl in use "
+                         "is logged to MLflow, so a fallback is visible in the run record")
+    ap.add_argument("--hw-profile", default=None,
+                    help="hardware profile (config/hardware/<name>.yaml); default $HW_PROFILE, else generic")
     ap.add_argument("--liger", action="store_true",
                     help="fused linear cross-entropy (Liger) -> no full-seq logit tensor; unlocks micro_batch>4 @12k")
     ap.add_argument("--grad-checkpointing", default="on", choices=["on", "off"],
@@ -183,12 +187,15 @@ def main():
         eval_ds, n_val = Dataset.from_list(vfeats), len(vfeats)
         logger.info(f"val examples -> {len(vfeats)} (dropped {vdrop}); frac {vfrac:.0%}")
 
-    logger.info(f"Loading model (bf16, cuda, attn={args.attn})...")
+    from training_pipeline import hw_profile
+    hw = hw_profile.load(args.hw_profile)
+    args.attn = args.attn or hw["sft"]["attn_implementation"]
+    logger.info(f"Loading model (bf16, cuda, attn={args.attn}, hardware profile {hw['name']})...")
     try:
         model = AutoModelForCausalLM.from_pretrained(
             args.model, trust_remote_code=True, attn_implementation=args.attn,
             torch_dtype=torch.bfloat16).cuda()
-    except Exception as e:  # FA2 may be unbuilt/incompatible on sm_121 -> graceful fallback
+    except Exception as e:  # FA2 may be unbuilt for this GPU -> fallback, recorded as attn_in_use below
         logger.warning(f"attn={args.attn} load failed ({type(e).__name__}: {str(e)[:80]}); falling back to sdpa")
         model = AutoModelForCausalLM.from_pretrained(
             args.model, trust_remote_code=True, attn_implementation="sdpa",
@@ -234,7 +241,8 @@ def main():
         extra = {"lora_r": lora_cfg.get("r", 16), "lora_alpha": lora_cfg.get("alpha", 32),
                  "lora_targets": len(lora.target_modules), "base_model": args.model,
                  "data_file": args.data, "train_n": len(feats), "val_n": n_val,
-                 "max_seq_len": args.max_seq_len, "hardware": os.environ.get("HW_TAG", "GB10/sm_121"),
+                 "max_seq_len": args.max_seq_len, "hardware": f"{hw['name']}: {hw['gpu']}",
+                 "attn_in_use": getattr(model.config, "_attn_implementation", "?"),
                  "final_turns_only": final_turns_only}
         extra.update({f"mix_{k}": v for k, v in mix_counts.items()})  # per-source composition of the mix
         extra.update({f"trained_tok_{k}": s["trained"] for k, s in legs.items()})  # gradient share per leg

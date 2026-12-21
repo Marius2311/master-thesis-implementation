@@ -34,7 +34,7 @@ user_sim:
   expected_generation_config: { temperature: 1.0, top_p: 0.95, top_k: 20 }
   max_model_len: 20480          # SDG-Serving-Stand
   max_num_seqs: 16
-  extra_args: "--gdn-prefill-backend triton"   # Hybrid-GDN, wie ops/gen_traces.sh serve()
+  extra_args: "@GDN@"           # hybrid GDN: @GDN@ = HW_GDN_ARGS of the hardware profile (ops/lib/hw_profile.sh)
   tool_call_parser: qwen3_xml   # Qwen3.6 spricht das <function=…>-XML, NICHT hermes (Smoke-Befund!)
   reasoning_parser: qwen3
 

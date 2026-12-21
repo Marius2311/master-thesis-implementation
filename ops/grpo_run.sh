@@ -21,6 +21,7 @@
 # =============================================================================
 set -uo pipefail
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 PROFILE=${1:?usage: grpo_run.sh <profile> [run-name]   (profiles: default, smoke, smoke_static)}
 RUN=${2:-}

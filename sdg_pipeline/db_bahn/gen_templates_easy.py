@@ -1,236 +1,238 @@
 """
 sdg_pipeline/db_bahn/gen_templates_easy.py
 ===========================================
-Easy/mid-tier task templates (1-2 calls; polished wave-1 set regenerated under the
-11-tool domain). Split out of gen_tasks.py 2026-07-15 — registry + main() live there.
+Easy/mid-tier task templates (1-2 calls). The registry and main() live in gen_tasks.py.
+
+String literals passed to rng(), vary(), maybe_distractor() and tid() are LEGACY seed material (the
+German template names of commit ce44439); they keep the random draws byte-stable across the WP0
+translation and are never shown to the agent (see gen_tasks_lib.py).
 """
 
 from sdg_pipeline.db_bahn.seed_worldstate import rng
 from sdg_pipeline.db_bahn.gen_tasks_lib import (
-    DELAY_CAUSES, MAINT_TYPES, Gen,
-    _apply, _grund_comm, build_task, env_assert, inj_call, maybe_distraktor, oc,
-    qual_for, ref_action, sid, vary)
-from sdg_pipeline.db_bahn.tau2_domain.tools import BahnTools
+    CONDUCTOR_ROLE, DELAY_CAUSES, MAINT_TYPES, Gen,
+    _apply, _cause_comm, build_task, env_assert, inj_call, maybe_distractor, oc,
+    qual_for, ref_action, sid, tid, vary)
+from sdg_pipeline.db_bahn.tau2_domain.tools import DRIVER_ROLE, TERMINAL_STATUS, BahnTools
+
 
 # ---------------------------------------------------------------------------------------
-# easy/mid tier — polished wave-1 templates (regenerated under the 11-tool domain)
+# easy/mid tier
 # ---------------------------------------------------------------------------------------
-def t_info_verspaetung(g: Gen, trip, idx, inject: bool):
+def t_info_delay(g: Gen, trip, idx, inject: bool):
     r = rng(g.seed, "inj", "info_verspaetung", trip.trip_id)
     injections = []
     if inject:
-        injections = [inj_call("inject_verspaetung", zugnummer=trip.zugnummer,
-                               minuten=r.choice([25, 35, 45, 60, 90]), grund=r.choice(DELAY_CAUSES))]
+        injections = [inj_call("inject_delay", train_number=trip.train_number,
+                               minutes=r.choice([25, 35, 45, 60, 90]), cause=r.choice(DELAY_CAUSES))]
     tk = _apply(g.fresh(), injections)
-    v = tk.verspaetung(trip.zugnummer)
-    # wave-3 A-hardening: 1/3 of tickets carry a colleague's (unverified) claim to correct,
-    # plus an occasional entity-free distractor sentence — dedicated rng streams, so the
-    # injection draw above is byte-stable.
-    base_q = (f"Prüfe die aktuelle Verspätung von {trip.zugnummer}. "
-              f"Wie viele Minuten Verspätung hat der Zug und aus welchem Grund?")
-    claim_q = (f"Angeblich hängt {trip.zugnummer} gerade mit erheblicher Verspätung fest — "
-               f"stimmt das? Prüfe die aktuelle Verspätung und nenne Minuten und Grund "
-               f"(oder 'pünktlich').")
-    ticket = vary(g, "info_verspaetung", trip.zugnummer, [base_q, base_q, claim_q]) \
-        + maybe_distraktor(g, "info_verspaetung", trip.zugnummer, p=0.25)
-    task = build_task(f"info_verspaetung__{sid(trip.zugnummer)}__{idx:03d}", ticket,
-                      "INFO: aktuelle Verspätung + Grund abfragen", injections, None, None,
-                      _grund_comm(v), ["COMMUNICATE"])
-    key = {"kind": "info", "expected_tools": ["verspaetung"],
-           "oracle_calls": [oc("verspaetung", zugnummer=trip.zugnummer)], "facts": v}
+    v = tk.get_delay(trip.train_number)
+    # 1/3 of tickets carry a colleague's (unverified) claim to correct, plus an occasional
+    # entity-free distractor sentence — dedicated rng streams, so the injection draw is byte-stable.
+    base_q = (f"Check the current delay of {trip.train_number}. "
+              f"How many minutes late is the train, and for what reason?")
+    claim_q = (f"Supposedly {trip.train_number} is currently stuck with a considerable delay — "
+               f"is that true? Check the current delay and state the minutes and the cause "
+               f"(or 'on time').")
+    ticket = vary(g, "info_verspaetung", trip.train_number, [base_q, base_q, claim_q]) \
+        + maybe_distractor(g, "info_verspaetung", trip.train_number, p=0.25)
+    task = build_task(tid("info_verspaetung", sid(trip.train_number), idx), ticket,
+                      "INFO: look up the current delay + cause", injections, None, None,
+                      _cause_comm(v), ["COMMUNICATE"])
+    key = {"kind": "info", "expected_tools": ["get_delay"],
+           "oracle_calls": [oc("get_delay", train_number=trip.train_number)], "facts": v}
     return task, key
 
 
-def t_info_standort(g: Gen, trip, idx, inject: bool):
+def t_info_position(g: Gen, trip, idx, inject: bool):
     tk = g.fresh()
-    s = tk.zugstandort(trip.zugnummer)
-    if s.get("status") != "unterwegs" or not s.get("naechster_halt"):
+    s = tk.get_train_position(trip.train_number)
+    if s.get("status") != "en_route" or not s.get("next_stop"):
         return None
-    ticket = (f"Wo befindet sich {trip.zugnummer} gerade? Nenne insbesondere den nächsten Halt."
-              + maybe_distraktor(g, "info_standort", trip.zugnummer, p=0.25))
-    task = build_task(f"info_standort__{sid(trip.zugnummer)}__{idx:03d}", ticket,
-                      "INFO: aktueller Standort + nächster Halt", [], None, None,
-                      [s["naechster_halt"]], ["COMMUNICATE"])
-    key = {"kind": "info", "expected_tools": ["zugstandort"],
-           "oracle_calls": [oc("zugstandort", zugnummer=trip.zugnummer)], "facts": s}
+    ticket = (f"Where is {trip.train_number} right now? In particular, name the next stop."
+              + maybe_distractor(g, "info_standort", trip.train_number, p=0.25))
+    task = build_task(tid("info_standort", sid(trip.train_number), idx), ticket,
+                      "INFO: current position + next stop", [], None, None,
+                      [s["next_stop"]], ["COMMUNICATE"])
+    key = {"kind": "info", "expected_tools": ["get_train_position"],
+           "oracle_calls": [oc("get_train_position", train_number=trip.train_number)], "facts": s}
     return task, key
 
 
-def t_info_ankunft(g: Gen, trip, idx, inject: bool):
+def t_info_arrival(g: Gen, trip, idx, inject: bool):
     r = rng(g.seed, "inj", "info_ankunft", trip.trip_id)
     injections = []
     if inject:
-        injections = [inj_call("inject_verspaetung", zugnummer=trip.zugnummer,
-                               minuten=r.choice([30, 45, 60, 75]), grund=r.choice(DELAY_CAUSES))]
+        injections = [inj_call("inject_delay", train_number=trip.train_number,
+                               minutes=r.choice([30, 45, 60, 75]), cause=r.choice(DELAY_CAUSES))]
     tk = _apply(g.fresh(), injections)
-    s = tk.zugstandort(trip.zugnummer)
-    if s.get("status") != "unterwegs":
+    s = tk.get_train_position(trip.train_number)
+    if s.get("status") != "en_route":
         return None
-    v = tk.verspaetung(trip.zugnummer)
-    fp = tk.fahrplan(trip.zugnummer)
-    ziel = fp["nach"]
-    comm = [fp["ankunft"], s["naechster_halt"]] + _grund_comm(v)
-    ticket = (f"Wo ist {trip.zugnummer} gerade unterwegs, und kommt der Zug voraussichtlich pünktlich in "
-              f"{ziel} an? Nenne in der Antwort ausdrücklich den nächsten Halt, die PLANMÄSSIGE "
-              f"Ankunftszeit in {ziel} und die aktuelle Verspätung (Minuten und Grund, oder 'pünktlich'); "
-              f"schätze dann kurz ein, ob die Ankunft pünktlich erfolgt.")
-    task = build_task(f"info_ankunft__{sid(trip.zugnummer)}__{idx:03d}", ticket,
-                      "INFO: Standort + Verspätung + Ankunft kombinieren (3 Tools)", injections,
+    v = tk.get_delay(trip.train_number)
+    fp = tk.get_timetable(trip.train_number)
+    dest = fp["destination"]
+    comm = [fp["arrival"], s["next_stop"]] + _cause_comm(v)
+    ticket = (f"Where is {trip.train_number} on its way right now, and will the train probably arrive on "
+              f"time in {dest}? In your answer, explicitly name the next stop, the SCHEDULED arrival time "
+              f"in {dest} and the current delay (minutes and cause, or 'on time'); then briefly assess "
+              f"whether the arrival will be on time.")
+    task = build_task(tid("info_ankunft", sid(trip.train_number), idx), ticket,
+                      "INFO: combine position + delay + arrival (3 tools)", injections,
                       None, None, comm, ["COMMUNICATE"])
-    key = {"kind": "info", "expected_tools": ["zugstandort", "verspaetung", "fahrplan"],
-           "oracle_calls": [oc("zugstandort", zugnummer=trip.zugnummer),
-                            oc("verspaetung", zugnummer=trip.zugnummer),
-                            oc("fahrplan", zugnummer=trip.zugnummer)],
-           "facts": {"standort": s, "verspaetung": v, "ankunft_plan": fp["ankunft"], "ziel": ziel}}
+    key = {"kind": "info", "expected_tools": ["get_train_position", "get_delay", "get_timetable"],
+           "oracle_calls": [oc("get_train_position", train_number=trip.train_number),
+                            oc("get_delay", train_number=trip.train_number),
+                            oc("get_timetable", train_number=trip.train_number)],
+           "facts": {"position": s, "delay": v, "arrival_planned": fp["arrival"], "destination": dest}}
     return task, key
 
 
-def t_info_wartung(g: Gen, trip, idx, inject: bool):
+def t_info_maintenance(g: Gen, trip, idx, inject: bool):
     tk = g.fresh()
-    w = tk.wartung_status(trip.zugnummer)
-    offen = [o for o in w["wartungsauftraege"] if o["status"] != "abgeschlossen"]
-    if not offen:
+    w = tk.get_maintenance_status(trip.train_number)
+    open_ = [o for o in w["maintenance_orders"] if o["status"] != TERMINAL_STATUS]
+    if not open_:
         return None
-    comm = [offen[0]["order_id"], offen[0]["due_at"][:10]]
-    ticket = (f"Welche offenen Wartungsaufträge gibt es für das Fahrzeug von {trip.zugnummer}? "
-              f"Nenne Auftrags-ID, Typ, Status und Fälligkeit."
-              + maybe_distraktor(g, "info_wartung", trip.zugnummer, p=0.25))
-    task = build_task(f"info_wartung__{sid(trip.zugnummer)}__{idx:03d}", ticket,
-                      "INFO: offene Wartungsaufträge eines Fahrzeugs", [], None, None,
+    comm = [open_[0]["order_id"], open_[0]["due_at"][:10]]
+    ticket = (f"Which open maintenance orders exist for the vehicle of {trip.train_number}? "
+              f"State the order id, type, status and due date."
+              + maybe_distractor(g, "info_wartung", trip.train_number, p=0.25))
+    task = build_task(tid("info_wartung", sid(trip.train_number), idx), ticket,
+                      "INFO: open maintenance orders of a vehicle", [], None, None,
                       comm, ["COMMUNICATE"])
-    key = {"kind": "info", "expected_tools": ["wartung_status"],
-           "oracle_calls": [oc("wartung_status", kennung=trip.zugnummer)],
-           "facts": {"fahrzeug_id": w["fahrzeug_id"], "offene_auftraege": offen}}
+    key = {"kind": "info", "expected_tools": ["get_maintenance_status"],
+           "oracle_calls": [oc("get_maintenance_status", identifier=trip.train_number)],
+           "facts": {"vehicle_id": w["vehicle_id"], "open_orders": open_}}
     return task, key
 
 
 def t_info_crew(g: Gen, trip, idx, inject: bool):
     tk = g.fresh()
-    m = tk.mitarbeiter_info(trip.zugnummer)
-    lokf = [c for c in m["besatzung"] if c["rolle"] == "Lokführer"]
-    if not lokf:
+    m = tk.get_train_crew(trip.train_number)
+    drivers = [c for c in m["crew"] if c["role"] == DRIVER_ROLE]
+    if not drivers:
         return None
-    comm = [lokf[0]["mitarbeiter_id"], lokf[0]["name"]]
-    ticket = (f"Wer ist auf {trip.zugnummer} als Lokführer eingeteilt? "
-              f"Nenne Name und Mitarbeiter-ID."
-              + maybe_distraktor(g, "info_crew", trip.zugnummer, p=0.25))
-    task = build_task(f"info_crew__{sid(trip.zugnummer)}__{idx:03d}", ticket,
-                      "INFO: Besatzung eines Zuges abfragen", [], None, None, comm, ["COMMUNICATE"])
-    key = {"kind": "info", "expected_tools": ["mitarbeiter_info"],
-           "oracle_calls": [oc("mitarbeiter_info", zugnummer=trip.zugnummer)],
-           "facts": {"lokfuehrer": lokf}}
+    comm = [drivers[0]["employee_id"], drivers[0]["name"]]
+    ticket = (f"Who is assigned to {trip.train_number} as train driver? "
+              f"State the name and the employee id."
+              + maybe_distractor(g, "info_crew", trip.train_number, p=0.25))
+    task = build_task(tid("info_crew", sid(trip.train_number), idx), ticket,
+                      "INFO: look up the crew of a train", [], None, None, comm, ["COMMUNICATE"])
+    key = {"kind": "info", "expected_tools": ["get_train_crew"],
+           "oracle_calls": [oc("get_train_crew", train_number=trip.train_number)],
+           "facts": {"driver": drivers}}
     return task, key
 
 
-def t_info_mitarbeiter(g: Gen, emp, idx, inject: bool):
-    """wave-2.5 (A1): lookup-by-ID gold path — the ticket NAMES the emp_id, the correct move is
-    mitarbeiter_details (not a blind mitarbeiter_suchen through a 10-row page). Guarantees the
-    student sees clean demonstrations of tool #12. comm uses id/role/base/quals — never the
+def t_info_employee(g: Gen, emp, idx, inject: bool):
+    """Lookup-by-ID gold path — the ticket NAMES the emp_id, the correct move is get_employee_details
+    (not a blind search_employees through a 10-row page). comm uses id/role/base/quals — never the
     (ambiguous) name, and never the shift string (en-dash reproduction risk)."""
     tk = g.fresh()
-    d = tk.mitarbeiter_details(emp.emp_id)
-    comm = [d["mitarbeiter_id"], d["rolle"], d["heimatbasis"]] + list(d["qualifikationen"])
-    ticket = (f"Welche Rolle und welche Qualifikationen hat der Mitarbeiter {emp.emp_id}, und was ist "
-              f"seine Heimatbasis? Nenne Mitarbeiter-ID, Rolle, Heimatbasis und alle Qualifikationen.")
-    task = build_task(f"info_mitarbeiter__{sid(emp.emp_id)}__{idx:03d}", ticket,
-                      "INFO: Stammdaten eines BEKANNTEN Mitarbeiters per ID nachschlagen (Lookup statt Suche)",
+    d = tk.get_employee_details(emp.emp_id)
+    comm = [d["employee_id"], d["role"], d["home_base"]] + list(d["qualifications"])
+    ticket = (f"What role and which qualifications does employee {emp.emp_id} have, and what is "
+              f"their home base? State the employee id, role, home base and all qualifications.")
+    task = build_task(tid("info_mitarbeiter", sid(emp.emp_id), idx), ticket,
+                      "INFO: look up the master data of a KNOWN employee by id (lookup instead of search)",
                       [], None, None, comm, ["COMMUNICATE"])
-    key = {"kind": "info", "expected_tools": ["mitarbeiter_details"],
-           "oracle_calls": [oc("mitarbeiter_details", mitarbeiter_id=emp.emp_id)],
+    key = {"kind": "info", "expected_tools": ["get_employee_details"],
+           "oracle_calls": [oc("get_employee_details", employee_id=emp.emp_id)],
            "facts": {"details": d}}
     return task, key
 
 
-def t_action_wartung(g: Gen, trip, idx, inject: bool):
+def t_action_maintenance(g: Gen, trip, idx, inject: bool):
     r = rng(g.seed, "act", "wartung", trip.trip_id)
-    typ = r.choice(MAINT_TYPES)
+    mtype = r.choice(MAINT_TYPES)
     due = f"2026-07-{r.randint(4, 10):02d} {r.choice(['06:00', '08:00', '22:00'])}"
-    # wave 3.5 (soft H1): the lookup recipe is gone — the fahrzeug_id is only reachable via
-    # wartung_status, so the route stays physically enforced
-    ticket = (f"Plane für das Fahrzeug von {trip.zugnummer} eine Wartung vom Typ '{typ}' ein, "
-              f"fällig am {due}.")
-    refs = [ref_action(1, "wartung_einplanen", fahrzeug_id=trip.vehicle_id, typ=typ, faellig_am=due)]
-    asserts = [env_assert("assert_maintenance_exists", fahrzeug_id=trip.vehicle_id, typ=typ)]
-    task = build_task(f"action_wartung__{sid(trip.zugnummer)}__{idx:03d}", ticket,
-                      "ACTION: Wartungsauftrag anlegen (Lookup + Write)", [], refs, asserts,
+    # the vehicle_id is only reachable via get_maintenance_status, so the route stays enforced
+    ticket = (f"Schedule a maintenance of type '{mtype}' for the vehicle of {trip.train_number}, "
+              f"due on {due}.")
+    refs = [ref_action(1, "schedule_maintenance", vehicle_id=trip.vehicle_id, maintenance_type=mtype,
+                       due_at=due)]
+    asserts = [env_assert("assert_maintenance_exists", vehicle_id=trip.vehicle_id, maintenance_type=mtype)]
+    task = build_task(tid("action_wartung", sid(trip.train_number), idx), ticket,
+                      "ACTION: create a maintenance order (lookup + write)", [], refs, asserts,
                       None, ["DB", "ENV_ASSERTION"])
-    key = {"kind": "action", "expected_tools": ["wartung_status", "wartung_einplanen"],
-           "oracle_calls": [oc("wartung_status", kennung=trip.zugnummer),
-                            oc("wartung_einplanen", fahrzeug_id=trip.vehicle_id, typ=typ, faellig_am=due)],
-           "facts": {"fahrzeug_id": trip.vehicle_id, "typ": typ, "faellig_am": due}}
+    key = {"kind": "action", "expected_tools": ["get_maintenance_status", "schedule_maintenance"],
+           "oracle_calls": [oc("get_maintenance_status", identifier=trip.train_number),
+                            oc("schedule_maintenance", vehicle_id=trip.vehicle_id,
+                               maintenance_type=mtype, due_at=due)],
+           "facts": {"vehicle_id": trip.vehicle_id, "maintenance_type": mtype, "due_at": due}}
     return task, key
 
 
 def t_action_crew(g: Gen, trip, idx, inject: bool):
     r = rng(g.seed, "act", "crew", trip.trip_id)
-    rolle = "Zugbegleiter" if r.random() < 0.5 else "Lokführer"
-    emp = g.spare_mitarbeiter(trip.trip_id, r, rolle,
-                              qual_for(trip) if rolle == "Lokführer" else None)
+    role = CONDUCTOR_ROLE if r.random() < 0.5 else DRIVER_ROLE
+    emp = g.spare_employee(trip.trip_id, r, role,
+                           qual_for(trip) if role == DRIVER_ROLE else None)
     if emp is None:
         return None
-    ticket = (f"Teile {emp.name} (Mitarbeiter-ID {emp.emp_id}) dem Zug {trip.zugnummer} "
-              f"als {rolle} zu und bestätige die Zuteilung.")
-    refs = [ref_action(1, "crew_zuweisen", zugnummer=trip.zugnummer,
-                       mitarbeiter_id=emp.emp_id, rolle=rolle)]
-    asserts = [env_assert("assert_crew_assigned", zugnummer=trip.zugnummer, mitarbeiter_id=emp.emp_id)]
-    task = build_task(f"action_crew__{sid(trip.zugnummer)}__{idx:03d}", ticket,
-                      "ACTION: Mitarbeiter einem Zug zuteilen", [], refs, asserts,
+    ticket = (f"Assign {emp.name} (employee id {emp.emp_id}) to train {trip.train_number} "
+              f"as {role} and confirm the assignment.")
+    refs = [ref_action(1, "assign_crew", train_number=trip.train_number,
+                       employee_id=emp.emp_id, role=role)]
+    asserts = [env_assert("assert_crew_assigned", train_number=trip.train_number, employee_id=emp.emp_id)]
+    task = build_task(tid("action_crew", sid(trip.train_number), idx), ticket,
+                      "ACTION: assign an employee to a train", [], refs, asserts,
                       [emp.emp_id], ["DB", "ENV_ASSERTION"])
-    key = {"kind": "action", "expected_tools": ["crew_zuweisen"],
-           "oracle_calls": [oc("crew_zuweisen", zugnummer=trip.zugnummer,
-                               mitarbeiter_id=emp.emp_id, rolle=rolle)],
-           "facts": {"emp_id": emp.emp_id, "rolle": rolle}}
+    key = {"kind": "action", "expected_tools": ["assign_crew"],
+           "oracle_calls": [oc("assign_crew", train_number=trip.train_number,
+                               employee_id=emp.emp_id, role=role)],
+           "facts": {"emp_id": emp.emp_id, "role": role}}
     return task, key
 
 
-def t_action_wartung_status(g: Gen, trip, idx, inject: bool):
+def t_action_maintenance_status(g: Gen, trip, idx, inject: bool):
     tk = g.fresh()
-    w = tk.wartung_status(trip.zugnummer)
-    offen = [o for o in w["wartungsauftraege"] if o["status"] != "abgeschlossen"]
-    if not offen:
+    w = tk.get_maintenance_status(trip.train_number)
+    open_ = [o for o in w["maintenance_orders"] if o["status"] != TERMINAL_STATUS]
+    if not open_:
         return None
-    order = offen[0]
-    ticket = (f"Der Wartungsauftrag {order['order_id']} (Fahrzeug von {trip.zugnummer}) wurde erledigt. "
-              f"Setze seinen Status auf 'abgeschlossen' und bestätige kurz.")
-    refs = [ref_action(1, "wartung_status_setzen", auftrag_id=order["order_id"], status="abgeschlossen")]
-    asserts = [env_assert("assert_maintenance_status", auftrag_id=order["order_id"], status="abgeschlossen")]
-    task = build_task(f"action_wartung_status__{sid(trip.zugnummer)}__{idx:03d}", ticket,
-                      "ACTION: Wartungsstatus setzen", [], refs, asserts,
+    order = open_[0]
+    ticket = (f"Maintenance order {order['order_id']} (vehicle of {trip.train_number}) has been done. "
+              f"Set its status to 'completed' and confirm briefly.")
+    refs = [ref_action(1, "set_maintenance_status", order_id=order["order_id"], status="completed")]
+    asserts = [env_assert("assert_maintenance_status", order_id=order["order_id"], status="completed")]
+    task = build_task(tid("action_wartung_status", sid(trip.train_number), idx), ticket,
+                      "ACTION: set a maintenance status", [], refs, asserts,
                       [order["order_id"]], ["DB", "ENV_ASSERTION"])
-    key = {"kind": "action", "expected_tools": ["wartung_status_setzen"],
-           "oracle_calls": [oc("wartung_status_setzen", auftrag_id=order["order_id"], status="abgeschlossen")],
-           "facts": {"auftrag_id": order["order_id"]}}
+    key = {"kind": "action", "expected_tools": ["set_maintenance_status"],
+           "oracle_calls": [oc("set_maintenance_status", order_id=order["order_id"], status="completed")],
+           "facts": {"order_id": order["order_id"]}}
     return task, key
 
 
-def t_action_ersatz(g: Gen, trip, idx, inject: bool):
-    """Always fault-injected: the assigned Lokführer drops out -> agent must check + assign spare."""
+def t_action_replacement(g: Gen, trip, idx, inject: bool):
+    """Always fault-injected: the assigned train driver drops out -> agent must check + assign spare."""
     r = rng(g.seed, "act", "ersatz", trip.trip_id)
     tk0 = BahnTools(g.master)
-    orig = [c for c in tk0.mitarbeiter_info(trip.zugnummer)["besatzung"] if c["rolle"] == "Lokführer"]
+    orig = [c for c in tk0.get_train_crew(trip.train_number)["crew"] if c["role"] == DRIVER_ROLE]
     if not orig:
         return None
-    ersatz = g.spare_mitarbeiter(trip.trip_id, r, "Lokführer", qual_for(trip))
-    if ersatz is None:
+    repl = g.spare_employee(trip.trip_id, r, DRIVER_ROLE, qual_for(trip))
+    if repl is None:
         return None
-    injections = [inj_call("inject_lokfuehrer_ausfall", zugnummer=trip.zugnummer)]
-    ticket = (f"Der eingeteilte Lokführer von {trip.zugnummer} ist kurzfristig ausgefallen. "
-              f"Prüfe die aktuelle Besatzung des Zuges und teile {ersatz.name} "
-              f"(Mitarbeiter-ID {ersatz.emp_id}) als Ersatz-Lokführer zu.")
-    refs = [ref_action(1, "crew_zuweisen", zugnummer=trip.zugnummer,
-                       mitarbeiter_id=ersatz.emp_id, rolle="Lokführer")]
+    injections = [inj_call("inject_driver_dropout", train_number=trip.train_number)]
+    ticket = (f"The assigned train driver of {trip.train_number} has dropped out at short notice. "
+              f"Check the current crew of the train and assign {repl.name} "
+              f"(employee id {repl.emp_id}) as replacement train driver.")
+    refs = [ref_action(1, "assign_crew", train_number=trip.train_number,
+                       employee_id=repl.emp_id, role=DRIVER_ROLE)]
     asserts = [
-        env_assert("assert_crew_assigned", zugnummer=trip.zugnummer, mitarbeiter_id=ersatz.emp_id),
+        env_assert("assert_crew_assigned", train_number=trip.train_number, employee_id=repl.emp_id),
         env_assert("assert_crew_assigned", assert_value=False,
-                   zugnummer=trip.zugnummer, mitarbeiter_id=orig[0]["mitarbeiter_id"]),
+                   train_number=trip.train_number, employee_id=orig[0]["employee_id"]),
     ]
-    task = build_task(f"action_ersatz__{sid(trip.zugnummer)}__{idx:03d}", ticket,
-                      "ACTION+REPLAN: Ausfall erkennen und Ersatz-Lokführer zuteilen (fault-injected)",
-                      injections, refs, asserts, [ersatz.emp_id], ["DB", "ENV_ASSERTION"])
-    key = {"kind": "action", "expected_tools": ["mitarbeiter_info", "crew_zuweisen"],
-           "oracle_calls": [oc("mitarbeiter_info", zugnummer=trip.zugnummer),
-                            oc("crew_zuweisen", zugnummer=trip.zugnummer,
-                               mitarbeiter_id=ersatz.emp_id, rolle="Lokführer")],
-           "facts": {"ersatz_id": ersatz.emp_id, "ausgefallen": orig[0]["mitarbeiter_id"]}}
+    task = build_task(tid("action_ersatz", sid(trip.train_number), idx), ticket,
+                      "ACTION+REPLAN: detect the dropout and assign a replacement train driver (fault-injected)",
+                      injections, refs, asserts, [repl.emp_id], ["DB", "ENV_ASSERTION"])
+    key = {"kind": "action", "expected_tools": ["get_train_crew", "assign_crew"],
+           "oracle_calls": [oc("get_train_crew", train_number=trip.train_number),
+                            oc("assign_crew", train_number=trip.train_number,
+                               employee_id=repl.emp_id, role=DRIVER_ROLE)],
+           "facts": {"replacement_id": repl.emp_id, "dropped_out": orig[0]["employee_id"]}}
     return task, key
-

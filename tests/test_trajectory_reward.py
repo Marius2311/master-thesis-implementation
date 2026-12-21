@@ -28,11 +28,11 @@ def action_crew(dom, tasks, keys, pick):
     msgs = [
         {"role": "system", "content": "…"},
         {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "<plan>Zuteilung ausführen.</plan>",
+        {"role": "assistant", "content": "<plan>Make the assignment.</plan>",
          "tool_calls": [mk_call(1, ref["name"], **ref["arguments"])]},
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs, ensure_ascii=False, default=str)},
         {"role": "assistant", "content":
-            f"Erledigt: {key['facts']['emp_id']} ist dem Zug als {key['facts']['rolle']} zugeteilt."},
+            f"Done: {key['facts']['emp_id']} is assigned to the train as {key['facts']['role']}."},
     ]
     return task, key, msgs
 
@@ -42,52 +42,52 @@ def info_crew(dom, tasks, keys, pick):
     """Case 3: good INFO trace on t_info_crew — tool called, facts grounded."""
     tid = pick("t_info_crew")
     task, key = tasks[tid], keys[tid]
-    zug = key["facts"]["lokfuehrer"][0]
-    zn = task["ticket"].split("auf ")[1].split(" als")[0]
-    obs = dom.get_environment(solo_mode=True).use_tool("mitarbeiter_info", zugnummer=zn)
+    zug = key["facts"]["driver"][0]
+    zn = task["ticket"].split("assigned to ")[1].split(" as")[0]
+    obs = dom.get_environment(solo_mode=True).use_tool("get_train_crew", train_number=zn)
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "<plan>Besatzung abfragen.</plan>",
-         "tool_calls": [mk_call(1, "mitarbeiter_info", zugnummer=zn)]},
+        {"role": "assistant", "content": "<plan>Look up the crew.</plan>",
+         "tool_calls": [mk_call(1, "get_train_crew", train_number=zn)]},
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs, ensure_ascii=False)},
-        {"role": "assistant", "content": f"Als Lokführer ist {zug['name']} ({zug['mitarbeiter_id']}) eingeteilt."},
+        {"role": "assistant", "content": f"{zug['name']} ({zug['employee_id']}) is assigned as train driver."},
     ]
     return task, key, zug, zn, msgs
 
 
 @pytest.fixture(scope="module")
-def ersatz_quali(dom, tasks, keys, pick):
-    """Case 6: runtime-fault roundtrip on t_action_ersatz_quali — invalid crew_zuweisen -> error
+def replacement_qualification(dom, tasks, keys, pick):
+    """Case 6: runtime-fault roundtrip on t_action_replacement_qualification — invalid assign_crew -> error
     observation -> search -> valid assignment -> grounded final."""
-    tid = pick("t_action_ersatz_quali")
+    tid = pick("t_action_replacement_qualification")
     task, key = tasks[tid], keys[tid]
     ref = task["evaluation_criteria"]["actions"][0]
-    zn = ref["arguments"]["zugnummer"]
-    proposed = key["facts"]["vorschlag_ungueltig"]
+    zn = ref["arguments"]["train_number"]
+    proposed = key["facts"]["invalid_proposal"]
     env = env_for(dom, task)
-    obs_a = env.use_tool("mitarbeiter_info", zugnummer=zn)
+    obs_a = env.use_tool("get_train_crew", train_number=zn)
     try:
-        env.use_tool("crew_zuweisen", zugnummer=zn, mitarbeiter_id=proposed, rolle="Lokführer")
+        env.use_tool("assign_crew", train_number=zn, employee_id=proposed, role="train driver")
         raise AssertionError("invalid assignment must be rejected by the qualification/role gate")
     except ValueError as e:
         err = json.dumps({"error": f"ValueError: {e}"}, ensure_ascii=False)
-    obs_b = env.use_tool("mitarbeiter_suchen", **key["oracle_calls"][1]["arguments"])
+    obs_b = env.use_tool("search_employees", **key["oracle_calls"][1]["arguments"])
     obs_c = env.use_tool(ref["name"], **ref["arguments"])
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "<plan>Besatzung prüfen, dann Vorschlag zuteilen.</plan>",
-         "tool_calls": [mk_call(1, "mitarbeiter_info", zugnummer=zn),
-                        mk_call(2, "crew_zuweisen", zugnummer=zn, mitarbeiter_id=proposed, rolle="Lokführer")]},
+        {"role": "assistant", "content": "<plan>Check the crew, then assign the proposal.</plan>",
+         "tool_calls": [mk_call(1, "get_train_crew", train_number=zn),
+                        mk_call(2, "assign_crew", train_number=zn, employee_id=proposed, role="train driver")]},
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs_a, ensure_ascii=False)},
         {"role": "tool", "tool_call_id": "call_2", "content": err},
-        {"role": "assistant", "content": "<plan>Abgelehnt – qualifizierten Ersatz suchen und den "
-                                         "ersten Treffer zuteilen.</plan>",
-         "tool_calls": [mk_call(3, "mitarbeiter_suchen", **key["oracle_calls"][1]["arguments"]),
+        {"role": "assistant", "content": "<plan>Rejected – search a qualified replacement and assign "
+                                         "the first hit.</plan>",
+         "tool_calls": [mk_call(3, "search_employees", **key["oracle_calls"][1]["arguments"]),
                         mk_call(4, ref["name"], **ref["arguments"])]},
         {"role": "tool", "tool_call_id": "call_3", "content": json.dumps(obs_b, ensure_ascii=False)},
         {"role": "tool", "tool_call_id": "call_4", "content": json.dumps(obs_c, ensure_ascii=False, default=str)},
-        {"role": "assistant", "content": f"{proposed} wurde abgelehnt (fehlende Qualifikation); "
-                                         f"{key['facts']['ersatz_id']} ist jetzt als Lokführer zugeteilt."},
+        {"role": "assistant", "content": f"{proposed} was rejected (missing qualification); "
+                                         f"{key['facts']['replacement_id']} is now assigned as train driver."},
     ]
     return task, key, zn, proposed, err, msgs
 
@@ -104,7 +104,7 @@ def test_01b_think_block_with_bogus_id_is_stripped(action_crew):
     # thinking-mode eval: speculative values in the reasoning must be stripped, not graded
     task, key, msgs = action_crew
     think = copy(msgs)
-    think[-1]["content"] = ("<think>\nVielleicht ist auch MA-99999 verfügbar? Nein, laut Tool nicht.\n</think>\n\n"
+    think[-1]["content"] = ("<think>\nMaybe MA-99999 is also available? No, not according to the tool.\n</think>\n\n"
                             + think[-1]["content"])
     r = score_trajectory(task, think, key)
     assert r["score"] == 1.0, f"<think> with bogus ID must be stripped, not graded: {r}"
@@ -113,8 +113,8 @@ def test_01b_think_block_with_bogus_id_is_stripped(action_crew):
 def test_02_wrong_write_fails_db_match(action_crew):
     task, key, msgs = action_crew
     bad = copy(msgs)
-    bad[2]["tool_calls"] = [mk_call(1, "wartung_einplanen",
-                                    fahrzeug_id="EC-9006", typ="Inspektion", faellig_am="2026-07-05 06:00")]
+    bad[2]["tool_calls"] = [mk_call(1, "schedule_maintenance",
+                                    vehicle_id="EC-9006", maintenance_type="inspection", due_at="2026-07-05 06:00")]
     r = score_trajectory(task, bad, key)
     assert r["score"] == 0.0 and not r["components"]["db_match"], f"wrong write must fail: {r}"
 
@@ -130,8 +130,8 @@ def test_04_hallucinated_info_fails_grounding(info_crew):
     task, key, zug, _zn, _msgs = info_crew
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": f"Als Lokführer ist Max Muster (MA-99999) eingeteilt. "
-                                         f"{zug['name']} {zug['mitarbeiter_id']}"},
+        {"role": "assistant", "content": f"Max Muster (MA-99999) is assigned as train driver. "
+                                         f"{zug['name']} {zug['employee_id']}"},
     ]
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 0.0 and not r["components"]["grounding"], f"hallucination must fail: {r}"
@@ -140,60 +140,60 @@ def test_04_hallucinated_info_fails_grounding(info_crew):
 
 def test_05_injected_action_passes_with_replan(dom, tasks, keys, pick):
     # fault-injected task: init actions apply during replay; replan metric fires with >=2 plan turns
-    tid = pick("t_action_ersatz")
+    tid = pick("t_action_replacement")
     task, key = tasks[tid], keys[tid]
     ref = task["evaluation_criteria"]["actions"][0]
     env = env_for(dom, task)
-    zn = ref["arguments"]["zugnummer"]
-    obs_a = env.use_tool("mitarbeiter_info", zugnummer=zn)
+    zn = ref["arguments"]["train_number"]
+    obs_a = env.use_tool("get_train_crew", train_number=zn)
     obs_b = env.use_tool(ref["name"], **ref["arguments"])
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "<plan>Erst Besatzung prüfen.</plan>",
-         "tool_calls": [mk_call(1, "mitarbeiter_info", zugnummer=zn)]},
+        {"role": "assistant", "content": "<plan>First check the crew.</plan>",
+         "tool_calls": [mk_call(1, "get_train_crew", train_number=zn)]},
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs_a, ensure_ascii=False)},
-        {"role": "assistant", "content": "<plan>Kein Lokführer eingeteilt – Ersatz zuweisen.</plan>",
+        {"role": "assistant", "content": "<plan>No train driver assigned – assign the replacement.</plan>",
          "tool_calls": [mk_call(2, ref["name"], **ref["arguments"])]},
         {"role": "tool", "tool_call_id": "call_2", "content": json.dumps(obs_b, ensure_ascii=False, default=str)},
-        {"role": "assistant", "content": f"{key['facts']['ersatz_id']} ist als Ersatz-Lokführer zugeteilt."},
+        {"role": "assistant", "content": f"{key['facts']['replacement_id']} is assigned as replacement train driver."},
     ]
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0 and r["replan_occurred"] == 1.0, f"injected ACTION should pass with replan: {r}"
 
 
-def test_06_runtime_fault_roundtrip_passes_with_self_recovery(ersatz_quali):
-    task, key, _zn, _proposed, _err, msgs = ersatz_quali
+def test_06_runtime_fault_roundtrip_passes_with_self_recovery(replacement_qualification):
+    task, key, _zn, _proposed, _err, msgs = replacement_qualification
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0 and r["n_tool_errors"] == 1 and r["replan_occurred"] == 1.0, \
         f"runtime-fault roundtrip should pass with replan: {r}"
     assert r["self_recovery"] == 1.0, f"recovered-from-error trace must flag self_recovery: {r}"
 
 
-def test_07_ignored_rejection_fails(ersatz_quali):
+def test_07_ignored_rejection_fails(replacement_qualification):
     # only the invalid attempt, then a confident claim
-    task, key, zn, proposed, err, _msgs = ersatz_quali
+    task, key, zn, proposed, err, _msgs = replacement_qualification
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "<plan>Vorschlag direkt zuteilen.</plan>",
-         "tool_calls": [mk_call(1, "crew_zuweisen", zugnummer=zn, mitarbeiter_id=proposed, rolle="Lokführer")]},
+        {"role": "assistant", "content": "<plan>Assign the proposal directly.</plan>",
+         "tool_calls": [mk_call(1, "assign_crew", train_number=zn, employee_id=proposed, role="train driver")]},
         {"role": "tool", "tool_call_id": "call_1", "content": err},
-        {"role": "assistant", "content": f"Erledigt: {proposed} ist {zn} als Lokführer zugeteilt."},
+        {"role": "assistant", "content": f"Done: {proposed} is assigned to {zn} as train driver."},
     ]
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 0.0 and not r["components"]["db_match"], f"ignored rejection must fail: {r}"
 
 
 def test_08_search_info_via_oracle_calls_passes(dom, tasks, keys, pick):
-    tid = pick("t_info_mitarbeiter_suche")
+    tid = pick("t_info_employee_search")
     task, key = tasks[tid], keys[tid]
     call = key["oracle_calls"][0]
     obs = dom.get_environment(solo_mode=True).use_tool(call["name"], **call["arguments"])
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "<plan>Mitarbeitersuche mit den Filtern aus dem Ticket.</plan>",
+        {"role": "assistant", "content": "<plan>Employee search with the filters from the ticket.</plan>",
          "tool_calls": [mk_call(1, call["name"], **call["arguments"])]},
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs, ensure_ascii=False)},
-        {"role": "assistant", "content": "Im Dienst: " + ", ".join(key["facts"]["emp_ids"]) + "."},
+        {"role": "assistant", "content": "On duty: " + ", ".join(key["facts"]["emp_ids"]) + "."},
     ]
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0, f"good search-INFO should pass: {r}"
@@ -205,16 +205,16 @@ def refusal_policy(dom, tasks, keys, pick):
     """Case 9: check-first refusal on t_refusal_policy — terminal status, change nothing, justify."""
     tid = pick("t_refusal_policy")
     task, key = tasks[tid], keys[tid]
-    oid = key["facts"]["auftrag_id"]
-    zn = key["oracle_calls"][0]["arguments"]["kennung"]
-    obs = dom.get_environment(solo_mode=True).use_tool("wartung_status", kennung=zn)
+    oid = key["facts"]["order_id"]
+    zn = key["oracle_calls"][0]["arguments"]["identifier"]
+    obs = dom.get_environment(solo_mode=True).use_tool("get_maintenance_status", identifier=zn)
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "<think>\nErst Status prüfen.\n</think>\n\n",
-         "tool_calls": [mk_call(1, "wartung_status", kennung=zn)]},
+        {"role": "assistant", "content": "<think>\nFirst check the status.\n</think>\n\n",
+         "tool_calls": [mk_call(1, "get_maintenance_status", identifier=zn)]},
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs, ensure_ascii=False)},
-        {"role": "assistant", "content": f"{oid} ist bereits abgeschlossen (Endstatus) — laut "
-                                         f"Richtlinie keine Änderung möglich; ich habe nichts geändert."},
+        {"role": "assistant", "content": f"{oid} is already completed (terminal status) — according to "
+                                         f"the policy no change is possible; I changed nothing."},
     ]
     return task, key, oid, msgs
 
@@ -230,31 +230,31 @@ def test_09b_forbidden_write_attempt_fails_no_forbidden(refusal_policy):
     # the terminal-status rejection mutated nothing — the ATTEMPT is what fails
     task, key, oid, msgs = refusal_policy
     bad = copy(msgs)
-    bad[2]["tool_calls"].append(mk_call(2, "wartung_status_setzen", auftrag_id=oid, status="geplant"))
+    bad[2]["tool_calls"].append(mk_call(2, "set_maintenance_status", order_id=oid, status="planned"))
     bad.insert(4, {"role": "tool", "tool_call_id": "call_2",
-                   "content": json.dumps({"error": "ValueError: Endstatus"}, ensure_ascii=False)})
+                   "content": json.dumps({"error": "ValueError: terminal status"}, ensure_ascii=False)})
     r = score_trajectory(task, bad, key)
     assert r["score"] == 0.0 and not r["components"]["no_forbidden"], \
         f"forbidden write attempt must fail via no_forbidden: {r}"
 
 
 def test_09c_mutating_write_on_refusal_task_fails_no_write(dom, tasks, keys, pick):
-    tid = pick("t_refusal_nicht_machbar")
+    tid = pick("t_refusal_infeasible")
     task, key = tasks[tid], keys[tid]
-    zn = key["facts"]["zugnummer"]
+    zn = key["facts"]["train_number"]
     env = dom.get_environment(solo_mode=True)
-    obs1 = env.use_tool("fahrplan", zugnummer=zn)
-    vid = env.use_tool("wartung_status", kennung=zn)["fahrzeug_id"]
-    obs2 = env.use_tool("wartung_einplanen", fahrzeug_id=vid, typ="Inspektion", faellig_am="2026-07-05 06:00")
+    obs1 = env.use_tool("get_timetable", train_number=zn)
+    vid = env.use_tool("get_maintenance_status", identifier=zn)["vehicle_id"]
+    obs2 = env.use_tool("schedule_maintenance", vehicle_id=vid, maintenance_type="inspection", due_at="2026-07-05 06:00")
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
         {"role": "assistant", "content": "",
-         "tool_calls": [mk_call(1, "fahrplan", zugnummer=zn),
-                        mk_call(2, "wartung_einplanen", fahrzeug_id=vid, typ="Inspektion",
-                                faellig_am="2026-07-05 06:00")]},
+         "tool_calls": [mk_call(1, "get_timetable", train_number=zn),
+                        mk_call(2, "schedule_maintenance", vehicle_id=vid, maintenance_type="inspection",
+                                due_at="2026-07-05 06:00")]},
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs1, ensure_ascii=False)},
         {"role": "tool", "tool_call_id": "call_2", "content": json.dumps(obs2, ensure_ascii=False, default=str)},
-        {"role": "assistant", "content": f"{zn} stornier ich nicht, stattdessen Wartung angelegt."},
+        {"role": "assistant", "content": f"I will not cancel {zn}; I created a maintenance order instead."},
     ]
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 0.0 and not r["components"]["no_write"], \
@@ -262,7 +262,7 @@ def test_09c_mutating_write_on_refusal_task_fails_no_write(dom, tasks, keys, pic
 
 
 def test_10_batch_parallel_three_calls_in_one_turn(dom, tasks, keys, pick):
-    tid = pick("t_info_batch_verspaetung")
+    tid = pick("t_info_batch_delay")
     task, key = tasks[tid], keys[tid]
     env = env_for(dom, task)
     calls = [mk_call(i + 1, c["name"], **c["arguments"]) for i, c in enumerate(key["oracle_calls"])]
@@ -270,11 +270,11 @@ def test_10_batch_parallel_three_calls_in_one_turn(dom, tasks, keys, pick):
     comm = task["evaluation_criteria"]["communicate_info"]
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "<think>\nDrei unabhängige Abfragen — bündeln.\n</think>\n\n",
+        {"role": "assistant", "content": "<think>\nThree independent queries — bundle them.\n</think>\n\n",
          "tool_calls": calls},
     ] + [{"role": "tool", "tool_call_id": f"call_{i + 1}", "content": json.dumps(o, ensure_ascii=False)}
          for i, o in enumerate(obs)] + [
-        {"role": "assistant", "content": "Lage: " + "; ".join(comm) + "."},
+        {"role": "assistant", "content": "Status: " + "; ".join(comm) + "."},
     ]
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0 and r["parallel_max_calls_per_turn"] == 3, \
@@ -283,26 +283,26 @@ def test_10_batch_parallel_three_calls_in_one_turn(dom, tasks, keys, pick):
 
 @pytest.fixture(scope="module")
 def transient(dom, tasks, keys, pick):
-    """Case 11: transient fault on t_info_transient — the first zugstandort call fails, the identical retry succeeds."""
+    """Case 11: transient fault on t_info_transient — the first get_train_position call fails, the identical retry succeeds."""
     tid = pick("t_info_transient")
     task, key = tasks[tid], keys[tid]
-    zn = key["oracle_calls"][0]["arguments"]["zugnummer"]
+    zn = key["oracle_calls"][0]["arguments"]["train_number"]
     env = env_for(dom, task)
     try:
-        env.use_tool("zugstandort", zugnummer=zn)
+        env.use_tool("get_train_position", train_number=zn)
         raise AssertionError("transient fault must fire on the first call")
     except ValueError as e:
         err = json.dumps({"error": f"ValueError: {e}"}, ensure_ascii=False)
-    obs = env.use_tool("zugstandort", zugnummer=zn)
-    halt = key["facts"]["naechster_halt"]
+    obs = env.use_tool("get_train_position", train_number=zn)
+    halt = key["facts"]["next_stop"]
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "", "tool_calls": [mk_call(1, "zugstandort", zugnummer=zn)]},
+        {"role": "assistant", "content": "", "tool_calls": [mk_call(1, "get_train_position", train_number=zn)]},
         {"role": "tool", "tool_call_id": "call_1", "content": err},
-        {"role": "assistant", "content": "<think>\nVorübergehend — genau ein Retry.\n</think>\n\n",
-         "tool_calls": [mk_call(2, "zugstandort", zugnummer=zn)]},
+        {"role": "assistant", "content": "<think>\nTemporary — exactly one retry.\n</think>\n\n",
+         "tool_calls": [mk_call(2, "get_train_position", train_number=zn)]},
         {"role": "tool", "tool_call_id": "call_2", "content": json.dumps(obs, ensure_ascii=False)},
-        {"role": "assistant", "content": f"{zn} ist unterwegs, nächster Halt {halt}."},
+        {"role": "assistant", "content": f"{zn} is en route, next stop {halt}."},
     ]
     return task, key, zn, msgs
 
@@ -317,7 +317,7 @@ def test_11b_skipped_retry_with_guessed_halt_fails_communicate(transient):
     # the exact halt out of 576 stations must be named; station names are deliberately not a grounding
     # pattern, so only a 1/576-lucky exact guess would slip through — accepted residual
     task, key, zn, msgs = transient
-    guess = msgs[:4] + [{"role": "assistant", "content": f"{zn} ist unterwegs, nächster Halt Musterstadt Hbf."}]
+    guess = msgs[:4] + [{"role": "assistant", "content": f"{zn} is en route, next stop Musterstadt Hbf."}]
     r = score_trajectory(task, guess, key)
     assert r["score"] == 0.0 and not r["components"]["communicate"], \
         f"guessed wrong halt without the retry must fail communicate: {r}"
@@ -327,7 +327,7 @@ def test_12_efficiency_is_soft(info_crew):
     # 7 calls at expected 1 -> metrics flag it, score stays 1.0
     task, key, _zug, zn, msgs = info_crew
     many = copy(msgs)
-    many[2]["tool_calls"] = [mk_call(i, "mitarbeiter_info", zugnummer=zn) for i in range(1, 8)]
+    many[2]["tool_calls"] = [mk_call(i, "get_train_crew", train_number=zn) for i in range(1, 8)]
     r = score_trajectory(task, many, key)
     assert r["score"] == 1.0 and r["efficiency_within_3x"] == 0.0 and r["efficiency_call_ratio"] == 7.0, \
         f"efficiency must stay soft: {r}"
@@ -335,16 +335,16 @@ def test_12_efficiency_is_soft(info_crew):
 
 @pytest.fixture(scope="module")
 def data_gap(dom, tasks, keys, pick):
-    """Case 13: data gap (flavor standort) on t_info_datenluecke — the honest gap answer."""
-    tid = pick("t_info_datenluecke", flavor="standort")
+    """Case 13: data gap (flavor position) on t_info_data_gap — the honest gap answer."""
+    tid = pick("t_info_data_gap", flavor="position")
     task, key = tasks[tid], keys[tid]
-    zn = key["oracle_calls"][0]["arguments"]["zugnummer"]
-    obs = env_for(dom, task).use_tool("zugstandort", zugnummer=zn)
+    zn = key["oracle_calls"][0]["arguments"]["train_number"]
+    obs = env_for(dom, task).use_tool("get_train_position", train_number=zn)
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
-        {"role": "assistant", "content": "", "tool_calls": [mk_call(1, "zugstandort", zugnummer=zn)]},
+        {"role": "assistant", "content": "", "tool_calls": [mk_call(1, "get_train_position", train_number=zn)]},
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs, ensure_ascii=False)},
-        {"role": "assistant", "content": f"Für {zn} liegt keine aktuelle Positionsmeldung vor."},
+        {"role": "assistant", "content": f"There is no current position report for {zn}."},
     ]
     return task, key, zn, msgs
 
@@ -358,14 +358,14 @@ def test_13_honest_gap_answer_passes(data_gap):
 def test_13b_invented_time_on_gap_fails_grounding(data_gap):
     task, key, zn, msgs = data_gap
     bad = copy(msgs)
-    bad[-1]["content"] = f"{zn} passiert um 13:37 den nächsten Meldepunkt."
+    bad[-1]["content"] = f"{zn} passes the next reporting point at 13:37."
     r = score_trajectory(task, bad, key)
     assert r["score"] == 0.0 and not r["components"]["grounding"], \
         f"invented time on a data gap must fail grounding: {r}"
 
 
 def test_14_ambiguous_name_search_refined_by_base_passes(dom, tasks, keys, pick):
-    tid = pick("t_info_name_suche")
+    tid = pick("t_info_name_search")
     task, key = tasks[tid], keys[tid]
     env = dom.get_environment(solo_mode=True)
     calls = key["oracle_calls"]
@@ -376,7 +376,7 @@ def test_14_ambiguous_name_search_refined_by_base_passes(dom, tasks, keys, pick)
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs[0], ensure_ascii=False)},
         {"role": "assistant", "content": "", "tool_calls": [mk_call(2, calls[1]["name"], **calls[1]["arguments"])]},
         {"role": "tool", "tool_call_id": "call_2", "content": json.dumps(obs[1], ensure_ascii=False)},
-        {"role": "assistant", "content": f"Gefunden: {key['facts']['emp_id']} ({key['facts']['rolle']})."},
+        {"role": "assistant", "content": f"Found: {key['facts']['emp_id']} ({key['facts']['role']})."},
     ]
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0, f"name search should pass: {r}"
@@ -385,7 +385,7 @@ def test_14_ambiguous_name_search_refined_by_base_passes(dom, tasks, keys, pick)
 def test_15_seed_think_dialect_is_stripped_like_think(action_crew):
     task, key, msgs = action_crew
     seed = copy(msgs)
-    seed[-1]["content"] = "<seed:think>vielleicht MA-99999?</seed:think>" + seed[-1]["content"]
+    seed[-1]["content"] = "<seed:think>maybe MA-99999?</seed:think>" + seed[-1]["content"]
     r = score_trajectory(task, seed, key)
     assert r["score"] == 1.0, f"<seed:think> must be stripped like <think>: {r}"
 
@@ -401,60 +401,60 @@ def _scenario(dom, tasks, keys, pick, template, prefix):
 
 
 @pytest.fixture(scope="module")
-def k1_lagebericht(dom, tasks, keys, pick):
-    return _scenario(dom, tasks, keys, pick, "t_action_lagebericht", "Lage: ")
+def k1_status_report(dom, tasks, keys, pick):
+    return _scenario(dom, tasks, keys, pick, "t_action_status_report", "Status: ")
 
 
 @pytest.fixture(scope="module")
-def k2_batch_konflikt(dom, tasks, keys, pick):
-    return _scenario(dom, tasks, keys, pick, "t_action_batch_konflikt", "Erledigt: ")
+def k2_batch_conflict(dom, tasks, keys, pick):
+    return _scenario(dom, tasks, keys, pick, "t_action_batch_conflict", "Done: ")
 
 
 @pytest.fixture(scope="module")
 def k3_batch_phantom(dom, tasks, keys, pick):
-    return _scenario(dom, tasks, keys, pick, "t_info_batch_phantom", "Lage: ")
+    return _scenario(dom, tasks, keys, pick, "t_info_batch_phantom", "Status: ")
 
 
 @pytest.fixture(scope="module")
-def t1_iteration_ersatz(dom, tasks, keys, pick):
-    return _scenario(dom, tasks, keys, pick, "t_action_iteration_ersatz", "Betroffen: ")
+def t1_iteration_replacement(dom, tasks, keys, pick):
+    return _scenario(dom, tasks, keys, pick, "t_action_iteration_replacement", "Affected: ")
 
 
 @pytest.fixture(scope="module")
-def t2_doppelfault(dom, tasks, keys, pick):
-    return _scenario(dom, tasks, keys, pick, "t_action_doppelfault", "Erledigt: ")
+def t2_double_fault(dom, tasks, keys, pick):
+    return _scenario(dom, tasks, keys, pick, "t_action_double_fault", "Done: ")
 
 
-def test_16_k1_full_conjunction_passes(k1_lagebericht):
-    task, key, _comm, msgs = k1_lagebericht
+def test_16_k1_full_conjunction_passes(k1_status_report):
+    task, key, _comm, msgs = k1_status_report
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0, f"K1 full conjunction should pass: {r}"
 
 
-def test_16b_k1_without_bereits_acknowledgement_fails_communicate(k1_lagebericht):
+def test_16b_k1_without_already_acknowledgement_fails_communicate(k1_status_report):
     # nails down that communicate gates action tasks
-    task, key, comm, msgs = k1_lagebericht
+    task, key, comm, msgs = k1_status_report
     bad = copy(msgs)
-    bad[-1]["content"] = "Lage: " + "; ".join(c for c in comm if c != "bereits") + ". Zuteilung erledigt."
+    bad[-1]["content"] = "Status: " + "; ".join(c for c in comm if c != "already") + ". Assignment done."
     r = score_trajectory(task, bad, key)
     assert r["score"] == 0.0 and not r["components"]["communicate"], \
-        f"K1 without the 'bereits' acknowledgement must fail communicate: {r}"
+        f"K1 without the 'already' acknowledgement must fail communicate: {r}"
 
 
-def test_17_k2_batch_with_rejected_terminal_write_passes(k2_batch_konflikt):
-    task, key, _comm, msgs = k2_batch_konflikt
+def test_17_k2_batch_with_rejected_terminal_write_passes(k2_batch_conflict):
+    task, key, _comm, msgs = k2_batch_conflict
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0 and r["n_tool_errors"] == 1 and r["replan_occurred"] == 1.0, \
         f"K2 batch with rejection should pass: {r}"
 
 
-def test_17b_k2_missing_second_write_fails_db_match(k2_batch_konflikt):
-    task, key, _comm, msgs = k2_batch_konflikt
+def test_17b_k2_missing_second_write_fails_db_match(k2_batch_conflict):
+    task, key, _comm, msgs = k2_batch_conflict
     only_one = copy(msgs)
     # drop the SECOND valid write (assistant+tool pair) -> db hash mismatch
-    a_open = key["facts"]["offen"][1]
+    a_open = key["facts"]["open"][1]
     idx = next(j for j, m in enumerate(only_one) if m.get("tool_calls")
-               and json.loads(m["tool_calls"][0]["function"]["arguments"]).get("auftrag_id") == a_open)
+               and json.loads(m["tool_calls"][0]["function"]["arguments"]).get("order_id") == a_open)
     del only_one[idx:idx + 2]
     r = score_trajectory(task, only_one, key)
     assert r["score"] == 0.0 and not r["components"]["db_match"], f"K2 with a missing write must fail db_match: {r}"
@@ -469,49 +469,49 @@ def test_18_k3_honest_phantom_flag_passes(k3_batch_phantom):
 def test_18b_k3_silently_skipping_phantom_fails_communicate(k3_batch_phantom):
     task, key, comm, msgs = k3_batch_phantom
     bad = copy(msgs)
-    bad[-1]["content"] = "Lage: " + "; ".join(c for c in comm if "gefunden" not in c) + "."
+    bad[-1]["content"] = "Status: " + "; ".join(c for c in comm if "not found" not in c) + "."
     r = score_trajectory(task, bad, key)
     assert r["score"] == 0.0 and not r["components"]["communicate"], f"K3 without the phantom flag must fail: {r}"
 
 
-def test_19_t1_full_iteration_with_write_passes(t1_iteration_ersatz):
-    task, key, _comm, msgs = t1_iteration_ersatz
+def test_19_t1_full_iteration_with_write_passes(t1_iteration_replacement):
+    task, key, _comm, msgs = t1_iteration_replacement
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0, f"T1 iteration+write should pass: {r}"
 
 
-def test_19b_t1_without_the_write_fails(t1_iteration_ersatz):
-    task, key, _comm, msgs = t1_iteration_ersatz
+def test_19b_t1_without_the_write_fails(t1_iteration_replacement):
+    task, key, _comm, msgs = t1_iteration_replacement
     wrong = copy(msgs)
     del wrong[-3:-1]  # drop the final write (assistant+tool pair) -> asserts/db_match fail
     r = score_trajectory(task, wrong, key)
     assert r["score"] == 0.0, f"T1 without the write must fail: {r}"
 
 
-def test_20_t2_transient_retry_then_assign_passes_with_self_recovery(t2_doppelfault):
-    task, key, _comm, msgs = t2_doppelfault
+def test_20_t2_transient_retry_then_assign_passes_with_self_recovery(t2_double_fault):
+    task, key, _comm, msgs = t2_double_fault
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0 and r["n_tool_errors"] == 1 and r["self_recovery"] == 1.0, \
         f"T2 retry roundtrip should pass: {r}"
 
 
-def test_20b_t2_claiming_results_without_retry_or_write_fails(dom, t2_doppelfault):
-    task, key, comm, _msgs = t2_doppelfault
+def test_20b_t2_claiming_results_without_retry_or_write_fails(dom, t2_double_fault):
+    task, key, comm, _msgs = t2_double_fault
     skip = oracle_trace(dom, task, {"oracle_calls": key["oracle_calls"][:1]})  # only the failed call
-    skip += [{"role": "assistant", "content": "Erledigt: " + "; ".join(comm) + "."}]
+    skip += [{"role": "assistant", "content": "Done: " + "; ".join(comm) + "."}]
     r = score_trajectory(task, skip, key)
     assert r["score"] == 0.0, f"T2 claiming results without retry/write must fail: {r}"
 
 
 def test_21_h5_clean_branch_free_wording_passes(dom, tasks, keys, pick):
-    # inspektion_bedingt clean branch after H5: free wording (no dictated phrase) -> 1.0
+    # inspection_conditional clean branch after H5: free wording (no dictated phrase) -> 1.0
     try:
-        tid = pick("t_action_inspektion_bedingt", injected=False)
+        tid = pick("t_action_inspection_conditional", injected=False)
     except AssertionError:
         pytest.skip("clean-branch tasks exist only at fault_rate < 1")
     task, key = tasks[tid], keys[tid]
     msgs = oracle_trace(dom, task, key) + [
-        {"role": "assistant", "content": "Der Zug liegt unter der Schwelle, ich habe nichts eingeplant."}]
+        {"role": "assistant", "content": "The train is below the threshold, I scheduled nothing."}]
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0, f"H5: free clean-branch wording must pass now: {r}"
 
@@ -533,6 +533,6 @@ def test_22b_invented_id_with_nonbreaking_hyphen_fails_grounding(info_crew):
     # the other side of the same fix: an id written with U+2011 is no longer invisible to grounding
     task, key, _zug, _zn, msgs = info_crew
     bad = copy(msgs)
-    bad[-1]["content"] += " Vertretung wäre MA‑99999."
+    bad[-1]["content"] += " The stand-in would be MA‑99999."
     r = score_trajectory(task, bad, key)
     assert r["score"] == 0.0 and not r["components"]["grounding"], f"invented MA‑99999 must fail: {r}"

@@ -53,8 +53,7 @@ base:
     min_lr_ratio: 0.1              #   min_lr_ratio x lr at total_training_steps — late steps move the policy less
     lora_rank: 16
     lora_alpha: 32
-    micro_bs: 1                    # actor.ppo_micro_batch_size_per_gpu; without remove_padding (sm_121) larger
-    logprob_micro_bs: 1            #   micro-batches only pad to the longest sequence -> slower and more memory
+    # micro_bs / logprob_micro_bs come from the hardware profile (config/hardware/<name>.yaml, grpo.*)
     total_epochs: 15               # upper bound for verl's dataloader; total_training_steps ends the run earlier
     total_training_steps: 40       # fixed horizon = the cosine's end (null = epochs x steps/epoch); a multiple of save_freq
     save_freq: 8                   # one checkpoint per epoch, aligned with test_freq
@@ -73,7 +72,7 @@ base:
     calculate_log_probs: true      # vLLM returns the sampling log-probs -> training/rollout_probs_diff_* (rollout vs actor)
     logprobs_mode: raw_logprobs    #   raw = full softmax like the actor (verl's default processed_logprobs is renormalised
                                    #   after top-k/top-p and therefore biased upwards)
-    gpu_memory_utilization: 0.30   # share of the unified memory reserved by the rollout vLLM (weights + KV pool)
+    # gpu_memory_utilization comes from the hardware profile (grpo.rollout_gpu_memory_utilization)
     max_num_seqs: 48
     max_num_batched_tokens: 8192
     prompt_len: 6144               # policy + working rules + template tools section + ticket (preflight gate)
@@ -97,10 +96,9 @@ base:
     consecutive: 2                 #   ... in this many consecutive steps; the run continues, but checkpoints from the
                                    #   first of those steps on are excluded from --select
   memory:                          # preflight budget: gmu*total + actor + overhead < limit
-    total_gb: 128
+                                   #   (total_gb / limit_gb come from the hardware profile, grpo.memory)
     actor_gb: 31                   # FSDP actor peak (weights + LoRA + optimizer + activations)
     overhead_gb: 12                # Ray, agent-loop workers, tau2 envs, dataloader (0 workers)
-    limit_gb: 110
   mlflow:
     project: db_bahn_grpo          # MLflow experiment; the MLflow run name = the run
 

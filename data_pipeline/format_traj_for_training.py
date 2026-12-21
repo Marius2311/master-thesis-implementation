@@ -7,8 +7,8 @@ Input : data/generated/sdg/db_traces_sft_train_<teacher>.jsonl (rollout records 
 Output: data/generated/legs/db_traces_chat.jsonl — one {"messages": [...], "_meta": {...}} per line.
 
 Keeps ONLY verified (score==1.0) records. Messages stay OpenAI-style (system with embedded tool schemas,
-user ticket, assistant turns with content "<plan>…</plan>" + tool_calls, role:"tool" observations, final
-German answer) — the chat template renders tool_calls natively at tokenization time. The assistant-only
+user ticket, assistant turns with their visible content + tool_calls (reasoning stays in <think>; there
+is no explicit plan format before WP1), role:"tool" observations, final answer) — the chat template renders tool_calls natively at tokenization time. The assistant-only
 loss mask is applied later by training_pipeline/collator_multiturn.py.
 
 Sanity gates per record: >=1 assistant turn with tool_calls, a non-empty final answer, valid roles.
@@ -42,13 +42,13 @@ DEGEN_MAX_DUP8_RATIO = 0.5
 # (they exist for the verifier's gold replay). Templates whose ticket demands a fallback check
 # ("first choice X, else Y") also need READ calls to make that choice, and those are not in
 # oracle_calls. The >=3x filter below compares against n_tool_calls, which counts ALL calls — so
-# correct traces were dropped (measured on the wave-3.5 run: 102 tasks, 77 crew_doppelt + 25 crew,
+# correct traces were dropped (measured on the wave-3.5 run: 102 tasks, 77 crew_duplicate + 25 crew,
 # with an observed maximum of 4 resp. 3 calls, i.e. no flailing at all).
 # Values = the minimal sensible path INCLUDING reads. If expected_calls is ever fixed at the source
 # in gen_tasks.py, this table MUST go — otherwise the correction applies twice and the filter goes slack.
 EXPECTED_CALLS_OVERRIDE = {
-    "t_action_crew_doppelt": 3,   # check current crew + check first choice + assign
-    "t_action_crew":         2,   # check + assign
+    "t_action_crew_duplicate": 3,   # check current crew + check first choice + assign
+    "t_action_crew":           2,   # check + assign
 }
 
 VALID_ROLES = {"system", "user", "assistant", "tool"}

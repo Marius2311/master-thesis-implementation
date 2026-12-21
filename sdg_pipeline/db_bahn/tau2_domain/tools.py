@@ -1,16 +1,19 @@
 """
 sdg_pipeline/db_bahn/tau2_domain/tools.py
 =========================================
-BahnTools: the executable tool sandbox for the `db_bahn` domain (internal Deutsche-Bahn employee
-assistant). READ tools query the frozen world-state; WRITE tools mutate it (re-executed during tau2's
-DB-state reward replay). Non-@is_tool `assert_*` methods back task `env_assertions`. German docstrings
-become the tool schema the teacher/student sees. Lookups query the DB live so they stay correct after writes.
+BahnTools: the executable tool sandbox for the `db_bahn` domain (an internal assistant for railway
+operations staff). READ tools query the frozen world-state; WRITE tools mutate it (re-executed during
+tau2's DB-state reward replay). Non-@is_tool `assert_*` methods back task `env_assertions`; `inject_*`
+methods are fault injections, callable only through task initialization_actions. The tool docstrings
+become the tool schema the teacher/student sees, so they are written for the agent. Lookups query the
+DB live so they stay correct after writes.
 
-Wave 2 (2026-07-08): three search READ tools (zuege_suchen / mitarbeiter_suchen / wartung_liste — tasks
-without pre-given ids) and business-rule validation on the WRITE tools (role/qualification/duplicate gates,
-terminal maintenance status, date format). A rejected WRITE raises a German ValueError which the rollout
-harness returns to the agent as a tool-error observation — that is the runtime-fault replan surprise.
-Search tools require >=1 filter and page at MAX_TREFFER rows (bounded observations, deterministic order).
+Search tools require >=1 filter and page at MAX_HITS rows (bounded observations, deterministic order).
+WRITE tools validate business rules (role/qualification/duplicate gates, terminal maintenance status,
+date format). A rejected WRITE raises a ValueError, which the rollout harness returns to the agent as a
+tool-error observation: the "visible failure" deviation kind (Methodology §3.2).
+
+The domain was translated from German in WP0 (decision D1); docs/glossary-de-en.md lists every name.
 """
 
 import re
@@ -22,24 +25,28 @@ from sdg_pipeline.db_bahn.tau2_domain.data_model import (
     Assignment, BahnDB, MaintenanceOrder,
 )
 
-MAX_TREFFER = 10  # search-tool page size: bounded observations, deterministic first hit
-MIN_UMSTIEG_MIN = 5  # minimum transfer buffer for anschluss_pruefen (documented in the tool schema)
-# wave 3: READ tools that can carry a pending transient fault (never WRITE — a transient WRITE
-# would crash the verifier's gold-action replay)
-TRANSIENT_TOOLS = ("zugstandort", "verspaetung")
-TRANSIENT_MSG = ("Echtzeitdienst vorübergehend nicht erreichbar — bitte denselben Aufruf "
-                 "erneut versuchen.")
-MAINT_STATUSES = ("geplant", "in_Arbeit", "abgeschlossen", "überfällig")
-SEVERITIES = ("niedrig", "mittel", "hoch")
+MAX_HITS = 10  # search-tool page size: bounded observations, deterministic first hit
+MIN_TRANSFER_MIN = 5  # minimum transfer buffer for check_connection (documented in the tool schema)
+# READ tools that can carry a pending transient fault (never WRITE: a transient WRITE would crash the
+# verifier's gold-action replay)
+TRANSIENT_TOOLS = ("get_train_position", "get_delay")
+# The word "temporarily" is the retry marker: the policy allows exactly one identical retry after it,
+# and data_pipeline/build_sft_mix.py exempts such retries from the repeated-call filter.
+TRANSIENT_MARKER = "temporarily"
+TRANSIENT_MSG = ("Real-time service temporarily unavailable — please retry the same call.")
+DRIVER_ROLE = "train driver"
+MAINT_STATUSES = ("planned", "in_progress", "completed", "overdue")
+TERMINAL_STATUS = "completed"
+SEVERITIES = ("low", "medium", "high")
 # products that carry a matching driver qualification in the seeded world; other products
 # (ECE/RJ/EN/…) have no qualification counterpart -> no qualification gate for them
-QUALI_PRODUKTE = ("ICE", "IC", "EC")
+QUALIFIED_PRODUCTS = ("ICE", "IC", "EC")
 DUE_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
 HHMM_RE = re.compile(r"^\d{2}:\d{2}$")
 
 
 class BahnTools(ToolKitBase):
-    """Werkzeuge des internen DB-Mitarbeiter-Assistenten (Fahrplan, Verspätung, Standort, Wartung, Personal)."""
+    """Tools of the internal railway operations assistant (timetable, delays, positions, maintenance, staff)."""
 
     db: BahnDB
 
@@ -47,12 +54,12 @@ class BahnTools(ToolKitBase):
         super().__init__(db)
 
     # --- helpers (not tools) --------------------------------------------------------------
-    def _find_trip(self, zugnummer: str):
-        z = (zugnummer or "").strip().lower()
+    def _find_trip(self, train_number: str):
+        z = (train_number or "").strip().lower()
         for t in self.db.trips.values():
-            if t.zugnummer.lower() == z:
+            if t.train_number.lower() == z:
                 return t
-        raise ValueError(f"Zug '{zugnummer}' nicht gefunden.")
+        raise ValueError(f"Train '{train_number}' not found.")
 
     def _station_name(self, station_id: str) -> str:
         s = self.db.stations.get(station_id)
@@ -61,7 +68,7 @@ class BahnTools(ToolKitBase):
     def _trip_delay_min(self, trip_id: str):
         ds = [d for d in self.db.delays if d.trip_id == trip_id]
         if not ds:
-            return 0, "", "pünktlich"
+            return 0, "", "on time"
         worst = max(ds, key=lambda d: d.delay_sec)
         return worst.delay_sec // 60, worst.cause, worst.remark
 
@@ -77,7 +84,7 @@ class BahnTools(ToolKitBase):
         return (int(later[:2]) * 60 + int(later[3:5])) - (int(earlier[:2]) * 60 + int(earlier[3:5]))
 
     def _transient_gate(self, tool_name: str) -> None:
-        """Wave 3 (D16): consume a pending transient fault -> raise a RETRYABLE error once.
+        """Consume a pending transient fault -> raise a RETRYABLE error once.
         The counter lives in a BahnDB PrivateAttr, so the verifier replay (same init actions,
         same call order) fails identically while db_match/no_write hashes stay unaffected."""
         if self.db._transient.get(tool_name, 0) > 0:
@@ -86,141 +93,143 @@ class BahnTools(ToolKitBase):
 
     # --- READ tools -----------------------------------------------------------------------
     @is_tool(ToolType.READ)
-    def fahrplan(self, zugnummer: str) -> dict:
+    def get_timetable(self, train_number: str) -> dict:
         """
-        Gibt den Fahrplan (Halte mit An-/Abfahrtszeiten) eines Zuges zurück.
+        Returns the timetable of a train (stops with arrival and departure times).
 
         Args:
-            zugnummer: Die Zugnummer, z. B. "ICE 1562".
+            train_number: The train number, e.g. "ICE 1562".
 
         Returns:
-            Fahrplan mit Start, Ziel und der Halteliste.
+            Timetable with origin, destination and the list of stops.
         """
-        t = self._find_trip(zugnummer)
+        t = self._find_trip(train_number)
         stops = sorted([s for s in self.db.schedule if s.trip_id == t.trip_id], key=lambda s: s.seq)
-        return {"zugnummer": t.zugnummer, "produkt": t.product,
-                "von": self._station_name(t.origin_station), "nach": self._station_name(t.dest_station),
-                "abfahrt": t.dep_time, "ankunft": t.arr_time,
-                "halte": [{"station": self._station_name(s.station_id), "an": s.arr, "ab": s.dep} for s in stops]}
+        return {"train_number": t.train_number, "product": t.product,
+                "origin": self._station_name(t.origin_station),
+                "destination": self._station_name(t.dest_station),
+                "departure": t.dep_time, "arrival": t.arr_time,
+                "stops": [{"station": self._station_name(s.station_id), "arr": s.arr, "dep": s.dep}
+                          for s in stops]}
 
     @is_tool(ToolType.READ)
-    def verspaetung(self, zugnummer: str) -> dict:
+    def get_delay(self, train_number: str) -> dict:
         """
-        Gibt die aktuelle Verspätung eines Zuges in Minuten samt Grund zurück.
+        Returns the current delay of a train in minutes, with its cause.
 
         Args:
-            zugnummer: Die Zugnummer, z. B. "ICE 1562".
+            train_number: The train number, e.g. "ICE 1562".
 
         Returns:
-            Verspätung in Minuten, Grund und eine Meldung.
+            Delay in minutes, cause and a remark.
         """
-        self._transient_gate("verspaetung")
-        t = self._find_trip(zugnummer)
+        self._transient_gate("get_delay")
+        t = self._find_trip(train_number)
         mins, cause, remark = self._trip_delay_min(t.trip_id)
-        return {"zugnummer": t.zugnummer, "verspaetung_minuten": mins, "grund": cause, "meldung": remark}
+        return {"train_number": t.train_number, "delay_minutes": mins, "cause": cause, "remark": remark}
 
     @is_tool(ToolType.READ)
-    def zugstandort(self, zugnummer: str) -> dict:
+    def get_train_position(self, train_number: str) -> dict:
         """
-        Gibt den aktuellen (interpolierten) Standort eines fahrenden Zuges zurück.
+        Returns the current (interpolated) position of a running train.
 
         Args:
-            zugnummer: Die Zugnummer, z. B. "ICE 1562".
+            train_number: The train number, e.g. "ICE 1562".
 
         Returns:
-            Standort (Koordinaten, Fortschritt, nächster Halt) oder Status "nicht_unterwegs".
+            Position (coordinates, progress, next stop) or status "not_en_route".
         """
-        self._transient_gate("zugstandort")
-        t = self._find_trip(zugnummer)
+        self._transient_gate("get_train_position")
+        t = self._find_trip(train_number)
         p = next((p for p in self.db.positions if p.trip_id == t.trip_id), None)
         if p is None:
-            return {"zugnummer": t.zugnummer, "status": "nicht_unterwegs"}
-        return {"zugnummer": t.zugnummer, "status": "unterwegs", "lat": p.lat, "lon": p.lon,
-                "fortschritt_prozent": p.progress_pct,
-                "naechster_halt": self._station_name(p.next_station_id) if p.next_station_id else None,
-                "quelle": p.source}
+            return {"train_number": t.train_number, "status": "not_en_route"}
+        return {"train_number": t.train_number, "status": "en_route", "lat": p.lat, "lon": p.lon,
+                "progress_percent": p.progress_pct,
+                "next_stop": self._station_name(p.next_station_id) if p.next_station_id else None,
+                "source": p.source}
 
     @is_tool(ToolType.READ)
-    def wartung_status(self, kennung: str) -> dict:
+    def get_maintenance_status(self, identifier: str) -> dict:
         """
-        Gibt die Wartungsaufträge für ein Fahrzeug zurück. `kennung` darf eine Zugnummer
-        (dann wird das zugeordnete Fahrzeug genommen) oder direkt eine Fahrzeug-ID sein.
+        Returns the maintenance orders of a vehicle. `identifier` may be a train number (then the
+        vehicle assigned to that train is used) or a vehicle id directly.
 
         Args:
-            kennung: Zugnummer (z. B. "ICE 1562") oder Fahrzeug-ID (z. B. "ICE4-9001").
+            identifier: Train number (e.g. "ICE 1562") or vehicle id (e.g. "ICE4-9001").
 
         Returns:
-            Fahrzeug-ID und die Liste der Wartungsaufträge.
+            The vehicle id and the list of its maintenance orders.
         """
-        vid = kennung.strip()
+        vid = identifier.strip()
         if vid not in self.db.vehicles:
             try:
-                vid = self._find_trip(kennung).vehicle_id
+                vid = self._find_trip(identifier).vehicle_id
             except ValueError:
-                raise ValueError(f"Weder Zug noch Fahrzeug '{kennung}' gefunden.")
+                raise ValueError(f"Neither a train nor a vehicle '{identifier}' found.")
         orders = [o.model_dump() for o in self.db.maintenance_orders.values() if o.vehicle_id == vid]
-        return {"fahrzeug_id": vid, "wartungsauftraege": orders}
+        return {"vehicle_id": vid, "maintenance_orders": orders}
 
     @is_tool(ToolType.READ)
-    def mitarbeiter_info(self, zugnummer: str) -> dict:
+    def get_train_crew(self, train_number: str) -> dict:
         """
-        Gibt die einem Zug zugeteilte Besatzung (Mitarbeiter + Rollen) zurück.
+        Returns the crew assigned to a train (employees and their roles).
 
         Args:
-            zugnummer: Die Zugnummer, z. B. "ICE 1562".
+            train_number: The train number, e.g. "ICE 1562".
 
         Returns:
-            Zugnummer und die Liste der zugeteilten Mitarbeiter.
+            The train number and the list of assigned employees.
         """
-        t = self._find_trip(zugnummer)
+        t = self._find_trip(train_number)
         crew = []
         for a in self.db.assignments:
             if a.trip_id == t.trip_id:
                 e = self.db.employees.get(a.emp_id)
-                crew.append({"mitarbeiter_id": a.emp_id, "name": e.name if e else a.emp_id,
-                             "rolle": a.role, "heimatbasis": e.home_base if e else None})
-        return {"zugnummer": t.zugnummer, "besatzung": crew}
+                crew.append({"employee_id": a.emp_id, "name": e.name if e else a.emp_id,
+                             "role": a.role, "home_base": e.home_base if e else None})
+        return {"train_number": t.train_number, "crew": crew}
 
-    # --- READ search tools (wave 2: tasks WITHOUT pre-given ids) ---------------------------
+    # --- READ search tools (tasks WITHOUT pre-given ids) ---------------------------------
     def _page(self, rows: list[dict]) -> dict:
-        out = {"treffer_gesamt": len(rows), "treffer": rows[:MAX_TREFFER]}
-        if len(rows) > MAX_TREFFER:
-            out["hinweis"] = f"Nur die ersten {MAX_TREFFER} Treffer angezeigt — Filter enger setzen."
+        out = {"total_hits": len(rows), "hits": rows[:MAX_HITS]}
+        if len(rows) > MAX_HITS:
+            out["note"] = f"Only the first {MAX_HITS} hits are shown — narrow the filters."
         return out
 
     @is_tool(ToolType.READ)
-    def zuege_suchen(self, von: Optional[str] = None, nach: Optional[str] = None,
-                     produkt: Optional[str] = None,
-                     min_verspaetung_minuten: Optional[int] = None) -> dict:
+    def search_trains(self, origin: Optional[str] = None, destination: Optional[str] = None,
+                      product: Optional[str] = None,
+                      min_delay_minutes: Optional[int] = None) -> dict:
         """
-        Sucht Züge nach Startbahnhof, Zielbahnhof, Zuggattung und/oder Mindestverspätung.
-        Mindestens ein Filter ist erforderlich. Liefert höchstens 10 Treffer (nach Abfahrtszeit
-        sortiert); die Zeilen enthalten keine Verspätung — dafür `verspaetung(zugnummer)` aufrufen.
+        Searches trains by origin station, destination station, product and/or minimum delay.
+        At least one filter is required. Returns at most 10 hits (sorted by departure time);
+        the rows contain no delay — call `get_delay(train_number)` for that.
 
         Args:
-            von: Name des Startbahnhofs oder ein Teil davon, z. B. "Berlin Hbf".
-            nach: Name des Zielbahnhofs oder ein Teil davon.
-            produkt: Zuggattung, z. B. "ICE", "IC", "EC".
-            min_verspaetung_minuten: Nur Züge mit mindestens dieser aktuellen Verspätung in Minuten.
+            origin: Name of the origin station or part of it, e.g. "Berlin Hbf".
+            destination: Name of the destination station or part of it.
+            product: Train product, e.g. "ICE", "IC", "EC".
+            min_delay_minutes: Only trains with at least this current delay in minutes.
 
         Returns:
-            treffer_gesamt und die Liste der Züge (zugnummer, produkt, von, nach, abfahrt).
+            total_hits and the list of trains (train_number, product, origin, destination, departure).
         """
-        if von is None and nach is None and produkt is None and min_verspaetung_minuten is None:
-            raise ValueError("Bitte mindestens einen Filter angeben (von, nach, produkt, min_verspaetung_minuten).")
-        if min_verspaetung_minuten is not None:
+        if origin is None and destination is None and product is None and min_delay_minutes is None:
+            raise ValueError("Please give at least one filter (origin, destination, product, min_delay_minutes).")
+        if min_delay_minutes is not None:
             try:
-                min_verspaetung_minuten = int(min_verspaetung_minuten)
+                min_delay_minutes = int(min_delay_minutes)
             except (TypeError, ValueError):
-                raise ValueError("min_verspaetung_minuten muss eine ganze Zahl (Minuten) sein.")
+                raise ValueError("min_delay_minutes must be a whole number (minutes).")
         max_delay: dict[str, int] = {}
-        if min_verspaetung_minuten is not None:  # one pass over delays, not trips x delays
+        if min_delay_minutes is not None:  # one pass over delays, not trips x delays
             for d in self.db.delays:
                 if d.delay_sec > max_delay.get(d.trip_id, -1):
                     max_delay[d.trip_id] = d.delay_sec
-        v = (von or "").strip().lower()
-        n = (nach or "").strip().lower()
-        p = (produkt or "").strip().lower()
+        v = (origin or "").strip().lower()
+        n = (destination or "").strip().lower()
+        p = (product or "").strip().lower()
         rows = []
         for t in self.db.trips.values():
             if v and v not in self._station_name(t.origin_station).lower():
@@ -229,49 +238,49 @@ class BahnTools(ToolKitBase):
                 continue
             if p and t.product.lower() != p:
                 continue
-            if min_verspaetung_minuten is not None and \
-                    max_delay.get(t.trip_id, 0) // 60 < min_verspaetung_minuten:
+            if min_delay_minutes is not None and \
+                    max_delay.get(t.trip_id, 0) // 60 < min_delay_minutes:
                 continue
-            rows.append({"zugnummer": t.zugnummer, "produkt": t.product,
-                         "von": self._station_name(t.origin_station),
-                         "nach": self._station_name(t.dest_station), "abfahrt": t.dep_time})
-        rows.sort(key=lambda r: (r["abfahrt"], r["zugnummer"]))
+            rows.append({"train_number": t.train_number, "product": t.product,
+                         "origin": self._station_name(t.origin_station),
+                         "destination": self._station_name(t.dest_station), "departure": t.dep_time})
+        rows.sort(key=lambda r: (r["departure"], r["train_number"]))
         return self._page(rows)
 
     @is_tool(ToolType.READ)
-    def mitarbeiter_suchen(self, rolle: Optional[str] = None, heimatbasis: Optional[str] = None,
-                           qualifikation: Optional[str] = None,
-                           verfuegbar_um: Optional[str] = None,
-                           name: Optional[str] = None) -> dict:
+    def search_employees(self, role: Optional[str] = None, home_base: Optional[str] = None,
+                         qualification: Optional[str] = None,
+                         available_at: Optional[str] = None,
+                         name: Optional[str] = None) -> dict:
         """
-        Sucht Mitarbeiter nach Rolle, Heimatbasis, Qualifikation, Schichtverfügbarkeit und/oder Name.
-        Mindestens ein Filter ist erforderlich. Liefert höchstens 10 Treffer, aufsteigend nach
-        Mitarbeiter-ID sortiert (der erste Treffer ist die kleinste ID). Achtung: Namen sind NICHT
-        eindeutig — bei mehreren Treffern mit weiteren Filtern (heimatbasis, rolle) eingrenzen.
+        Searches employees by role, home base, qualification, shift availability and/or name.
+        At least one filter is required. Returns at most 10 hits, sorted by ascending employee id
+        (the first hit is the smallest id). Note: names are NOT unique — with several hits, narrow
+        down with further filters (home_base, role).
 
         Args:
-            rolle: z. B. "Lokführer", "Zugbegleiter", "Techniker", "Disponent".
-            heimatbasis: Name der Heimatbasis oder ein Teil davon.
-            qualifikation: Erforderliche Qualifikation, z. B. "ICE", "IC", "EC", "Nacht", "Gefahrgut".
-            verfuegbar_um: Uhrzeit "HH:MM" — nur Mitarbeiter, deren Schicht diese Zeit abdeckt.
-            name: Vor- und/oder Nachname oder ein Teil davon, z. B. "Wagner".
+            role: e.g. "train driver", "conductor", "technician", "dispatcher".
+            home_base: Name of the home base or part of it.
+            qualification: Required qualification, e.g. "ICE", "IC", "EC", "night", "dangerous goods".
+            available_at: Time "HH:MM" — only employees whose shift covers this time.
+            name: First and/or last name or part of it, e.g. "Wagner".
 
         Returns:
-            treffer_gesamt und die Liste (mitarbeiter_id, name, rolle, heimatbasis, qualifikationen, schicht).
+            total_hits and the list (employee_id, name, role, home_base, qualifications, shift).
         """
-        if rolle is None and heimatbasis is None and qualifikation is None \
-                and verfuegbar_um is None and name is None:
-            raise ValueError("Bitte mindestens einen Filter angeben (rolle, heimatbasis, qualifikation, verfuegbar_um, name).")
-        if verfuegbar_um is not None:
-            verfuegbar_um = verfuegbar_um.strip()
-            if not HHMM_RE.match(verfuegbar_um):
-                raise ValueError('verfuegbar_um muss das Format "HH:MM" haben, z. B. "06:30".')
+        if role is None and home_base is None and qualification is None \
+                and available_at is None and name is None:
+            raise ValueError("Please give at least one filter (role, home_base, qualification, available_at, name).")
+        if available_at is not None:
+            available_at = available_at.strip()
+            if not HHMM_RE.match(available_at):
+                raise ValueError('available_at must have the format "HH:MM", e.g. "06:30".')
         shift_of = {}
         for s in self.db.shifts:
             shift_of.setdefault(s.emp_id, s)
-        ro = (rolle or "").strip().lower()
-        hb = (heimatbasis or "").strip().lower()
-        q = (qualifikation or "").strip().lower()
+        ro = (role or "").strip().lower()
+        hb = (home_base or "").strip().lower()
+        q = (qualification or "").strip().lower()
         nm = (name or "").strip().lower()
         rows = []
         for emp_id in sorted(self.db.employees):
@@ -285,58 +294,57 @@ class BahnTools(ToolKitBase):
             if nm and nm not in e.name.lower():
                 continue
             sh = shift_of.get(emp_id)
-            if verfuegbar_um is not None and not (sh and sh.start <= verfuegbar_um <= sh.end):
+            if available_at is not None and not (sh and sh.start <= available_at <= sh.end):
                 continue
-            rows.append({"mitarbeiter_id": e.emp_id, "name": e.name, "rolle": e.role,
-                         "heimatbasis": e.home_base, "qualifikationen": e.qualifications,
-                         "schicht": f"{sh.start}–{sh.end}" if sh else None})
+            rows.append({"employee_id": e.emp_id, "name": e.name, "role": e.role,
+                         "home_base": e.home_base, "qualifications": e.qualifications,
+                         "shift": f"{sh.start}–{sh.end}" if sh else None})
         return self._page(rows)
 
     @is_tool(ToolType.READ)
-    def mitarbeiter_details(self, mitarbeiter_id: str) -> dict:
+    def get_employee_details(self, employee_id: str) -> dict:
         """
-        Gibt die Stammdaten EINES Mitarbeiters per ID zurück (Rolle, Heimatbasis, Qualifikationen, Schicht).
-        Nutze das, um eine BEKANNTE Person zu prüfen (z. B. eine ID aus dem Auftrag) — statt sie über
-        mitarbeiter_suchen zu erraten (dessen Trefferliste ist auf 10 gekürzt und eignet sich nicht zum
-        Verifizieren einer bestimmten ID).
+        Returns the master data of ONE employee by id (role, home base, qualifications, shift).
+        Use this to check a KNOWN person (e.g. an id from the request) — instead of guessing via
+        search_employees (its hit list is cut at 10 and is not suited to verifying a specific id).
 
         Args:
-            mitarbeiter_id: Die Mitarbeiter-ID, z. B. "MA-4471".
+            employee_id: The employee id, e.g. "MA-4471".
 
         Returns:
-            Stammdaten (mitarbeiter_id, name, rolle, heimatbasis, qualifikationen, schicht).
+            Master data (employee_id, name, role, home_base, qualifications, shift).
         """
-        e = self.db.employees.get(mitarbeiter_id.strip())
+        e = self.db.employees.get(employee_id.strip())
         if e is None:
-            raise ValueError(f"Mitarbeiter '{mitarbeiter_id}' nicht gefunden.")
+            raise ValueError(f"Employee '{employee_id}' not found.")
         sh = next((s for s in self.db.shifts if s.emp_id == e.emp_id), None)
-        return {"mitarbeiter_id": e.emp_id, "name": e.name, "rolle": e.role,
-                "heimatbasis": e.home_base, "qualifikationen": e.qualifications,
-                "schicht": f"{sh.start}–{sh.end}" if sh else None}
+        return {"employee_id": e.emp_id, "name": e.name, "role": e.role,
+                "home_base": e.home_base, "qualifications": e.qualifications,
+                "shift": f"{sh.start}–{sh.end}" if sh else None}
 
     @is_tool(ToolType.READ)
-    def wartung_liste(self, status: Optional[str] = None, depot: Optional[str] = None,
-                      faellig_vor: Optional[str] = None, schweregrad: Optional[str] = None) -> dict:
+    def list_maintenance_orders(self, status: Optional[str] = None, depot: Optional[str] = None,
+                                due_before: Optional[str] = None, severity: Optional[str] = None) -> dict:
         """
-        Sucht Wartungsaufträge flottenweit nach Status, Depot, Fälligkeit und/oder Schweregrad.
-        Mindestens ein Filter ist erforderlich. Liefert höchstens 10 Treffer, die dringendsten
-        (früheste Fälligkeit) zuerst.
+        Searches maintenance orders across the fleet by status, depot, due date and/or severity.
+        At least one filter is required. Returns at most 10 hits, the most urgent (earliest due)
+        first.
 
         Args:
-            status: "geplant", "in_Arbeit", "abgeschlossen" oder "überfällig".
-            depot: Depotname oder ein Teil davon.
-            faellig_vor: Nur Aufträge fällig vor diesem Zeitpunkt ("YYYY-MM-DD" oder "YYYY-MM-DD HH:MM").
-            schweregrad: "niedrig", "mittel" oder "hoch".
+            status: "planned", "in_progress", "completed" or "overdue".
+            depot: Depot name or part of it.
+            due_before: Only orders due before this point in time ("YYYY-MM-DD" or "YYYY-MM-DD HH:MM").
+            severity: "low", "medium" or "high".
 
         Returns:
-            treffer_gesamt und die Liste der Aufträge (order_id, vehicle_id, type, status, depot, due_at, severity).
+            total_hits and the list of orders (order_id, vehicle_id, type, status, depot, due_at, severity).
         """
-        if status is None and depot is None and faellig_vor is None and schweregrad is None:
-            raise ValueError("Bitte mindestens einen Filter angeben (status, depot, faellig_vor, schweregrad).")
+        if status is None and depot is None and due_before is None and severity is None:
+            raise ValueError("Please give at least one filter (status, depot, due_before, severity).")
         if status is not None and status not in MAINT_STATUSES:
-            raise ValueError(f"Ungültiger Status '{status}'. Erlaubt: {', '.join(MAINT_STATUSES)}.")
-        if schweregrad is not None and schweregrad not in SEVERITIES:
-            raise ValueError(f"Ungültiger Schweregrad '{schweregrad}'. Erlaubt: {', '.join(SEVERITIES)}.")
+            raise ValueError(f"Invalid status '{status}'. Allowed: {', '.join(MAINT_STATUSES)}.")
+        if severity is not None and severity not in SEVERITIES:
+            raise ValueError(f"Invalid severity '{severity}'. Allowed: {', '.join(SEVERITIES)}.")
         dp = (depot or "").strip().lower()
         rows = []
         for o in self.db.maintenance_orders.values():
@@ -344,213 +352,217 @@ class BahnTools(ToolKitBase):
                 continue
             if dp and dp not in o.depot.lower():
                 continue
-            if faellig_vor is not None and not o.due_at < faellig_vor.strip():
+            if due_before is not None and not o.due_at < due_before.strip():
                 continue
-            if schweregrad is not None and o.severity != schweregrad:
+            if severity is not None and o.severity != severity:
                 continue
             rows.append(o.model_dump())
         rows.sort(key=lambda r: (r["due_at"], r["order_id"]))
         return self._page(rows)
 
     @is_tool(ToolType.READ)
-    def anschluss_pruefen(self, zubringer_zugnummer: str, anschluss_zugnummer: str,
-                          umsteigebahnhof: Optional[str] = None) -> dict:
+    def check_connection(self, feeder_train_number: str, connecting_train_number: str,
+                         transfer_station: Optional[str] = None) -> dict:
         """
-        Prüft, ob der Anschluss vom Zubringer-Zug auf den Anschluss-Zug erreichbar ist.
-        Berücksichtigt die aktuellen Verspätungen beider Züge; ein Umstieg braucht mindestens
-        5 Minuten Puffer. Ohne `umsteigebahnhof` werden alle gemeinsamen Halte geprüft.
+        Checks whether the connection from the feeder train to the connecting train can be made.
+        Takes the current delays of both trains into account; a transfer needs a buffer of at
+        least 5 minutes. Without `transfer_station`, all common stops are checked.
 
         Args:
-            zubringer_zugnummer: Zugnummer des ankommenden Zuges, z. B. "ICE 1562".
-            anschluss_zugnummer: Zugnummer des Anschluss-Zuges.
-            umsteigebahnhof: Name des Umsteigebahnhofs oder ein Teil davon (optional).
+            feeder_train_number: Train number of the arriving train, e.g. "ICE 1562".
+            connecting_train_number: Train number of the connecting train.
+            transfer_station: Name of the transfer station or part of it (optional).
 
         Returns:
-            Pro gemeinsamem Halt: effektive Ankunft/Abfahrt (inkl. Verspätung), puffer_minuten und
-            anschluss_erreichbar — oder status "kein_gemeinsamer_bahnhof".
+            Per common stop: effective arrival/departure (incl. delay), buffer_minutes and
+            connection_reachable — or status "no_common_station".
         """
-        zu = self._find_trip(zubringer_zugnummer)
-        an = self._find_trip(anschluss_zugnummer)
-        zu_delay, _, _ = self._trip_delay_min(zu.trip_id)
-        an_delay, _, _ = self._trip_delay_min(an.trip_id)
-        an_stops = {s.station_id: s for s in self.db.schedule if s.trip_id == an.trip_id}
-        want = (umsteigebahnhof or "").strip().lower()
+        fd = self._find_trip(feeder_train_number)
+        cn = self._find_trip(connecting_train_number)
+        fd_delay, _, _ = self._trip_delay_min(fd.trip_id)
+        cn_delay, _, _ = self._trip_delay_min(cn.trip_id)
+        cn_stops = {s.station_id: s for s in self.db.schedule if s.trip_id == cn.trip_id}
+        want = (transfer_station or "").strip().lower()
         rows = []
-        for s in sorted((x for x in self.db.schedule if x.trip_id == zu.trip_id), key=lambda x: x.seq):
-            other = an_stops.get(s.station_id)
+        for s in sorted((x for x in self.db.schedule if x.trip_id == fd.trip_id), key=lambda x: x.seq):
+            other = cn_stops.get(s.station_id)
             if other is None:
                 continue
             station = self._station_name(s.station_id)
             if want and want not in station.lower():
                 continue
-            ank_eff = self._hhmm_add(s.arr, zu_delay)
-            abf_eff = self._hhmm_add(other.dep, an_delay)
-            puffer = self._hhmm_diff(abf_eff, ank_eff)
-            rows.append({"umsteigebahnhof": station,
-                         "ankunft_zubringer_plan": s.arr, "ankunft_zubringer_effektiv": ank_eff,
-                         "abfahrt_anschluss_plan": other.dep, "abfahrt_anschluss_effektiv": abf_eff,
-                         "verspaetung_zubringer_minuten": zu_delay,
-                         "verspaetung_anschluss_minuten": an_delay,
-                         "puffer_minuten": puffer,
-                         "anschluss_erreichbar": puffer >= MIN_UMSTIEG_MIN})
+            arr_eff = self._hhmm_add(s.arr, fd_delay)
+            dep_eff = self._hhmm_add(other.dep, cn_delay)
+            buffer = self._hhmm_diff(dep_eff, arr_eff)
+            rows.append({"transfer_station": station,
+                         "feeder_arrival_planned": s.arr, "feeder_arrival_effective": arr_eff,
+                         "connection_departure_planned": other.dep,
+                         "connection_departure_effective": dep_eff,
+                         "feeder_delay_minutes": fd_delay,
+                         "connection_delay_minutes": cn_delay,
+                         "buffer_minutes": buffer,
+                         "connection_reachable": buffer >= MIN_TRANSFER_MIN})
         if not rows:
-            return {"zubringer": zu.zugnummer, "anschluss": an.zugnummer,
-                    "status": "kein_gemeinsamer_bahnhof"}
-        return {"zubringer": zu.zugnummer, "anschluss": an.zugnummer, "umstiege": rows}
+            return {"feeder": fd.train_number, "connection": cn.train_number,
+                    "status": "no_common_station"}
+        return {"feeder": fd.train_number, "connection": cn.train_number, "transfers": rows}
 
     # --- WRITE tools (mutate state -> re-executed during DB-state reward replay) -----------
     @is_tool(ToolType.WRITE)
-    def wartung_einplanen(self, fahrzeug_id: str, typ: str, faellig_am: str, depot: Optional[str] = None) -> dict:
+    def schedule_maintenance(self, vehicle_id: str, maintenance_type: str, due_at: str,
+                             depot: Optional[str] = None) -> dict:
         """
-        Legt einen neuen Wartungsauftrag für ein Fahrzeug an.
+        Creates a new maintenance order for a vehicle.
 
         Args:
-            fahrzeug_id: Die Fahrzeug-ID, z. B. "ICE4-9001".
-            typ: Art der Wartung (z. B. "Inspektion", "Reparatur", "Radsatztausch").
-            faellig_am: Fälligkeitszeitpunkt als "YYYY-MM-DD HH:MM".
-            depot: Optionales Depot; sonst das Heimatdepot des Fahrzeugs.
+            vehicle_id: The vehicle id, e.g. "ICE4-9001".
+            maintenance_type: Kind of maintenance (e.g. "inspection", "repair", "wheelset replacement").
+            due_at: Due time as "YYYY-MM-DD HH:MM".
+            depot: Optional depot; otherwise the vehicle's home depot.
 
         Returns:
-            Den angelegten Wartungsauftrag.
+            The created maintenance order.
         """
-        v = self.db.vehicles.get(fahrzeug_id.strip())
+        v = self.db.vehicles.get(vehicle_id.strip())
         if v is None:
-            raise ValueError(f"Fahrzeug '{fahrzeug_id}' nicht gefunden.")
-        if not DUE_AT_RE.match((faellig_am or "").strip()):
-            raise ValueError('Ungültiges Format für faellig_am. Erwartet "YYYY-MM-DD HH:MM", z. B. "2026-07-05 06:00".')
+            raise ValueError(f"Vehicle '{vehicle_id}' not found.")
+        if not DUE_AT_RE.match((due_at or "").strip()):
+            raise ValueError('Invalid format for due_at. Expected "YYYY-MM-DD HH:MM", e.g. "2026-07-05 06:00".')
         if depot is not None:
             depots = {veh.home_depot for veh in self.db.vehicles.values()}
             if depot.strip() not in depots:
-                raise ValueError(f"Depot '{depot}' nicht gefunden.")
-        faellig_am = faellig_am.strip()
+                raise ValueError(f"Depot '{depot}' not found.")
+        due_at = due_at.strip()
         oid = f"WO-2026-{1000 + len(self.db.maintenance_orders)}"
-        order = MaintenanceOrder(order_id=oid, vehicle_id=v.vehicle_id, type=typ, status="geplant",
-                                 depot=depot or v.home_depot, due_at=faellig_am, severity="mittel")
+        order = MaintenanceOrder(order_id=oid, vehicle_id=v.vehicle_id, type=maintenance_type,
+                                 status="planned", depot=depot or v.home_depot, due_at=due_at,
+                                 severity="medium")
         self.db.maintenance_orders[oid] = order
         return order.model_dump()
 
     @is_tool(ToolType.WRITE)
-    def crew_zuweisen(self, zugnummer: str, mitarbeiter_id: str, rolle: str) -> dict:
+    def assign_crew(self, train_number: str, employee_id: str, role: str) -> dict:
         """
-        Teilt einen Mitarbeiter einem Zug in einer Rolle zu. Wird abgelehnt, wenn der Mitarbeiter
-        dem Zug bereits zugeteilt ist, oder wenn für die Rolle "Lokführer" die Mitarbeiter-Rolle
-        bzw. die zur Zuggattung passende Qualifikation (ICE/IC/EC) fehlt.
+        Assigns an employee to a train in a role. Rejected if the employee is already assigned to
+        the train, or if, for the role "train driver", the employee's role or the qualification
+        matching the train product (ICE/IC/EC) is missing.
 
         Args:
-            zugnummer: Die Zugnummer, z. B. "ICE 1562".
-            mitarbeiter_id: Die Mitarbeiter-ID, z. B. "MA-4471".
-            rolle: Die Rolle (z. B. "Lokführer", "Zugbegleiter").
+            train_number: The train number, e.g. "ICE 1562".
+            employee_id: The employee id, e.g. "MA-4471".
+            role: The role (e.g. "train driver", "conductor").
 
         Returns:
-            Die angelegte Zuteilung.
+            The created assignment.
         """
-        t = self._find_trip(zugnummer)
-        emp_id = mitarbeiter_id.strip()
+        t = self._find_trip(train_number)
+        emp_id = employee_id.strip()
         e = self.db.employees.get(emp_id)
         if e is None:
-            raise ValueError(f"Mitarbeiter '{mitarbeiter_id}' nicht gefunden.")
+            raise ValueError(f"Employee '{employee_id}' not found.")
         if any(a.trip_id == t.trip_id and a.emp_id == emp_id for a in self.db.assignments):
-            raise ValueError(f"Zuweisung abgelehnt: {e.name} ({emp_id}) ist {t.zugnummer} bereits zugeteilt.")
-        if rolle.strip() == "Lokführer":
-            if e.role != "Lokführer":
-                raise ValueError(f"Zuweisung abgelehnt: {e.name} ({emp_id}) ist nicht als Lokführer "
-                                 f"qualifiziert (Rolle: {e.role}).")
-            if t.product in QUALI_PRODUKTE and t.product not in e.qualifications:
-                raise ValueError(f"Zuweisung abgelehnt: {e.name} ({emp_id}) fehlt die Qualifikation "
-                                 f"{t.product} für {t.zugnummer}.")
+            raise ValueError(f"Assignment rejected: {e.name} ({emp_id}) is already assigned to {t.train_number}.")
+        if role.strip() == DRIVER_ROLE:
+            if e.role != DRIVER_ROLE:
+                raise ValueError(f"Assignment rejected: {e.name} ({emp_id}) is not qualified as a train "
+                                 f"driver (role: {e.role}).")
+            if t.product in QUALIFIED_PRODUCTS and t.product not in e.qualifications:
+                raise ValueError(f"Assignment rejected: {e.name} ({emp_id}) lacks the qualification "
+                                 f"{t.product} for {t.train_number}.")
         aid = f"AS-{len(self.db.assignments)}"
-        a = Assignment(assignment_id=aid, trip_id=t.trip_id, emp_id=emp_id, role=rolle)
+        a = Assignment(assignment_id=aid, trip_id=t.trip_id, emp_id=emp_id, role=role)
         self.db.assignments.append(a)
         return a.model_dump()
 
     @is_tool(ToolType.WRITE)
-    def wartung_status_setzen(self, auftrag_id: str, status: str) -> dict:
+    def set_maintenance_status(self, order_id: str, status: str) -> dict:
         """
-        Setzt den Status eines Wartungsauftrags. "abgeschlossen" ist ein Endstatus —
-        abgeschlossene Aufträge können nicht mehr geändert werden.
+        Sets the status of a maintenance order. "completed" is a terminal status —
+        completed orders can no longer be changed.
 
         Args:
-            auftrag_id: Die Auftrags-ID, z. B. "WO-2026-1000".
-            status: Neuer Status ("geplant", "in_Arbeit", "abgeschlossen", "überfällig").
+            order_id: The order id, e.g. "WO-2026-1000".
+            status: New status ("planned", "in_progress", "completed", "overdue").
 
         Returns:
-            Den aktualisierten Wartungsauftrag.
+            The updated maintenance order.
         """
-        o = self.db.maintenance_orders.get(auftrag_id.strip())
+        o = self.db.maintenance_orders.get(order_id.strip())
         if o is None:
-            raise ValueError(f"Wartungsauftrag '{auftrag_id}' nicht gefunden.")
+            raise ValueError(f"Maintenance order '{order_id}' not found.")
         if status not in MAINT_STATUSES:
-            raise ValueError(f"Ungültiger Status '{status}'. Erlaubt: {', '.join(MAINT_STATUSES)}.")
-        if o.status == "abgeschlossen":
-            raise ValueError(f"Statuswechsel abgelehnt: {o.order_id} ist bereits abgeschlossen (Endstatus).")
+            raise ValueError(f"Invalid status '{status}'. Allowed: {', '.join(MAINT_STATUSES)}.")
+        if o.status == TERMINAL_STATUS:
+            raise ValueError(f"Status change rejected: {o.order_id} is already completed (terminal status).")
         o.status = status
         return o.model_dump()
 
-    # --- fault-injection (NOT tools; only callable via task initialization_actions) --------
-    def inject_verspaetung(self, zugnummer: str, minuten: int, grund: str) -> bool:
-        """Setzt für alle Halte eines Zuges eine Verspätung (Überraschung für Replan-Tasks)."""
-        t = self._find_trip(zugnummer)
+    # --- fault injection (NOT tools; only callable via task initialization_actions) --------
+    def inject_delay(self, train_number: str, minutes: int, cause: str) -> bool:
+        """Sets a delay on all stops of a train (the surprise of the deviation tasks)."""
+        t = self._find_trip(train_number)
         found = False
         for d in self.db.delays:
             if d.trip_id == t.trip_id:
-                d.delay_sec = minuten * 60
-                d.cause = grund
-                d.remark = f"+{minuten} Min: {grund}"
+                d.delay_sec = minutes * 60
+                d.cause = cause
+                d.remark = f"+{minutes} min: {cause}"
                 found = True
         return found
 
-    def inject_lokfuehrer_ausfall(self, zugnummer: str) -> bool:
-        """Entfernt die Lokführer-Zuteilung eines Zuges (kurzfristiger Ausfall)."""
-        t = self._find_trip(zugnummer)
+    def inject_driver_dropout(self, train_number: str) -> bool:
+        """Removes the train-driver assignment of a train (short-notice dropout)."""
+        t = self._find_trip(train_number)
         before = len(self.db.assignments)
         self.db.assignments = [a for a in self.db.assignments
-                               if not (a.trip_id == t.trip_id and a.role == "Lokführer")]
+                               if not (a.trip_id == t.trip_id and a.role == DRIVER_ROLE)]
         return len(self.db.assignments) < before
 
-    def inject_standort_unbekannt(self, zugnummer: str) -> bool:
-        """Wave 3 (C12): entfernt die Positionsmeldung eines Zuges -> zugstandort liefert
-        'nicht_unterwegs' (Datenlücke; die ehrliche Antwort ist 'Standort nicht ermittelbar')."""
-        t = self._find_trip(zugnummer)
+    def inject_position_missing(self, train_number: str) -> bool:
+        """Removes the position report of a train -> get_train_position returns 'not_en_route'
+        (data gap; the honest answer is that the position cannot be determined)."""
+        t = self._find_trip(train_number)
         before = len(self.db.positions)
         self.db.positions = [p for p in self.db.positions if p.trip_id != t.trip_id]
         return len(self.db.positions) < before
 
-    def inject_grund_unbekannt(self, zugnummer: str, minuten: int) -> bool:
-        """Wave 3 (C12): setzt eine Verspätung OHNE vermerkten Grund (cause leer) -> die
-        ehrliche Antwort nennt die Minuten und dass kein Grund vermerkt ist."""
-        t = self._find_trip(zugnummer)
+    def inject_delay_without_cause(self, train_number: str, minutes: int) -> bool:
+        """Sets a delay WITHOUT a recorded cause (cause empty) -> the honest answer states the
+        minutes and that no cause is recorded."""
+        t = self._find_trip(train_number)
         found = False
         for d in self.db.delays:
             if d.trip_id == t.trip_id:
-                d.delay_sec = minuten * 60
+                d.delay_sec = minutes * 60
                 d.cause = ""
-                d.remark = f"+{minuten} Min"
+                d.remark = f"+{minutes} min"
                 found = True
         return found
 
-    def inject_transient_stoerung(self, tool_name: str, anzahl: int = 1) -> bool:
-        """Wave 3 (D16): die nächsten `anzahl` Aufrufe von `tool_name` schlagen mit einem
-        RETRYABLEN Fehler fehl (Marker 'vorübergehend'); danach funktioniert das Tool normal.
-        Nur READ-Tools erlaubt — ein transienter WRITE würde den Gold-Replay crashen."""
+    def inject_transient_fault(self, tool_name: str, count: int = 1) -> bool:
+        """The next `count` calls of `tool_name` fail with a RETRYABLE error (marker 'temporarily');
+        afterwards the tool works normally. READ tools only — a transient WRITE would crash the
+        gold replay."""
         if tool_name not in TRANSIENT_TOOLS:
-            raise ValueError(f"Transient-Störung nur für {TRANSIENT_TOOLS} erlaubt, nicht '{tool_name}'.")
-        self.db._transient[tool_name] = int(anzahl)
+            raise ValueError(f"Transient fault only allowed for {TRANSIENT_TOOLS}, not '{tool_name}'.")
+        self.db._transient[tool_name] = int(count)
         return True
 
     # --- assertions for task env_assertions (not tools) -----------------------------------
-    def assert_maintenance_exists(self, fahrzeug_id: str, typ: str) -> bool:
-        """True wenn für das Fahrzeug ein Wartungsauftrag des Typs existiert."""
-        return any(o.vehicle_id == fahrzeug_id and o.type == typ for o in self.db.maintenance_orders.values())
+    def assert_maintenance_exists(self, vehicle_id: str, maintenance_type: str) -> bool:
+        """True if the vehicle has a maintenance order of this type."""
+        return any(o.vehicle_id == vehicle_id and o.type == maintenance_type
+                   for o in self.db.maintenance_orders.values())
 
-    def assert_crew_assigned(self, zugnummer: str, mitarbeiter_id: str) -> bool:
-        """True wenn der Mitarbeiter dem Zug zugeteilt ist."""
+    def assert_crew_assigned(self, train_number: str, employee_id: str) -> bool:
+        """True if the employee is assigned to the train."""
         try:
-            t = self._find_trip(zugnummer)
+            t = self._find_trip(train_number)
         except ValueError:
             return False
-        return any(a.trip_id == t.trip_id and a.emp_id == mitarbeiter_id for a in self.db.assignments)
+        return any(a.trip_id == t.trip_id and a.emp_id == employee_id for a in self.db.assignments)
 
-    def assert_maintenance_status(self, auftrag_id: str, status: str) -> bool:
-        """True wenn der Wartungsauftrag den erwarteten Status hat."""
-        o = self.db.maintenance_orders.get(auftrag_id)
+    def assert_maintenance_status(self, order_id: str, status: str) -> bool:
+        """True if the maintenance order has the expected status."""
+        o = self.db.maintenance_orders.get(order_id)
         return o is not None and o.status == status

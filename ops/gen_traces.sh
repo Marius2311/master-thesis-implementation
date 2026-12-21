@@ -16,6 +16,7 @@
 #     Genau das war der "conc 12 ist langsamer"-Befund aus Smoke S4 (2026-07-19 widerlegt, s. u.).
 set -uo pipefail
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 COMPOSE="docker compose -f docker/docker-compose.yml"
 TAU2PY=${TAU2PY:-$REPO/.venv-tau2/bin/python}
@@ -55,7 +56,7 @@ serve() {  # winner's flags, from ops/teacher_bakeoff.sh; wave-3: 20480 ctx (inl
   # 48 will, muss hier runter, sonst reicht der Host-RAM (119 GB) nicht. KV-Bedarf ist klein — bei
   # conc 48 nur ~6 GB von ~25 GB Pool —, ein kleinerer Pool kostet also praktisch nichts.
   VLLM_MODEL="$TEACHER" VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-0.85}" VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-20480}" \
-    VLLM_EXTRA_ARGS="--max-num-seqs $CONCURRENCY --gdn-prefill-backend triton" \
+    VLLM_EXTRA_ARGS="--max-num-seqs $CONCURRENCY $HW_GDN_ARGS" \
     $COMPOSE --profile vllm up -d vllm >>logs/gen_traces.log 2>&1
   for _ in $(seq 120); do curl -sf localhost:8000/health >/dev/null 2>&1 && return 0; \
     docker ps --format '{{.Names}}' | grep -q text2sql_vllm_teacher || return 1; sleep 10; done

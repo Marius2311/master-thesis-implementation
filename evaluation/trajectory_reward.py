@@ -14,7 +14,7 @@ Scoring (all deterministic — the P0-1/P0-2 fixes; do NOT trust tau2's read-onl
   BOTH:
       actions_pass  : answer-key expected_tools ⊆ called tools (normalized set-membership, order-free)
       communicate   : every communicate_info string is a (case-insensitive) substring of assistant text
-      grounding     : every entity-like token in the FINAL answer (ids, times, dates, Zugnummern)
+      grounding     : every entity-like token in the FINAL answer (ids, times, dates, train numbers)
                       appears in the grounding corpus = ticket + tool observations (+ tool-call args)
                       → hallucinated ids/times score 0.
   Graded assistant text = reasoning stripped + typographic space/hyphen variants mapped to ASCII
@@ -23,6 +23,9 @@ Scoring (all deterministic — the P0-1/P0-2 fixes; do NOT trust tau2's read-onl
 score = 1.0 iff every applicable component passes. Aux: turns_used, n_tool_calls, n_tool_errors,
 tool_calls_valid, n_plan_turns, replan_occurred (injected & ≥2 planning turns; for runtime-fault
 tasks: ≥1 rejected tool call & ≥2 planning turns), components dict.
+CAUTION (implementation brief G5): n_plan_turns counts assistant turns WITH TOOL CALLS, not explicit
+plans, and replan_occurred is a coarse proxy that fires on almost every injected task. Neither measures
+planning or self-reflection; WP3 replaces them with per-step check scoring.
 
 Trajectory format (produced by sdg_pipeline/db_bahn/rollout.py): OpenAI-style messages —
 assistant turns may carry tool_calls=[{id,type,function:{name,arguments:<json str>}}], observations are
@@ -113,8 +116,8 @@ def _grounding_corpus(messages: list[dict], ticket: str) -> str:
     # is legitimate reasoning, not hallucination (e.g. planned 18:30 + 45 min -> 19:15). Augment the corpus
     # with all such derivations. Times only — ids/dates stay strict.
     times = {(int(h), int(mi)) for h, mi in re.findall(r"\b(\d{1,2}):(\d{2})\b", raw)}
-    delays = {int(d) for d in re.findall(r'"verspaetung_minuten"\s*:\s*(\d+)', raw)}
-    delays |= {int(d) for d in re.findall(r"\+(\d+)\s*Min", raw)}
+    delays = {int(d) for d in re.findall(r'"delay_minutes"\s*:\s*(\d+)', raw)}
+    delays |= {int(d) for d in re.findall(r"\+(\d+)\s*min", raw)}  # remarks "+N min: cause" (tools.py)
     derived = []
     for h, mi in times:
         for d in delays:

@@ -5,31 +5,31 @@
 tools:
   # --- Lookup (READ, by id) ---
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: fahrplan}
+    config: {type: native, tool_name: get_timetable}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: verspaetung}
+    config: {type: native, tool_name: get_delay}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: zugstandort}
+    config: {type: native, tool_name: get_train_position}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: wartung_status}
+    config: {type: native, tool_name: get_maintenance_status}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: mitarbeiter_info}
+    config: {type: native, tool_name: get_train_crew}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: mitarbeiter_details}
+    config: {type: native, tool_name: get_employee_details}
   # --- Search (READ, by filter) ---
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: zuege_suchen}
+    config: {type: native, tool_name: search_trains}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: mitarbeiter_suchen}
+    config: {type: native, tool_name: search_employees}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: wartung_liste}
+    config: {type: native, tool_name: list_maintenance_orders}
   # --- Derived read (joins two trips + their live delays) ---
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: anschluss_pruefen}
+    config: {type: native, tool_name: check_connection}
   # --- Write (rule-gated: rejections force a replan) ---
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: wartung_einplanen}
+    config: {type: native, tool_name: schedule_maintenance}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: crew_zuweisen}
+    config: {type: native, tool_name: assign_crew}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
-    config: {type: native, tool_name: wartung_status_setzen}
+    config: {type: native, tool_name: set_maintenance_status}

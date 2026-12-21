@@ -4,7 +4,7 @@ sdg_pipeline/db_bahn/tau2_domain/environment.py
 tau2 `db_bahn` environment + task loaders. Data lives in OUR repo (not tau2's DATA_DIR):
   - db.json      : generated frozen world-state (gitignored)   -> $DB_BAHN_DATA/db.json
   - tasks.json   : generated tasks (Phase 2, gitignored)       -> $DB_BAHN_DATA/tasks.json
-  - policy.md    : authored German agent policy (in repo)      -> next to this file
+  - policy.md    : authored agent policy (English) (in repo)      -> next to this file
 $DB_BAHN_DATA defaults to <repo>/data/raw/db_sandbox.
 """
 
@@ -46,7 +46,7 @@ def get_tasks(task_split_name: Optional[str] = None) -> list[Task]:
         return tasks
     splits = get_tasks_split()
     if task_split_name not in splits:
-        raise ValueError(f"Unbekannter Split '{task_split_name}'. Verfügbar: {list(splits)}")
+        raise ValueError(f"Unknown split '{task_split_name}'. Available: {list(splits)}")
     ids = set(splits[task_split_name])
     return [t for t in tasks if t.id in ids]
 

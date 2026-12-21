@@ -68,6 +68,7 @@
 #               der Sidecar unter info (nicht identity: aendert nur die Planung, nicht die Daten).
 set -uo pipefail   # KEIN -e: `compose down` scheitert legitim ohne Container, und `timeout` liefert 124
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 COMPOSE="docker compose -f docker/docker-compose.yml"
 TAU2PY=${TAU2PY:-$REPO/.venv-tau2/bin/python}
@@ -132,7 +133,7 @@ EVAL_CONC=${EVAL_CONC:-21}
 # bakeoff_dev-A/B dasselbe Rezept, braucht aber
 # VLLM_EXTRA=--language-model-only. Andere Familien ueberschreiben per Env, z. B. der SDG-Teacher
 # Qwen3.6 mit dem Thinking-Preset seiner Model-Card:
-#   VLLM_EXTRA="--gdn-prefill-backend triton" TEMPERATURE=1.0 PRESENCE_PENALTY=1.5 \
+#   VLLM_EXTRA="$HW_GDN_ARGS" TEMPERATURE=1.0 PRESENCE_PENALTY=1.5 \
 #     bash ops/eval_heldout.sh Qwen/Qwen3.6-35B-A3B teacher_qwen3.6-35b-a3b
 # Wer hier nichts setzt, misst mit dem Qwen3-Rezept — bei einer fremden Familie also potenziell
 # die Fehlkonfiguration statt der Faehigkeit.
@@ -316,7 +317,7 @@ if [ "$SERVE" = compose ]; then
 elif [ "$SERVE" = venv ]; then
   # dieselben Flags und Env wie der vllm-Service in docker/docker-compose.yml, nur lokal gebunden
   # shellcheck disable=SC2086  # VLLM_EXTRA ist bewusst wortgetrennt
-  VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_SAMPLER=0 \
+  VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_SAMPLER="$HW_VLLM_USE_FLASHINFER_SAMPLER" \
     setsid "$VLLM_BIN" serve "$MODEL" --dtype bfloat16 \
     --max-model-len "${VLLM_MAX_MODEL_LEN:-20480}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
     --served-model-name "$MODEL" --max-num-seqs "$EVAL_CONC" $VLLM_EXTRA \
