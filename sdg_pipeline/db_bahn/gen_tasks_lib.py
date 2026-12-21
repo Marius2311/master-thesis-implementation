@@ -1,14 +1,8 @@
 """
 sdg_pipeline/db_bahn/gen_tasks_lib.py
 =====================================
-Shared infrastructure for the task generator: vocab constants, the Gen eligibility-pool builder and
-the task/answer-key building blocks used by every template in gen_templates_easy/hard/wave3.py.
-
-Determinism across the WP0 translation (implementation brief §6, WP0): every random draw, every pool
-ordering and every combo key is derived from the LEGACY (German) strings via
-translation_map.legacy(), and the rng salt literals in the templates are the legacy template names.
-So the English pool holds exactly the same entities, fault rolls and splits as the German pool at
-commit ce44439. These legacy strings are seed material only and are never shown to the agent.
+Shared infrastructure of the task generator: vocabulary, the entity pools of the templates (Gen) and the
+task/answer-key building blocks. All orders and draws are seeded (CLAUDE.md hard rule 3).
 """
 
 import random
@@ -21,7 +15,6 @@ from sdg_pipeline.db_bahn.seed_worldstate import rng
 from sdg_pipeline.db_bahn.tau2_domain.data_model import BahnDB
 from sdg_pipeline.db_bahn.tau2_domain.tools import (
     DRIVER_ROLE, MAX_HITS, QUALIFIED_PRODUCTS, TERMINAL_STATUS, BahnTools)
-from sdg_pipeline.db_bahn.translation_map import legacy
 
 # DELIBERATE SUBSETS of seed_worldstate.py's world vocab (NOT the same lists): these drive what
 # tasks INJECT/TARGET, the seed lists drive what exists in the frozen world. seed's extra entries
@@ -46,8 +39,7 @@ TripPair = namedtuple("TripPair", "key trip_a trip_b")
 DepotPair = namedtuple("DepotPair", "key a b")
 Rescue = namedtuple("Rescue", "key feeder station destination")           # feeder -> trains starting at station
 
-# legacy direction tokens of StationGroup keys ("von"/"nach") -> the English search argument
-_DIRECTIONS = (("von", "origin", "origin_station"), ("nach", "destination", "dest_station"))
+_DIRECTIONS = (("from", "origin", "origin_station"), ("to", "destination", "dest_station"))
 # order-filter cutoffs covering the real due_at range (sim -48h..+120h = 2026-06-27..07-04)
 _CUTOFFS = ["2026-06-27 12:00", "2026-06-28", "2026-06-28 12:00", "2026-06-29",
             "2026-06-29 12:00", "2026-06-30", "2026-06-30 12:00", "2026-07-01",
@@ -67,8 +59,7 @@ def qual_for(trip) -> Optional[str]:
 
 
 def _order_key(prefix: str, status: str, depot: str, cutoff: str, sev: Optional[str]) -> str:
-    """Legacy combo key (seed material): German status/severity words, 'alle' for no severity."""
-    return f"{prefix}{legacy(status)}|{depot}|{cutoff}|{legacy(sev) if sev else 'alle'}"
+    return f"{prefix}{status}|{depot}|{cutoff}|{sev or 'all'}"
 
 
 # ---------------------------------------------------------------------------------------
@@ -130,29 +121,6 @@ class Gen:
             drv = {a.trip_id for a in db.assignments if a.role == DRIVER_ROLE}
             return [t for t in self.pool("trips")
                     if t.trip_id in pos and t.vehicle_id in open_veh and t.trip_id in drv]
-        if kind == "trips_veh_overdue":
-            # exactly ONE overdue order among >=2 orders -> "find the one" is a real selection
-            ok = {v for v, os_ in self._veh_orders().items()
-                  if sum(o.status == "overdue" for o in os_) == 1 and len(os_) >= 2}
-            return self._rep_trip_per_vehicle(ok)
-        if kind == "trips_veh_conflict":
-            # >=1 completed (terminal -> rejection) and exactly ONE planned/overdue fallback;
-            # no in_progress orders (they would make "the open order" ambiguous / the write vacuous)
-            ok = {v for v, os_ in self._veh_orders().items()
-                  if any(o.status == TERMINAL_STATUS for o in os_)
-                  and sum(o.status in OPEN_STATUSES for o in os_) == 1
-                  and not any(o.status == "in_progress" for o in os_)}
-            return self._rep_trip_per_vehicle(ok)
-        if kind == "trips_veh_2open":
-            ok = {v for v, os_ in self._veh_orders().items()
-                  if sum(o.status in OPEN_STATUSES for o in os_) == 2}
-            return self._rep_trip_per_vehicle(ok)
-        if kind == "emp_filter_combos":
-            return self._emp_combos()
-        if kind == "order_filter_combos":
-            return self._order_combos()
-        if kind == "employees":  # lookup-by-ID template draws directly from staff
-            return sorted(self.master.employees.values(), key=lambda e: e.emp_id)
         # ------------------------------ wave-3 pools ---------------------------------------
         if kind == "trips_batch3":
             # deterministic disjoint 3-trip groups for batch/aggregation tickets
@@ -169,12 +137,12 @@ class Gen:
             out = []
             for st_id in sorted(self.master.stations):
                 lo = name_of[st_id].lower()
-                for legacy_dir, direction, attr in _DIRECTIONS:
+                for word, direction, attr in _DIRECTIONS:
                     hits = [t for t in self.pool("trips")
                             if lo in name_of.get(getattr(t, attr), getattr(t, attr)).lower()]
                     if 3 <= len(hits) <= 10:
                         hits.sort(key=lambda t: (t.dep_time, t.train_number))  # tool result order
-                        out.append(StationGroup(f"{legacy_dir}-{sid(name_of[st_id])}", direction,
+                        out.append(StationGroup(f"{word}-{sid(name_of[st_id])}", direction,
                                                 name_of[st_id],
                                                 tuple(t.train_number for t in hits)))
             return out
@@ -328,8 +296,7 @@ class Gen:
         times = ["04:15", "04:45", "05:15", "05:45", "06:15", "06:45",
                  "07:30", "20:45", "21:30", "22:15", "22:45", "23:00"]
         combos = []
-        # ordered by the LEGACY role name (seed material, see module doc)
-        for (role, base), emps in sorted(emp_by.items(), key=lambda kv: (legacy(kv[0][0]), kv[0][1])):
+        for (role, base), emps in sorted(emp_by.items()):
             for q in QUALS:
                 having_q = [e for e in emps if q in e.qualifications]
                 if not having_q:
@@ -338,7 +305,7 @@ class Gen:
                     hits = tuple(e.emp_id for e in having_q
                                  if (sh := shift_of.get(e.emp_id)) and sh.start <= um <= sh.end)
                     if 1 <= len(hits) <= 3:
-                        combos.append(EmpCombo(f"{legacy(role)}|{legacy(q)}|{base}|{um}",
+                        combos.append(EmpCombo(f"{role}|{q}|{base}|{um}",
                                                role, q, base, um, hits))
         return combos
 
@@ -440,12 +407,6 @@ class Gen:
                        if e.role == role and e.emp_id not in assigned
                        and (qualification is None or qualification in e.qualifications))
         return self.master.employees[r.choice(cands)] if cands else None
-
-
-def tid(legacy_prefix: str, entity_sid: str, idx: int) -> str:
-    """LEGACY task id (prefix__entity__nr). gen_tasks.py sorts and shuffles splits on these ids and
-    renames them to English (translation_map.english_task_id) only when it writes the files."""
-    return f"{legacy_prefix}__{entity_sid}__{idx:03d}"
 
 
 def inj_call(func_name: str, **arguments) -> dict:

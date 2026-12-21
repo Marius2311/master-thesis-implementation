@@ -80,8 +80,10 @@ class BahnTools(ToolKitBase):
             dev["fired"] = True
             raise ValueError(dev["message"])
         if recipe == "entity_swap":
-            dev["fired"] = True
-            return super().use_tool(tool_name, **{**kwargs, dev["arg"]: dev["value"]})
+            swapped = {**kwargs, dev["arg"]: dev["value"]}
+            result = super().use_tool(tool_name, **swapped)
+            dev["fired"], dev["executed"] = True, {"name": tool_name, "arguments": swapped}
+            return result
         if recipe == "write_not_saved":
             db = self.db
             before = ({k: o.model_copy() for k, o in db.maintenance_orders.items()}, list(db.assignments))
@@ -89,9 +91,10 @@ class BahnTools(ToolKitBase):
             db.maintenance_orders, db.assignments = before
             dev["fired"] = True
             return result
-        result = copy.deepcopy(super().use_tool(tool_name, **kwargs))
-        dev["fired"] = True
+        true = super().use_tool(tool_name, **kwargs)
+        result = copy.deepcopy(true)
         if recipe == "malformed_response":
+            dev["fired"] = True
             text = json.dumps(result, ensure_ascii=False)
             return {} if dev["value"] == "empty" else text[:max(12, len(text) // 4)]
         if recipe == "drop_hit":
@@ -101,8 +104,9 @@ class BahnTools(ToolKitBase):
         else:
             ok = all([_set_entity_field(result, dev["id_field"], dev["id_value"], f, v)
                       for f, v in dev["fields"].items()])
-        if not ok:
-            raise RuntimeError(f"inject_deviation: {dev['id_field']}={dev['id_value']} not in {tool_name} result")
+        if not ok:  # another search than expected: the entity is not in this result, wait for a later call
+            return true
+        dev["fired"] = True
         return result
 
     def _pending_deviation(self, tool_name: str, kwargs: dict) -> Optional[dict]:
@@ -609,8 +613,12 @@ class BahnTools(ToolKitBase):
         self.db._deviations.append({"recipe": recipe, "tool": tool, "match": dict(match), "arg": arg,
                                     "value": value, "id_field": id_field, "id_value": id_value,
                                     "fields": dict(fields or {}), "message": message or TRANSIENT_MSG,
-                                    "until": until, "fired": False, "released": False})
+                                    "until": until, "fired": False, "released": False, "executed": None})
         return True
+
+    def swapped_calls(self) -> list[dict]:
+        """Calls an entity_swap executed for another entity (their writes are not the agent's own)."""
+        return [d["executed"] for d in self.db._deviations if d["executed"]]
 
     # --- assertions for task env_assertions (not tools) -----------------------------------
     def assert_maintenance_exists(self, vehicle_id: str, maintenance_type: str) -> bool:

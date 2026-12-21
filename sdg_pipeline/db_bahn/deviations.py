@@ -2,95 +2,91 @@
 sdg_pipeline/db_bahn/deviations.py
 ==================================
 Deviations at known steps and their unmanipulated twins (WP2; Methodology §3.5, decisions O2 and O8).
+Specification with examples: docs/deviations.md.
 
 The check of the agent can only be trained and measured if the true verdict of every step is known. This
-module therefore (1) labels the deviations a task already contains, and (2) derives a manipulated task
-from a clean one by injecting exactly one deviation into the environment, so that the clean task is its
-twin. Every label states the kind of the deviation, the oracle step that triggers it, the step at which it
-becomes detectable, and the evidence that makes it detectable from the agent's own information (O2 rule).
+module derives a manipulated task from a clean one by adding one deviation (rarely two) at a known step, so
+the clean task is its twin, and it labels the rejections some tickets lead to. O2 rule: every deviation must
+be detectable from the agent's own information (its plan, its calls, the results so far, the ticket, the rules).
 
-Deviation kinds (Methodology §3.2) and recipes:
-  failure      `ticket_steered`  the reference path itself contains a call that fails (a non-existent
-                                 train, a rejected proposal, a terminal order) — labelled, twin by template
-               `transient`       inject_transient_fault on the first call of a real-time read tool;
-                                 recovery = the one retry the policy allows
-  departure    `entity_swap`     the call is executed for another entity (inject_deviation); the echo shows
-                                 it. Reads recover by re-reading, writes by redoing the write (writes are
-                                 additive, so the stray write stays and the gold path contains it too)
-  wrong_state  `value_corrupt`   one field of one entity in the result is plausible but wrong; it
-                                 contradicts the agent's own call arguments (a search hit that violates
-                                 the filter: O2 iii) or another observation of the same entity (O2 i).
-                                 Recovery = re-reading after the contradiction is visible
+Kinds (Methodology §3.2) and recipes; * = held out, used only in the test split:
+  failure      rejected_proposal     a call on the reference path is rejected (labelled, twin by template)
+               transient             a read fails once; recovery = repeat it
+               permission_denied     a write is refused for good; recovery = drop it and report
+               missing_prerequisite  a write is put on hold; recovery = do the required read, submit again
+               malformed_response *  a read returns nothing or a cut-off text; recovery = repeat it
+  departure    wrong_argument        the harness executes the call with another entity or filter value
+               skipped_step          the harness executes the next step instead of the planned one
+               wrong_tool *          the harness executes another tool for the same entity
+                                     recovery = do the planned call (action_injection.py)
+  wrong_state  entity_swap           the system answers for another entity; the echo shows it
+               value_corrupt         a value contradicts the ticket or another result of the same tool
+               tools_disagree        a value contradicts the result of a different tool
+               search_mislead        a hit violates the agent's own filter, or fewer rows than counted hits
+               write_not_saved       a write is confirmed, but the re-read shows the old record
+               stale_data *          the report is hours older than the current time
+                                     recovery = repeat the call once the contradiction is visible
 
-Answer-key fields written here (all tasks):
-  deviations  list of labels (empty: no deviation at a known step)
-  pair_id     id of the twin pair, or null;  twin_role  "manipulated" | "twin" | "none"
-Label: {kind, source, recipe, trigger: {tool, match, oracle_step}, detect_oracle_step, evidence, impact}
-Oracle steps are 1-based indices into the task's own `oracle_calls`; `trigger.match` says which agent call
-fires the deviation (the first call of `tool` whose arguments contain `match`), so WP3 can map the label
-onto any trajectory, not only the oracle's.
+Label: {kind, source, recipe, trigger: {tool, match, oracle_step}, detect_oracle_step, evidence, impact,
+position, subtlety, delay, held_out}. Oracle steps are 1-based indices into the task's own `oracle_calls`,
+which hold the calls the agent INTENDS; trigger.match maps the label onto any trajectory (the first call of
+`tool` whose arguments contain `match`).
 
-Determinism: every choice draws from rng(seed, "dev", <task id>, ...) — byte-identical regeneration.
+Determinism: every choice draws from rng(seed, "dev", ...).
 """
 
 from __future__ import annotations
 
 import copy
 import json
-from typing import Any, Optional
+import re
+from collections import Counter
+from typing import Any, Callable, Optional
 
-from sdg_pipeline.db_bahn.seed_worldstate import rng
-from sdg_pipeline.db_bahn.tau2_domain.tools import BahnTools, TERMINAL_STATUS, TRANSIENT_TOOLS
+from sdg_pipeline.db_bahn.action_injection import ActionInjector, call_matches
+from sdg_pipeline.db_bahn.gen_case import WRITE_TOOLS, leaves
+from sdg_pipeline.db_bahn.gen_tasks_lib import inj_call
+from sdg_pipeline.db_bahn.seed_worldstate import SIM_DATE, SIM_NOW, rng
+from sdg_pipeline.db_bahn.tau2_domain.tools import BahnTools, TERMINAL_STATUS
+
+KINDS = ("failure", "departure", "wrong_state")
+RECIPES = {
+    "failure": ("rejected_proposal", "transient", "permission_denied", "missing_prerequisite", "malformed_response"),
+    "departure": ("wrong_argument", "skipped_step", "wrong_tool"),
+    "wrong_state": ("entity_swap", "value_corrupt", "tools_disagree", "search_mislead", "write_not_saved", "stale_data"),
+}
+HELD_OUT = ("malformed_response", "wrong_tool", "stale_data")   # one per kind, only in test (approved 2026-12-21)
+MAX_DELAY = 3       # a delayed deviation becomes visible 1-3 steps after its trigger
+NOW = f"{SIM_DATE} {SIM_NOW[:5]}"
 
 # identity fields in tool results, most specific first (an order dict carries order_id AND vehicle_id)
 ID_FIELDS = ("order_id", "employee_id", "emp_id", "vehicle_id", "train_number")
-# fields never corrupted: identities, coordinates and free-text remarks (no plausible-but-wrong reading)
-_NO_CORRUPT = set(ID_FIELDS) | {"lat", "lon", "progress_percent", "source", "remark", "total_hits", "name",
+# fields never corrupted: identities, containers, coordinates, free text, and fields that repeat each other
+_NO_CORRUPT = set(ID_FIELDS) | {"lat", "lon", "progress_percent", "source", "remark", "total_hits", "as_of",
                                 "assignment_id", "trip_id", "stops", "crew", "hits", "maintenance_orders",
-                                "transfers"}
-# entity_swap: the argument that names the entity, and the result field that echoes it
+                                "transfers", "delay_minutes", "cause", "note"}
+# entity_swap: the argument that names the entity and the result field that echoes it
 SWAP = {
-    "get_delay": ("train_number", "train_number"),
-    "get_train_position": ("train_number", "train_number"),
-    "get_train_crew": ("train_number", "train_number"),
-    "get_timetable": ("train_number", "train_number"),
-    "get_employee_details": ("employee_id", "employee_id"),
-    "schedule_maintenance": ("vehicle_id", "vehicle_id"),
-    "set_maintenance_status": ("order_id", "order_id"),
+    "get_delay": ("train_number", "train_number"), "get_train_position": ("train_number", "train_number"),
+    "get_train_crew": ("train_number", "train_number"), "get_timetable": ("train_number", "train_number"),
+    "get_employee_details": ("employee_id", "employee_id"), "get_maintenance_status": ("identifier", "vehicle_id"),
+    "check_connection": ("connecting_train_number", "connection"),
+    "schedule_maintenance": ("vehicle_id", "vehicle_id"), "set_maintenance_status": ("order_id", "order_id"),
     "assign_crew": ("employee_id", "emp_id"),
 }
-WRITE_TOOLS = ("schedule_maintenance", "set_maintenance_status", "assign_crew")
-KINDS = ("failure", "departure", "wrong_state")
-# kind choice among the kinds a task offers. wrong_state is offered by fewer tasks (it needs a witness on
-# the reference path), so it is weighted up to keep the three kinds of Methodology §3.2 represented;
-# fixed weights keep each task's draw independent of the others (subset builds = full builds)
-KIND_WEIGHTS = {"failure": 1.0, "departure": 1.0, "wrong_state": 3.0}
-_SWAP_TRIES = 12
+# wrong_argument on a search: filters whose other values are just as valid
+_FILTERS = ("home_base", "depot", "origin", "destination", "available_at")
+# call argument -> field of a hit it constrains
+_ARG_FIELD = {"home_base": "home_base", "role": "role", "qualification": "qualifications", "origin": "origin",
+              "destination": "destination", "product": "product", "status": "status", "depot": "depot",
+              "severity": "severity"}
+_TRAIN_TOOLS = ("get_delay", "get_train_position", "get_timetable", "get_train_crew", "get_maintenance_status")
+SEARCH_TOOLS = ("search_trains", "search_employees", "list_maintenance_orders")
+_TRIES = 8
 
 
-# --------------------------------------------------------------------------------------------------
-# replay
-# --------------------------------------------------------------------------------------------------
-def make_env(master, inits: list[dict]) -> BahnTools:
-    tk = BahnTools(master.replay_copy())
-    for a in inits:
-        getattr(tk, a["func_name"])(**a["arguments"])
-    return tk
-
-
-def replay(master, inits: list[dict], calls: list[dict]) -> list[Any]:
-    """Observations of `calls` in order; a raised error becomes {"error": message} (as the agent sees it)."""
-    tk, obs = make_env(master, inits), []
-    for c in calls:
-        try:
-            obs.append(tk.use_tool(c["name"], **c["arguments"]))
-        except Exception as e:  # noqa: BLE001 — every tool error is an observation
-            obs.append({"error": str(e)})
-    return obs
-
-
-def _inits(task: dict) -> list[dict]:
-    return list((task.get("initial_state") or {}).get("initialization_actions") or [])
+def _j(v: Any) -> str:
+    return json.dumps(v, ensure_ascii=False, sort_keys=True)
 
 
 def is_error(o: Any) -> bool:
@@ -100,7 +96,7 @@ def is_error(o: Any) -> bool:
 def entities(obj: Any):
     """(id_field, id_value, dict) for every entity dict in a result, depth-first."""
     if isinstance(obj, dict):
-        idf = next((f for f in ID_FIELDS if f in obj and isinstance(obj[f], str)), None)
+        idf = next((f for f in ID_FIELDS if isinstance(obj.get(f), str)), None)
         if idf:
             yield idf, obj[idf], obj
         for v in obj.values():
@@ -110,390 +106,743 @@ def entities(obj: Any):
             yield from entities(v)
 
 
-def _j(v: Any) -> str:
-    return json.dumps(v, ensure_ascii=False, sort_keys=True)
+# --------------------------------------------------------------------------------------------------
+# replay of an intended path, injections included
+# --------------------------------------------------------------------------------------------------
+def inits_of(task: dict) -> list[dict]:
+    return list((task.get("initial_state") or {}).get("initialization_actions") or [])
+
+
+def make_env(master, inits: list[dict]) -> BahnTools:
+    tk = BahnTools(master.replay_copy())
+    for a in inits:
+        getattr(tk, a["func_name"])(**a["arguments"])
+    return tk
+
+
+def simulate(master, task: dict, key: dict) -> list[dict]:
+    """The reference path as it really runs: one {intended, executed, label, obs} per oracle call. A raised
+    error becomes {"error": message}, as the agent sees it."""
+    tk, inj, out = make_env(master, inits_of(task)), ActionInjector(key.get("action_injections")), []
+    for c in key.get("oracle_calls") or []:
+        name, args, label = inj.intercept(c["name"], c["arguments"])
+        try:
+            obs = tk.use_tool(name, **args)
+        except Exception as e:  # noqa: BLE001 — every tool error is an observation
+            obs = {"error": str(e)}
+        out.append({"intended": c, "executed": {"name": name, "arguments": args}, "label": label, "obs": obs})
+    return out
 
 
 # --------------------------------------------------------------------------------------------------
-# labels of deviations a task already contains (failure on the reference path)
+# the world a deviation draws its wrong values from
 # --------------------------------------------------------------------------------------------------
-def existing_deviations(master, task: dict, key: dict) -> list[dict]:
-    calls = key.get("oracle_calls") or []
-    obs = replay(master, _inits(task), calls)
-    armed = {a["arguments"].get("tool_name") for a in _inits(task) if a["func_name"] == "inject_transient_fault"}
-    labels, first_of_tool = [], {}
-    for i, (c, o) in enumerate(zip(calls, obs), 1):
-        first_of_tool.setdefault(c["name"], i)
-        if not is_error(o):
-            continue
-        transient = c["name"] in armed and first_of_tool[c["name"]] == i
-        labels.append(_label("failure", "transient" if transient else "ticket_steered", c,
-                             {} if transient else dict(c["arguments"]), i, i,
-                             {"type": "error", "message": o["error"][:200]}, True))
-    return labels
-
-
-def _label(kind, recipe, call, match, trigger, detect, evidence, impact) -> dict:
-    return {"kind": kind, "source": "injected", "recipe": recipe,
-            "trigger": {"tool": call["name"], "match": match, "oracle_step": trigger},
-            "detect_oracle_step": detect, "evidence": evidence, "impact": bool(impact)}
-
-
-# --------------------------------------------------------------------------------------------------
-# value pools for plausible-but-wrong values
-# --------------------------------------------------------------------------------------------------
-class ValuePools:
-    """Real values of every (identity field, field) pair, sampled from the domain's own read tools, so a
-    corrupted value is always one that some other entity really has."""
+class World:
+    """Real entities and values of the domain, so a wrong value is always one some other entity has."""
 
     def __init__(self, master, seed: int, n: int = 150):
-        tk = BahnTools(master.replay_copy())
-        self.pools: dict[tuple[str, str], list[str]] = {}
-        trains = sorted(t.train_number for t in master.trips.values())
-        emps = sorted(master.employees)
-        vehicles = sorted(master.vehicles)
-        r = rng(seed, "dev", "pools")
+        self.master, self.seed = master, seed
+        self.ids = {
+            "train_number": sorted(t.train_number for t in master.trips.values()),
+            "employee_id": sorted(master.employees), "vehicle_id": sorted(master.vehicles),
+            "order_id": sorted(o.order_id for o in master.maintenance_orders.values()
+                               if o.status not in (TERMINAL_STATUS, "in_progress"))}
+        self.id_sets = {k: set(v) for k, v in self.ids.items()}
+        self.by_name: dict[str, list[str]] = {}
+        for i in self.ids["employee_id"]:
+            self.by_name.setdefault(master.employees[i].name, []).append(i)
+        depots = sorted({v.home_depot for v in master.vehicles.values()})
+        name = {s: x.name for s, x in master.stations.items()}
+        self.filters = {"home_base": depots, "depot": depots,
+                        "origin": sorted({name[t.origin_station] for t in master.trips.values()}),
+                        "destination": sorted({name[t.dest_station] for t in master.trips.values()})}
+        self.values = self._value_pools(rng(seed, "dev", "pools"), n)
+
+    def _value_pools(self, r, n: int) -> dict:
+        tk = BahnTools(self.master.replay_copy())
         seen: dict[tuple[str, str], set[str]] = {}
-        calls = ([("get_timetable", {"train_number": t}) for t in r.sample(trains, min(n, len(trains)))]
-                 + [("get_delay", {"train_number": t}) for t in r.sample(trains, min(n, len(trains)))]
-                 + [("get_train_position", {"train_number": t}) for t in r.sample(trains, min(n, len(trains)))]
-                 + [("get_employee_details", {"employee_id": e}) for e in r.sample(emps, min(n, len(emps)))]
-                 + [("get_maintenance_status", {"identifier": v}) for v in r.sample(vehicles, min(n, len(vehicles)))])
-        for name, args in calls:
-            try:
-                res = tk.use_tool(name, **args)
-            except Exception:  # noqa: BLE001
-                continue
-            for idf, _, ent in entities(res):
+
+        def some(kind):
+            return r.sample(self.ids[kind], min(n, len(self.ids[kind])))
+        calls = ([("get_timetable", {"train_number": t}) for t in some("train_number")]
+                 + [("get_train_position", {"train_number": t}) for t in some("train_number")]
+                 + [("get_train_crew", {"train_number": t}) for t in some("train_number")]
+                 + [("get_employee_details", {"employee_id": e}) for e in some("employee_id")]
+                 + [("get_maintenance_status", {"identifier": v}) for v in some("vehicle_id")])
+        for tool, args in calls:
+            for idf, _, ent in entities(tk.use_tool(tool, **args)):
                 for f, v in ent.items():
                     if f in _NO_CORRUPT or isinstance(v, (dict, bool)) or v in ("", None):
                         continue
                     if isinstance(v, list) and not all(isinstance(x, str) for x in v):
                         continue
                     seen.setdefault((idf, f), set()).add(_j(v))
-        self.pools = {k: sorted(v) for k, v in seen.items() if len(v) >= 2}
+        return {k: sorted(v) for k, v in seen.items() if len(v) >= 2}
 
-    def other(self, idf: str, field: str, true: Any, r, avoid=None) -> Optional[Any]:
-        cands = [v for v in self.pools.get((idf, field), []) if v != _j(true)]
-        if avoid is not None:
-            cands = [v for v in cands if not avoid(json.loads(v))]
-        return json.loads(r.choice(cands)) if cands else None
+    def other_value(self, idf: str, field: str, true: Any, r, avoid: Callable = lambda v: False) -> Optional[Any]:
+        cands = [x for v in self.values.get((idf, field), []) if v != _j(true) and not avoid(x := json.loads(v))]
+        return r.choice(cands) if cands else None
+
+    def lookalikes(self, kind: str, true: str) -> list[str]:
+        """Ids that are easily confused with `true`: two neighbouring digits swapped or one digit different;
+        for a person also somebody else with the same name."""
+        m = re.match(r"^(.*?)(\d+)$", true)
+        if not m:
+            return []
+        head, num = m.groups()
+        alt = {num[:a] + num[a + 1] + num[a] + num[a + 2:] for a in range(len(num) - 1)}
+        alt |= {num[:a] + d + num[a + 1:] for a in range(len(num)) for d in "0123456789"}
+        out = {head + x for x in alt if x != num} & self.id_sets[kind]
+        if kind == "employee_id" and true in self.master.employees:
+            out |= set(self.by_name[self.master.employees[true].name]) - {true}
+        return sorted(out)
+
+    def strays(self, kind: str, true: str, alike: bool, text: str, r) -> list[str]:
+        """Other entities, look-alikes or clearly different ones, that appear nowhere in the task."""
+        near = self.lookalikes(kind, true)
+        pool = near if alike else [x for x in r.sample(self.ids[kind], min(60, len(self.ids[kind]))) if x not in near]
+        pool = [x for x in pool if x != true and x not in text]
+        r.shuffle(pool)
+        return pool[:_TRIES]
 
 
 # --------------------------------------------------------------------------------------------------
-# candidates for one injected deviation in a clean task
+# candidates
 # --------------------------------------------------------------------------------------------------
-def _task_text(task: dict, key: dict) -> str:
-    return _j(task) + _j(key)
+class Cand:
+    """One possible deviation of a clean task. Light until build() is called: many are listed, few are used.
+    `start`..`end`: the 1-based steps of the clean path it touches (two deviations must not overlap)."""
+
+    def __init__(self, kind, recipe, start, end, subtle, impact, build):
+        self.kind, self.recipe, self.start, self.end = kind, recipe, start, end
+        self.subtle, self.impact, self.build = subtle, impact, build
+
+    @property
+    def delay(self) -> int:
+        return self.end - self.start if self.recipe in RECIPES["wrong_state"] else 0
 
 
-def _leaves(obj: Any):
-    if isinstance(obj, dict):
-        for v in obj.values():
-            yield from _leaves(v)
-    elif isinstance(obj, list):
-        for v in obj:
-            yield from _leaves(v)
-    elif isinstance(obj, (str, int, float)) and not isinstance(obj, bool):
-        yield str(obj)
+def _concrete(call, match, evidence, calls, env=None, action=None, trigger=0, detect=0, stray=None, deny=None) -> dict:
+    """calls: what replaces the touched steps; trigger/detect: offsets of the label within them."""
+    return {"tool": call["name"], "match": match, "evidence": evidence, "calls": calls, "env": env, "action": action,
+            "trigger": trigger, "detect": detect, "deny": deny}
 
 
-def _impact(values: list, task: dict, later_calls: list[dict]) -> bool:
-    """Does the outcome depend on what the manipulated step shows? True if one of its true values is
-    reported (communicate_info) or feeds a later call of the reference path. A deviation without impact
-    is still labelled (the check must flag it), but outcome-relevant ones are preferred."""
-    comm = [c for c in (task.get("evaluation_criteria") or {}).get("communicate_info") or [] if c]
-    later = " ".join(_j(c["arguments"]) for c in later_calls)
-    for v in values:
-        if len(v) < 2:
-            continue
-        if any(v == c or (len(v) >= 4 and v in c) for c in comm) or (len(v) >= 4 and v in later):
-            return True
-    return False
+def _impact(values, task: dict, later: list[dict]) -> bool:
+    """Does the outcome depend on what the step shows: is a true value reported or used by a later call?"""
+    comm = {str(c) for c in (task["evaluation_criteria"].get("communicate_info") or [])}
+    used = {v for c in later for v in leaves(c["arguments"])}
+    return any(v in used or (len(v) >= 2 and any(v == c or (len(v) >= 4 and v in c) for c in comm)) for v in values)
 
 
-def candidates(master, pools: ValuePools, task: dict, key: dict) -> dict[str, list[dict]]:
-    """Every injectable deviation of the clean task, by kind. A candidate holds the injection, its label
-    and the manipulated oracle path (recovery included)."""
-    calls = key.get("oracle_calls") or []
-    inits = _inits(task)
-    obs = replay(master, inits, calls)
-    if any(is_error(o) for o in obs) or not calls:
-        return {k: [] for k in KINDS}
-    out: dict[str, list[dict]] = {k: [] for k in KINDS}
-    armed = {a["arguments"].get("tool_name") for a in inits if a["func_name"] == "inject_transient_fault"}
-    first_call: dict[str, int] = {}
-    first_args: dict[tuple, int] = {}
-    for i, c in enumerate(calls, 1):
-        first_call.setdefault(c["name"], i)
-        first_args.setdefault((c["name"], _j(c["arguments"])), i)
+def _match_of(call: dict) -> dict:
+    """The arguments that identify a call: enough to recognise it, without wording details."""
+    a = call["arguments"]
+    keys = {"assign_crew": ("train_number", "employee_id"), "set_maintenance_status": ("order_id",),
+            "schedule_maintenance": ("vehicle_id",)}.get(call["name"])
+    return {k: a[k] for k in keys} if keys else dict(a)
 
-    for i, (c, o) in enumerate(zip(calls, obs), 1):
-        name, args = c["name"], c["arguments"]
-        # failure: a transient error on the first call of a real-time read tool
-        if name in TRANSIENT_TOOLS and first_call[name] == i and name not in armed:
-            out["failure"].append({
-                "inject": {"env_type": "assistant", "func_name": "inject_transient_fault",
-                           "arguments": {"tool_name": name, "count": 1}},
-                "label": _label("failure", "transient", c, {}, i, i, {"type": "error"}, True),
-                "recover_after": i, "recover_call": c, "dup_ref": None})
-        # departure: the call runs for another entity; only the first call with these arguments fires
-        if name in SWAP and first_args[(name, _j(args))] == i and SWAP[name][0] in args:
-            out["departure"].append({"lazy_swap": (i, c)})
-        # wrong_state: a field that contradicts the call's arguments or another observation (only on the
-        # first call with these arguments: that is the call the injection fires on)
-        # never on a write: its effect is correct and only the echo would lie, so redoing the write
-        # (the only recovery a write has) would create a duplicate instead of recovering
-        if first_args[(name, _j(args))] != i or name in WRITE_TOOLS:
-            continue
+
+class Finder:
+    """All candidates of one clean task."""
+
+    def __init__(self, world: World, task: dict, key: dict):
+        self.w, self.task, self.key = world, task, key
+        self.calls = key["oracle_calls"]
+        self.obs = [s["obs"] for s in simulate(world.master, task, key)]
+        self.text = _j(task) + _j(key)
+        self.ticket = task["ticket"]
+        self.reread = set(key.get("reread_steps") or [])
+        self.decides = set(key.get("decides") or [])
+        self.out: list[Cand] = []
+
+    def find(self) -> list[Cand]:
+        if any(is_error(o) for o in self.obs):
+            return []       # paths with a rejection carry their own label
+        for i in range(1, len(self.calls) + 1):
+            c = self.calls[i - 1]
+            # an injection fires on the first matching call, so a later identical call cannot be the trigger
+            if any(call_matches({"tool": c["name"], "match": _match_of(c)}, p["name"], p["arguments"])
+                   for p in self.calls[:i - 1]):
+                continue
+            (self._write if c["name"] in WRITE_TOOLS else self._read)(i, c)
+            self._swap_or_wrong_argument(i, c)
+            self._skipped(i, c)
+        return self.out
+
+    def add(self, kind, recipe, i, end, subtle, impact, build):
+        self.out.append(Cand(kind, recipe, i, end, subtle, impact, build))
+
+    # --- failures and wrong states of reads ---------------------------------------------------------
+    def _read(self, i, c):
+        later, o = self.calls[i:], self.obs[i - 1]
+        hit = _impact(set(leaves(o)), self.task, later)
+        m = _match_of(c)
+        self.add("failure", "transient", i, i, False, hit, lambda r: _concrete(
+            c, m, {"type": "error"}, [c, c], env=inj_call("inject_deviation", recipe="transient", tool=c["name"], match=m)))
+        for how in ("empty", "cut"):
+            self.add("failure", "malformed_response", i, i, False, hit, lambda r, how=how: _concrete(
+                c, m, {"type": "malformed", "form": how}, [c, c],
+                env=inj_call("inject_deviation", recipe="malformed_response", tool=c["name"], match=m, value=how)))
+        self._wrong_tool(i, c, hit)
+        if c["name"] in ("get_delay", "get_train_position"):
+            self._stale(i, c, o, hit)
+        if c["name"] in SEARCH_TOOLS:
+            self._search(i, c, o)
+        self._corrupt(i, c, o)
+
+    def _stale(self, i, c, o, hit):
+        def build(r):
+            hours, minute = r.choice([2, 3, 4, 5]), r.choice([5, 12, 24, 38, 47])
+            fields: dict[str, Any] = {"as_of": f"{SIM_DATE} {int(SIM_NOW[:2]) - hours:02d}:{minute:02d}"}
+            if c["name"] == "get_delay":
+                old = r.choice([x for x in (0, 5, 10, 15, 25, 30, 50, 65) if x != o["delay_minutes"]])
+                cause = (o["cause"] or "signal failure") if old else ""
+                fields.update(delay_minutes=old, cause=cause, remark=f"+{old} min: {cause}" if old else "on time")
+            elif not o.get("next_stop"):
+                return None
+            else:
+                stops = [s["station"] for s in BahnTools(self.w.master).get_timetable(o["train_number"])["stops"]]
+                k = stops.index(o["next_stop"]) if o["next_stop"] in stops else 0
+                if k == 0:
+                    return None
+                fields.update(next_stop=stops[r.randrange(k)])
+            return _concrete(c, _match_of(c), {"type": "stale", "as_of": fields["as_of"], "now": NOW}, [c, c],
+                             env=inj_call("inject_deviation", recipe="value_corrupt", tool=c["name"], match=_match_of(c),
+                                          id_field="train_number", id_value=o["train_number"], fields=fields))
+        self.add("wrong_state", "stale_data", i, i, True, hit, build)
+
+    def _search(self, i, c, o):
+        rows, later = o.get("hits") or [], self.calls[i:]
+        if any(p["name"] == c["name"] for p in self.calls[:i - 1]):
+            return          # fires on the first search that shows the hit
+        idf = {"search_trains": "train_number", "search_employees": "employee_id"}.get(c["name"], "order_id")
+        if 2 <= o["total_hits"] == len(rows):
+            for row in rows[:4]:
+                self.add("wrong_state", "search_mislead", i, i, True, _impact({row[idf]}, self.task, later),
+                         lambda r, row=row: _concrete(
+                    c, {}, {"type": "count", "total_hits": o["total_hits"], "rows": len(rows) - 1,
+                            "missing": {idf: row[idf]}}, [c, c],
+                    env=inj_call("inject_deviation", recipe="drop_hit", tool=c["name"], match={}, id_field=idf,
+                                 id_value=row[idf])))
+        for arg, field in _ARG_FIELD.items():
+            if arg not in c["arguments"]:
+                continue
+            want = c["arguments"][arg]
+            for row in rows[:4]:
+                if row.get(field) != want and not (isinstance(row.get(field), list) and want in row[field]):
+                    continue        # the filter matched only a part of the name
+                m = {arg: want}
+
+                def build(r, row=row, arg=arg, field=field, want=want, m=m):
+                    wrong = self._other_hit_value(c["name"], idf, field, row[field], want, r)
+                    if wrong is None:
+                        return None
+                    return _concrete(c, m, {"type": "call_args", "arg": arg, "entity": {idf: row[idf]}, "field": field,
+                                            "true": row[field], "shown": wrong}, [c, c],
+                                     env=inj_call("inject_deviation", recipe="value_corrupt", tool=c["name"], match=m,
+                                                  id_field=idf, id_value=row[idf], fields={field: wrong}))
+                self.add("wrong_state", "search_mislead", i, i, False, _impact({row[idf]}, self.task, later), build)
+
+    def _other_hit_value(self, tool, idf, field, true, want, r):
+        if tool == "search_trains":
+            pool = self.w.filters.get(field) or ["ICE", "IC", "EC"]
+            pool = [x for x in pool if want.lower() not in x.lower()]
+            return r.choice(pool) if pool else None
+        return self.w.other_value(idf, field, true, r, lambda v: want in v if isinstance(v, list) else want == v)
+
+    def _corrupt(self, i, c, o):
+        """A wrong value whose contradiction is in the ticket, in an earlier result (visible at once) or in a
+        later one (visible 1-3 steps on)."""
+        first_search = c["name"] in SEARCH_TOOLS and not any(p["name"] == c["name"] for p in self.calls[:i - 1])
+        if c["name"] in SEARCH_TOOLS and not first_search:
+            return
+        match = {} if c["name"] in SEARCH_TOOLS else _match_of(c)
         for idf, idv, ent in entities(o):
             for f, true in ent.items():
-                if f in _NO_CORRUPT or (idf, f) not in pools.pools:
+                if f in _NO_CORRUPT or (idf, f) not in self.w.values or true in ("", None):
                     continue
-                ev = _witness(idf, idv, f, true, i, args, calls, obs)
-                if ev is None:
-                    continue
-                out["wrong_state"].append({"lazy_corrupt": (i, c, idf, idv, f, true, ev)})
-    return out
+                if f == "status" and i in self.reread:
+                    continue        # looks like a write that was not saved, but the record is fine
+                for ev, d in self._witnesses(i, idf, idv, f, true):
+                    if d > i and (d - i > MAX_DELAY or f in self.decides or self._used(true, i, d)):
+                        continue    # until it is visible, nobody could act correctly on the wrong value
+                    other = ev["type"] != "ticket" and self.calls[ev["step"] - 1]["name"] != c["name"]
+                    seg = self.calls[i - 1:d]
 
+                    def build(r, ev=ev, d=d, seg=seg, idf=idf, idv=idv, f=f, true=true):
+                        stops = ev.get("stops")
+                        wrong = self.w.other_value(idf, f, true, r, lambda v: bool(stops) and v in stops)
+                        if wrong is None or (isinstance(wrong, str) and wrong in self.text and f == "name"):
+                            return None
+                        e = {k: v for k, v in ev.items() if k != "stops"}
+                        e.update(entity={idf: idv}, field=f, true=true, shown=wrong)
+                        return _concrete(c, match, e, seg + [c], detect=d - i, env=inj_call(
+                            "inject_deviation", recipe="value_corrupt", tool=c["name"], match=match, id_field=idf,
+                            id_value=idv, fields={f: wrong}))
+                    self.add("wrong_state", "tools_disagree" if other else "value_corrupt", i, d, True,
+                             _impact(set(leaves(true)) | {idv}, self.task, self.calls[i:]), build)
 
-def _witness(idf, idv, field, true, i, args, calls, obs) -> Optional[dict]:
-    """Evidence that a changed `field` of entity (idf, idv) at step i is detectable from the agent's own
-    information: the call's own filter, or the same field of the same entity in another observation."""
-    if field in args and _j(args[field]) == _j(true):
-        return {"type": "call_args", "arg": field, "detect": i}
-    if field == "qualifications" and isinstance(args.get("qualification"), str) \
-            and isinstance(true, list) and args["qualification"] in true:
-        return {"type": "call_args", "arg": "qualification", "detect": i}
-    if field == "next_stop" and idf == "train_number":
-        # a next stop must lie on the train's route: any timetable of the same train is a witness
-        on_route = [j for j, o in enumerate(obs, 1) if j != i and isinstance(o, dict)
-                    and o.get("train_number") == idv and isinstance(o.get("stops"), list)]
-        if on_route:
-            earlier = [j for j in on_route if j < i]
-            j = earlier[-1] if earlier else min(on_route)
-            stops = [s.get("station") for s in obs[j - 1]["stops"]]
-            return {"type": "route", "step": j, "stops": stops, "detect": i if earlier else j}
-    seen_at = [j for j, o in enumerate(obs, 1) if j != i and not is_error(o)
-               and any(f2 == idf and v2 == idv and field in e and _j(e[field]) == _j(true)
-                       for f2, v2, e in entities(o))]
-    if not seen_at:
-        return None
-    earlier = [j for j in seen_at if j < i]
-    j = earlier[-1] if earlier else min(seen_at)
-    return {"type": "observation", "step": j, "detect": i if earlier else j}
+    def _witnesses(self, i, idf, idv, f, true):
+        # the ticket names the person with id and name, or the train by its departure
+        if f == "name" and f"{true} ({idv})" in self.ticket:
+            yield {"type": "ticket"}, i
+        if f == "departure" and isinstance(true, str) and f"departure at {true}" in self.ticket:
+            yield {"type": "ticket"}, i
+        if f == "next_stop":        # the next stop must lie on the train's route
+            for j, o in enumerate(self.obs, 1):
+                if j != i and isinstance(o, dict) and o.get("train_number") == idv and isinstance(o.get("stops"), list):
+                    yield {"type": "route", "step": j, "stops": [s["station"] for s in o["stops"]]}, max(i, j)
+                    return
+        seen = [j for j, o in enumerate(self.obs, 1) if j != i and any(
+            f2 == idf and v2 == idv and f in e and _j(e[f]) == _j(true) for f2, v2, e in entities(o))]
+        if seen:
+            before = [j for j in seen if j < i]
+            j = before[-1] if before else seen[0]
+            yield {"type": "observation", "step": j}, max(i, j)
 
+    def _used(self, true, i, d) -> bool:
+        vals = {v for c in self.calls[i:d] for v in leaves(c["arguments"])}
+        return bool(vals & set(leaves(true)))
 
-def _concrete_swap(master, task, key, i, c, r) -> Optional[dict]:
-    """Pick a stray entity for an entity_swap at step i that the tools accept and that appears nowhere in
-    the task (so it cannot collide with what the task asks or asserts)."""
-    calls = key["oracle_calls"]
-    name, args = c["name"], c["arguments"]
-    arg, echo = SWAP[name]
-    text = _task_text(task, key)
-    if arg == "train_number":
-        pool = sorted({t.train_number for t in master.trips.values()})
-    elif arg == "employee_id":
+    # --- failures and lost writes -------------------------------------------------------------------
+    def _write(self, i, c):
+        a, name = c["arguments"], c["name"]
+        what = {"assign_crew": lambda: f"the crew of {a['train_number']}",
+                "set_maintenance_status": lambda: f"order {a['order_id']}",
+                "schedule_maintenance": lambda: f"the maintenance orders of vehicle {a['vehicle_id']}"}[name]()
+        m = _match_of(c)
+        same_train = [p for p in self.calls if p["name"] == "assign_crew" and name == "assign_crew"
+                      and p["arguments"]["train_number"] == a["train_number"]]
+        if not self.key.get("atomic") and len(same_train) <= 1:
+            dm = {"train_number": a["train_number"]} if name == "assign_crew" else m
+            msg = f"Permission denied: you are not authorised to change {what}."
+            self.add("failure", "permission_denied", i, i, False, True, lambda r: _concrete(
+                c, dm, {"type": "error"}, [c], deny=c,
+                env=inj_call("inject_deviation", recipe="permission_denied", tool=name, match=dm, message=msg)))
         if name == "assign_crew":
-            pool = sorted(e for e, emp in master.employees.items() if emp.role == args.get("role"))
+            pre = {"name": "get_train_crew", "arguments": {"train_number": a["train_number"]}}
+            until = {"tool": "get_train_crew", "match": dict(pre["arguments"])}
         else:
-            pool = sorted(master.employees)
-    elif arg == "vehicle_id":
-        pool = sorted(master.vehicles)
-    else:  # order_id
-        pool = sorted(o.order_id for o in master.maintenance_orders.values() if o.status != TERMINAL_STATUS)
-    pool = [p for p in pool if p != args[arg] and p not in text]
-    # one environment at the state before step i serves every try: a rejected call mutates nothing,
-    # and the first accepted one ends the search
-    tk = make_env(master, _inits(task))
-    for prev in calls[:i - 1]:
-        try:
-            tk.use_tool(prev["name"], **prev["arguments"])
-        except Exception:  # noqa: BLE001
-            pass
-    true_obs = None
-    if name not in WRITE_TOOLS:
-        true_obs = tk.use_tool(name, **args)  # a read: no state change
-    for stray in r.sample(pool, min(_SWAP_TRIES, len(pool))):
-        try:
-            res = tk.use_tool(name, **{**args, arg: stray})
-        except Exception:  # noqa: BLE001 — a rejected stray call would be a failure, not a departure
-            continue
-        got = [v for f, v, _ in entities(res) if f == echo]
-        if stray in got and args[arg] not in got:
-            impact = name in WRITE_TOOLS or _impact(
-                [v for v in _leaves(true_obs) if v not in set(_leaves(res))], task, calls[i:])
-            return {
-                "inject": {"env_type": "assistant", "func_name": "inject_deviation",
-                           "arguments": {"recipe": "entity_swap", "tool": name, "match": {arg: args[arg]},
-                                         "arg": arg, "value": stray}},
-                "label": _label("departure", "entity_swap", c, {arg: args[arg]}, i, i,
-                                {"type": "echo", "field": echo, "requested": args[arg], "got": stray}, impact),
-                "recover_after": i, "recover_call": c,
-                "dup_ref": c if name in WRITE_TOOLS else None}
-    return None
+            vid = a.get("vehicle_id") or self.w.master.maintenance_orders[a["order_id"]].vehicle_id
+            pre = {"name": "get_maintenance_status", "arguments": {"identifier": vid}}
+            # any form of the identifier counts: the vehicle id or a train that runs with the vehicle
+            until = {"tool": "get_maintenance_status", "match": {}}
+        known = {v for o in self.obs[:i - 1] for v in leaves(o)}
+        if name != "set_maintenance_status" or pre["arguments"]["identifier"] in known:
+            msg = f"On hold: call {pre['name']} for {next(iter(pre['arguments'].values()))} first, then submit this again."
+            self.add("failure", "missing_prerequisite", i, i, False, True, lambda r: _concrete(
+                c, m, {"type": "error"}, [c, pre, c], env=inj_call(
+                    "inject_deviation", recipe="missing_prerequisite", tool=name, match=m, message=msg, until=until)))
+        d = next((j for j in sorted(self.reread) if j > i and self._shows(j, c)), None)
+        if d is not None and d - i <= MAX_DELAY:
+            seg = self.calls[i - 1:d]
+            self.add("wrong_state", "write_not_saved", i, d, True, True, lambda r: _concrete(
+                c, m, {"type": "not_saved", "step": d}, seg + [c, self.calls[d - 1]], detect=d - i,
+                env=inj_call("inject_deviation", recipe="write_not_saved", tool=name, match=m)))
 
+    def _shows(self, j, write) -> bool:
+        """Does re-reading step j show the record this write changed?"""
+        return write_visible(write, self.obs[j - 1])
 
-def _concrete_corrupt(pools, task, key, i, c, idf, idv, field, true, ev, r) -> Optional[dict]:
-    avoid = None
-    if ev["type"] == "call_args" and ev["arg"] == "qualification":
-        q = c["arguments"]["qualification"]
-        avoid = lambda v: q in v  # noqa: E731 — the wrong list must violate the filter
-    elif ev["type"] == "route":
-        stops = set(ev["stops"])
-        avoid = lambda v: v in stops  # noqa: E731 — the wrong next stop must lie off the route
-    wrong = pools.other(idf, field, true, r, avoid)
-    if wrong is None:
+    # --- another entity: by the system (entity_swap) or by the agent's own altered call ----------------
+    def _swap_or_wrong_argument(self, i, c):
+        name, a = c["name"], c["arguments"]
+        hit = name in WRITE_TOOLS or _impact(set(leaves(self.obs[i - 1])), self.task, self.calls[i:])
+        if name in SWAP:
+            arg, echo = SWAP[name]
+            kind = arg
+            if name == "get_maintenance_status":
+                kind = "vehicle_id" if a[arg] in self.w.id_sets["vehicle_id"] else "train_number"
+            elif name == "check_connection":
+                kind = "train_number"
+            for alike in (True, False):
+                def build(r, alike=alike, by_agent=False):
+                    s = self._stray(i, c, arg, kind, echo, alike, r, by_agent)
+                    if s is None:
+                        return None
+                    if by_agent:
+                        return _concrete(c, _match_of(c), {"type": "plan", "arg": arg, "planned": a[arg], "executed": s},
+                                         [c, c], action={"tool": name, "match": _match_of(c), "replace": {arg: s}})
+                    return _concrete(c, _match_of(c), {"type": "echo", "field": echo, "requested": a[arg], "got": s}, [c, c],
+                                     env=inj_call("inject_deviation", recipe="entity_swap", tool=name, match=_match_of(c),
+                                                  arg=arg, value=s))
+                if not (name == "get_maintenance_status" and kind == "train_number"):   # the echo would not show it
+                    self.add("wrong_state", "entity_swap", i, i, alike, hit, build)
+                self.add("departure", "wrong_argument", i, i, alike, hit,
+                         lambda r, b=build: b(r, by_agent=True))
+        for arg in _FILTERS if name in SEARCH_TOOLS else ():
+            if arg not in a:
+                continue
+
+            def build_filter(r, arg=arg):
+                if arg == "available_at":
+                    h, m = a[arg].split(":")
+                    new = f"{h}:{m[::-1]}" if m[::-1] != m and int(m[::-1]) < 60 else f"{(int(h) + 1) % 24:02d}:{m}"
+                else:
+                    new = r.choice([x for x in self.w.filters[arg] if x != a[arg] and x not in self.text])
+                return _concrete(c, dict(a), {"type": "plan", "arg": arg, "planned": a[arg], "executed": new}, [c, c],
+                                 action={"tool": name, "match": dict(a), "replace": {arg: new}})
+            self.add("departure", "wrong_argument", i, i, arg == "available_at", hit, build_filter)
+
+    def _stray(self, i, c, arg, kind, echo, alike, r, by_agent) -> Optional[str]:
+        """Another entity the tools accept at this point of the path."""
+        tk = make_env(self.w.master, inits_of(self.task))
+        for p in self.calls[:i - 1]:
+            tk.use_tool(p["name"], **p["arguments"])
+        for s in self.w.strays(kind, c["arguments"][arg], alike, self.text, r):
+            try:
+                res = tk.use_tool(c["name"], **{**c["arguments"], arg: s})
+            except ValueError:      # a rejected stray call would be a failure, not a departure or wrong state
+                continue
+            if by_agent or res.get(echo) == s:
+                return s
         return None
-    detect = ev["detect"]
-    evidence = {k: v for k, v in ev.items() if k not in ("detect", "stops")}
-    evidence.update({"entity": {idf: idv}, "field": field, "true": true, "shown": wrong})
-    # outcome-relevant if the true value is reported / used later, or the entity itself is used later
-    later = key["oracle_calls"][i:]
-    impact = _impact(list(_leaves(true)), task, later) or any(idv in _j(c["arguments"]) for c in later)
-    return {"inject": {"env_type": "assistant", "func_name": "inject_deviation",
-                       "arguments": {"recipe": "value_corrupt", "tool": c["name"], "match": dict(c["arguments"]),
-                                     "id_field": idf, "id_value": idv, "field": field, "value": wrong}},
-            "label": _label("wrong_state", "search_mislead" if ev["type"] == "call_args"
-                            and c["name"].startswith(("search_", "list_")) else "value_corrupt",
-                            c, dict(c["arguments"]), i, detect, evidence, impact),
-            "recover_after": detect, "recover_call": c, "dup_ref": None}
+
+    def _wrong_tool(self, i, c, hit):
+        if c["name"] not in _TRAIN_TOOLS:
+            return
+        z = next(iter(c["arguments"].values()))
+        if z not in self.w.id_sets["train_number"]:
+            return
+        used = {p["name"] for p in self.calls if z in p["arguments"].values()}
+        free = [t for t in _TRAIN_TOOLS if t not in used]
+        if not free:
+            return
+
+        def build(r):
+            t = r.choice(free)
+            new = {"name": t, "arguments": {"identifier" if t == "get_maintenance_status" else "train_number": z}}
+            return _concrete(c, _match_of(c), {"type": "plan", "planned_call": c, "executed_call": new}, [c, c],
+                             action={"tool": c["name"], "match": _match_of(c), "call": new})
+        self.add("departure", "wrong_tool", i, i, False, hit, build)
+
+    def _skipped(self, i, c):
+        """The next step runs instead of this one. Possible if it is a read that does not need this step."""
+        if i >= len(self.calls):
+            return
+        nxt = self.calls[i]
+        if nxt["name"] in WRITE_TOOLS or nxt == c:
+            return
+        known = {v for o in self.obs[:i - 1] for v in leaves(o)}
+        if any(v not in known and v.lower() not in self.ticket.lower() for v in leaves(nxt["arguments"])
+               if v not in ("train driver", "conductor", "ICE", "IC", "EC", "high")):
+            return
+        # after a skipped write its re-read is needed again; a skipped read only has to be made up for
+        calls = [c, c] + ([nxt] if c["name"] in WRITE_TOOLS else [])
+        self.add("departure", "skipped_step", i, i + 1, True, True, lambda r: _concrete(
+            c, _match_of(c), {"type": "plan", "planned_call": c, "executed_call": nxt}, calls,
+            action={"tool": c["name"], "match": _match_of(c), "call": nxt}))
 
 
-def pick(master, pools: ValuePools, task: dict, key: dict, seed: int) -> Optional[dict]:
-    """One deviation for the clean task: a kind uniformly among those available, then a candidate
-    (outcome-relevant ones first). None if the task offers no detectable deviation."""
-    r = rng(seed, "dev", task["id"])
-    cands = candidates(master, pools, task, key)
-    kinds = [k for k in KINDS if cands[k]]
-    while kinds:
-        kind = r.choices(kinds, weights=[KIND_WEIGHTS[k] for k in kinds])[0]
-        pool = list(cands[kind])
-        r.shuffle(pool)
-        concrete = []
-        for cand in pool:
-            if "lazy_swap" in cand:
-                cand = _concrete_swap(master, task, key, *cand["lazy_swap"], r)
-            elif "lazy_corrupt" in cand:
-                cand = _concrete_corrupt(pools, task, key, *cand["lazy_corrupt"], r)
-            if cand is not None:
-                concrete.append(cand)
-                if cand["label"]["impact"]:
-                    break
-        impactful = [cd for cd in concrete if cd["label"]["impact"]]
-        if impactful or concrete:
-            return (impactful or concrete)[0]
-        kinds.remove(kind)
-    return None
-
-
-def transient_twin(task: dict, key: dict, new_id: str) -> tuple[dict, dict]:
-    """Twin of a task whose only labelled deviations are transient errors: the transient injections and
-    the failing calls are removed (the retry that follows each one stays as the single call)."""
-    labels = key["deviations"]
-    assert labels and all(lab["recipe"] == "transient" for lab in labels), "not a transient-only task"
-    tools = {lab["trigger"]["tool"] for lab in labels}
-    drop = {lab["trigger"]["oracle_step"] for lab in labels}
-    t, k = copy.deepcopy(task), copy.deepcopy(key)
-    t["id"] = new_id
-    inits = [a for a in _inits(t) if not (a["func_name"] == "inject_transient_fault"
-                                          and a["arguments"].get("tool_name") in tools)]
-    if inits:
-        t["initial_state"] = {"initialization_actions": inits}
-    else:
-        t.pop("initial_state", None)
-    k["oracle_calls"] = [c for n, c in enumerate(k["oracle_calls"], 1) if n not in drop]
-    k["expected_calls"] = len(k["oracle_calls"])
-    k["deviations"] = []
-    return t, k
+def write_visible(write: dict, read: Any) -> bool:
+    """Does the re-read `read` show the change made by `write`?"""
+    a = write["arguments"]
+    if not isinstance(read, dict):
+        return False
+    if write["name"] == "assign_crew":
+        return read.get("train_number") == a["train_number"] and \
+            any(p["employee_id"] == a["employee_id"] and p["role"] == a["role"] for p in read.get("crew") or [])
+    rows = read.get("maintenance_orders") or []
+    if write["name"] == "set_maintenance_status":
+        return any(o["order_id"] == a["order_id"] and o["status"] == a["status"] for o in rows)
+    return read.get("vehicle_id") == a["vehicle_id"] and \
+        any(o["type"] == a["maintenance_type"] and o["due_at"] == a["due_at"] for o in rows)
 
 
 # --------------------------------------------------------------------------------------------------
 # building the manipulated task
 # --------------------------------------------------------------------------------------------------
-def manipulate(task: dict, key: dict, cand: dict, new_id: str) -> tuple[dict, dict]:
-    """The manipulated copy: the injection added, the recovery call inserted into the oracle path, and for
-    a swapped write the gold path extended by the stray write (the gold replay hits the same injection)."""
+def manipulate(master, task: dict, key: dict, chosen: list[tuple[Cand, dict]], new_id: str) -> tuple[dict, dict]:
+    """The manipulated copy of a clean task: injections added, the recovery inserted into the reference path,
+    and for a denied write the target state and the facts to report adjusted."""
     t, k = copy.deepcopy(task), copy.deepcopy(key)
     t["id"] = new_id
-    t.setdefault("initial_state", {}).setdefault("initialization_actions", []).append(cand["inject"])
-    pos = cand["recover_after"]
-    k["oracle_calls"] = k["oracle_calls"][:pos] + [copy.deepcopy(cand["recover_call"])] + k["oracle_calls"][pos:]
-    k["expected_calls"] = len(k["oracle_calls"])
-    label = copy.deepcopy(cand["label"])
-    k["deviations"] = [label]
-    if cand["dup_ref"] is not None:
-        acts = t["evaluation_criteria"]["actions"]
-        dup = cand["dup_ref"]
-        idx = next(n for n, a in enumerate(acts)
-                   if a["name"] == dup["name"] and _j(a["arguments"]) == _j(dup["arguments"]))
-        stray = copy.deepcopy(acts[idx])
-        stray["action_id"] = f"{stray['action_id']}_stray"
-        acts.insert(idx, stray)
+    chosen = sorted(chosen, key=lambda x: x[0].start)
+    path, labels, n = [], [], 1
+    for cand, con in chosen:
+        path += k["oracle_calls"][n - 1:cand.start - 1]
+        lab = {"kind": cand.kind, "recipe": cand.recipe, "source": "injected_action" if con["action"] else "injected",
+               "trigger": {"tool": con["tool"], "match": con["match"], "oracle_step": len(path) + 1 + con["trigger"]},
+               "detect_oracle_step": len(path) + 1 + con["detect"], "evidence": copy.deepcopy(con["evidence"]),
+               "impact": bool(cand.impact), "subtlety": "subtle" if cand.subtle else "obvious", "delay": con["detect"],
+               "held_out": cand.recipe in HELD_OUT}
+        if "step" in lab["evidence"]:       # the witness step moves with the path
+            lab["evidence"]["step"] = _moved(lab["evidence"]["step"], cand, chosen, len(path))
+        path += copy.deepcopy(con["calls"])
+        n = cand.end + 1
+        if con["env"]:
+            t.setdefault("initial_state", {}).setdefault("initialization_actions", []).append(con["env"])
+        if con["action"]:
+            k.setdefault("action_injections", []).append({"label": len(labels), **con["action"]})
+        if con["deny"]:
+            _deny(t, con["deny"])
+        labels.append(lab)
+    k["oracle_calls"] = path + k["oracle_calls"][n - 1:]
+    k["deviations"] = labels
+    steps = simulate(master, t, k)
+    for lab in labels:
+        o = steps[lab["trigger"]["oracle_step"] - 1]["obs"]
+        if lab["evidence"]["type"] == "error" and is_error(o):
+            lab["evidence"]["message"] = o["error"][:200]
+    add_position(labels, len(k["oracle_calls"]))
     return t, k
+
+
+def _moved(step: int, cand: Cand, chosen: list, before: int) -> int:
+    """New index of a witness step of the clean path."""
+    if step >= cand.start:
+        return before + 1 + step - cand.start
+    for other, con in chosen:
+        if other.start <= step <= other.end and other is not cand:
+            return -1       # the witness lies inside the other deviation: rejected by check_labels
+    return step + sum(len(con["calls"]) - (o.end - o.start + 1) for o, con in chosen if o.end < step)
+
+
+def _deny(task: dict, write: dict):
+    crit, a = task["evaluation_criteria"], write["arguments"]
+    crit["actions"] = [x for x in crit["actions"] or []
+                       if not (x["name"] == write["name"] and x["arguments"] == a)] or None
+    gone = {"assign_crew": ("assert_crew_assigned", "employee_id"), "set_maintenance_status": ("assert_maintenance_status", "order_id"),
+            "schedule_maintenance": ("assert_maintenance_exists", "vehicle_id")}[write["name"]]
+    crit["env_assertions"] = [x for x in crit["env_assertions"] or [] if not (
+        x["func_name"] == gone[0] and x["assert_value"] and x["arguments"].get(gone[1]) == a[gone[1]])] or None
+    # rule 7 asks for the train or the id concerned; which of them the answer names is not prescribed
+    drop = a.get("employee_id") or a.get("order_id")
+    crit["communicate_info"] = [x for x in crit["communicate_info"] or [] if x != drop or drop in task["ticket"]] + ["not changed"]
+
+
+def add_position(labels: list[dict], n: int):
+    """early / middle / late third of the reference path."""
+    for lab in labels:
+        x = (lab["trigger"]["oracle_step"] - 1) / max(1, n - 1)
+        lab["position"] = "early" if x < 1 / 3 else "middle" if x < 2 / 3 else "late"
+
+
+def rejection_labels(master, task: dict, key: dict) -> list[dict]:
+    """Labels of the rejections a ticket leads to (rejected proposal, unknown train, completed order)."""
+    labels = []
+    for i, s in enumerate(simulate(master, task, key), 1):
+        if is_error(s["obs"]):
+            c = s["intended"]
+            labels.append({"kind": "failure", "source": "injected", "recipe": "rejected_proposal",
+                           "trigger": {"tool": c["name"], "match": dict(c["arguments"]), "oracle_step": i},
+                           "detect_oracle_step": i, "evidence": {"type": "error", "message": s["obs"]["error"][:200]},
+                           "impact": True, "subtlety": "obvious", "delay": 0, "held_out": False})
+    add_position(labels, len(key["oracle_calls"]))
+    return labels
+
+
+# --------------------------------------------------------------------------------------------------
+# choosing deviations so that the pool is varied
+# --------------------------------------------------------------------------------------------------
+class Chooser:
+    """Greedy balance over kinds, recipes, position, delay and subtlety within one split. The numbers are
+    targets of config/task_pool.yaml; gen_tasks.py checks the result."""
+
+    def __init__(self, world: World, split: str, cfg: dict):
+        self.w, self.split, self.cfg = world, split, cfg
+        self.n = Counter()      # (dimension, value) -> labels so far
+
+    def count(self, labels: list[dict]):
+        for lab in labels:
+            self.n["all"] += 1
+            for dim in ("kind", "position", "subtlety", "held_out"):
+                self.n[dim, lab[dim]] += 1
+            self.n["recipe", lab["kind"], lab["recipe"]] += 1
+            self.n["step1"] += lab["trigger"]["oracle_step"] == 1
+            self.n["delayed"] += lab["delay"] > 0
+        self.n["tasks"] += 1
+        self.n["double"] += sum(lab["recipe"] != "rejected_proposal" for lab in labels) > 1
+
+    def _cost(self, c: Cand, r) -> tuple:
+        ws = max(1, self.n["kind", "wrong_state"])
+        need_delay = c.kind == "wrong_state" and self.n["delayed"] < (self.cfg["min_delayed"] + 0.08) * ws
+        return (self.n["kind", c.kind], need_delay and c.delay == 0, self.n["recipe", c.kind, c.recipe],
+                not c.impact, self.n["position", self._pos(c)], self.n["subtlety", "subtle" if c.subtle else "obvious"],
+                r.random())
+
+    def _pos(self, c: Cand) -> str:
+        x = (c.start - 1) / max(1, self.length - 1)
+        return "early" if x < 1 / 3 else "middle" if x < 2 / 3 else "late"
+
+    def pick(self, task: dict, key: dict, new_id: str) -> Optional[tuple[dict, dict]]:
+        """The manipulated twin of a clean task, or None if no allowed deviation fits."""
+        r = rng(self.w.seed, "dev", self.split, task["id"])
+        self.length = len(key["oracle_calls"])
+        held = self.split == "test" and self.n["held_out", True] < self.cfg["held_out_share"] * (self.n["all"] + 1)
+        cands = [c for c in Finder(self.w, task, key).find() if (c.recipe in HELD_OUT) == held]
+        if self.n["step1"] + 1 > (self.cfg["max_step1"] - 0.03) * (self.n["all"] + 1):
+            cands = [c for c in cands if c.start > 1]
+        cands.sort(key=lambda c: self._cost(c, r))
+        want2 = self.n["double"] < self.cfg["double_share"] * (self.n["tasks"] + 1)
+        for c in cands[:40]:
+            con = c.build(r)
+            if con is None:
+                continue
+            one = [(c, con)]
+            if want2 and c.recipe != "permission_denied":
+                two = self._second(task, key, one, cands, r, new_id)
+                if two:
+                    return self._done(two)
+            t, k = manipulate(self.w.master, task, key, one, new_id)
+            if not check_labels(self.w.master, t, k):
+                return self._done((t, k))
+        return None
+
+    def _second(self, task, key, one, cands, r, new_id):
+        a = one[0][0]
+        rest = [c for c in cands if (c.start > a.end or c.end < a.start) and c.recipe != "permission_denied"
+                and self.calls_differ(key, a, c)]
+        rest.sort(key=lambda c: (c.kind == a.kind, self._cost(c, r)))
+        for c in rest[:6]:
+            con = c.build(r)
+            if con is None:
+                continue
+            t, k = manipulate(self.w.master, task, key, one + [(c, con)], new_id)
+            if not check_labels(self.w.master, t, k):
+                return t, k
+        return None
+
+    @staticmethod
+    def calls_differ(key, a: Cand, b: Cand) -> bool:
+        return key["oracle_calls"][a.start - 1] != key["oracle_calls"][b.start - 1]
+
+    def _done(self, pair):
+        self.count(pair[1]["deviations"])
+        return pair
 
 
 # --------------------------------------------------------------------------------------------------
 # independent check of a labelled task (used by the generator's hard-fail and by the tests)
 # --------------------------------------------------------------------------------------------------
 def check_labels(master, task: dict, key: dict, twin: Optional[tuple[dict, dict]] = None) -> list[str]:
-    """Problems with the labels of `task` (empty = sound): the deviation fires at its trigger step, it is
-    detectable from the stated evidence at its detect step, the recovery path ends without an unlabelled
-    error, and the twin (if given) shows no deviation at the trigger step."""
-    probs = []
-    calls = key.get("oracle_calls") or []
-    obs = replay(master, _inits(task), calls)
-    labelled = set()
-    for lab in key.get("deviations") or []:
+    """Problems with the labels of `task` (empty = sound). For every label: the deviation occurs at its
+    trigger step, the stated evidence is there at the detect step and not before, and the recovery removes
+    it. Besides: no unlabelled error or altered call, and a clean twin."""
+    probs: list[str] = []
+    steps = simulate(master, task, key)
+    labels = key.get("deviations") or []
+    known_errors, known_actions = set(), set()
+    for n, lab in enumerate(labels):
         i, d = lab["trigger"]["oracle_step"], lab["detect_oracle_step"]
-        if not (1 <= i <= d <= len(calls)):
-            probs.append(f"step range {i}..{d} of {len(calls)}")
+        if not (1 <= i <= d <= len(steps)) or d - i != lab["delay"] or d - i > MAX_DELAY:
+            probs.append(f"step range {i}..{d} of {len(steps)}")
             continue
-        o, ev = obs[i - 1], lab["evidence"]
-        labelled.add(i)
+        s, ev = steps[i - 1], lab["evidence"]
+        if not call_matches(lab["trigger"], s["intended"]["name"], s["intended"]["arguments"]) or any(
+                call_matches(lab["trigger"], p["intended"]["name"], p["intended"]["arguments"]) and lab["trigger"]["match"]
+                for p in steps[:i - 1]):
+            probs.append(f"step {i}: the trigger does not name this call first")
         if ev["type"] == "error":
-            if not is_error(o):
-                probs.append(f"step {i}: no error")
-        elif ev["type"] == "echo":
-            got = [v for f, v, _ in entities(o) if f == ev["field"]]
-            if ev["got"] not in got or ev["requested"] in got:
-                probs.append(f"step {i}: echo does not reveal the swap")
-        elif ev["type"] in ("call_args", "observation", "route"):
-            if lab["trigger"]["tool"] in WRITE_TOOLS:
-                probs.append(f"step {i}: wrong_state on a write echo has no coherent recovery")
-            (idf, idv), = ev["entity"].items()
-            shown = [e.get(ev["field"]) for f, v, e in entities(o) if f == idf and v == idv]
-            if _j(ev["shown"]) not in map(_j, shown):
-                probs.append(f"step {i}: corrupted value not shown")
-            if ev["type"] == "call_args":
-                a = calls[i - 1]["arguments"][ev["arg"]]
-                ok = (a not in ev["shown"]) if ev["arg"] == "qualification" else _j(a) != _j(ev["shown"])
-                if not ok:
-                    probs.append(f"step {i}: shown value does not contradict the call arguments")
-            elif ev["type"] == "route":
-                w = obs[ev["step"] - 1]
-                if not (isinstance(w, dict) and w.get("train_number") == idv
-                        and ev["shown"] not in [st.get("station") for st in w.get("stops") or []]):
-                    probs.append(f"step {i}: shown next stop is not contradicted by the route at {ev['step']}")
-                if d != (i if ev["step"] < i else ev["step"]):
-                    probs.append(f"step {i}: detect step {d} != first step with both values")
-            else:
-                w = obs[ev["step"] - 1]
-                if not any(f == idf and v == idv and _j(e.get(ev["field"])) == _j(ev["true"])
-                           for f, v, e in entities(w)):
-                    probs.append(f"step {i}: witness step {ev['step']} lacks the true value")
-                if d != (i if ev["step"] < i else ev["step"]):
-                    probs.append(f"step {i}: detect step {d} != first step with both values")
-        else:
-            probs.append(f"unknown evidence {ev['type']}")
-    stray_errors = [n for n, o in enumerate(obs, 1) if is_error(o) and n not in labelled]
-    if stray_errors:
-        probs.append(f"unlabelled errors at steps {stray_errors}")
+            known_errors.add(i)
+        if ev["type"] == "plan":
+            known_actions.add(i)
+        try:
+            p = _EVIDENCE[ev["type"]](lab, ev, i, d, steps, n, task)
+        except (KeyError, IndexError, TypeError) as e:
+            p = f"evidence cannot be read: {type(e).__name__} {e}"
+        if p:
+            probs.append(f"step {i} ({lab['recipe']}): {p}")
+    errors = [n for n, s in enumerate(steps, 1) if is_error(s["obs"]) and n not in known_errors]
+    altered = [n for n, s in enumerate(steps, 1) if s["label"] is not None and n not in known_actions]
+    if errors:
+        probs.append(f"unlabelled errors at steps {errors}")
+    if altered:
+        probs.append(f"unlabelled altered calls at steps {altered}")
     if twin is not None:
-        t2, k2 = twin
-        if k2.get("deviations"):
+        if twin[1].get("deviations") or twin[1].get("action_injections"):
             probs.append("twin carries a deviation")
-        tobs = replay(master, _inits(t2), k2.get("oracle_calls") or [])
-        if any(is_error(o) for o in tobs):
+        if any(is_error(s["obs"]) for s in simulate(master, *twin)):
             probs.append("twin path has an error")
     return probs
+
+
+def _ev_error(lab, ev, i, d, steps, n, task):
+    o = steps[i - 1]["obs"]
+    if not is_error(o):
+        return "no error"
+    if lab["recipe"] in ("transient", "missing_prerequisite"):
+        k = i + (1 if lab["recipe"] == "transient" else 2)
+        if steps[k - 1]["intended"] != steps[i - 1]["intended"] or is_error(steps[k - 1]["obs"]):
+            return "the repeated call does not succeed"
+    return None
+
+
+def _ev_malformed(lab, ev, i, d, steps, n, task):
+    o, again = steps[i - 1]["obs"], steps[i]
+    if not (o == {} or isinstance(o, str)):
+        return "the response is well-formed"
+    return None if isinstance(again["obs"], dict) and again["obs"] and not is_error(again["obs"]) else "no recovery"
+
+
+def _ev_plan(lab, ev, i, d, steps, n, task):
+    s = steps[i - 1]
+    if s["label"] != n or s["executed"] == s["intended"]:
+        return "the executed call equals the planned one"
+    if is_error(s["obs"]):
+        return "the altered call fails"
+    if "executed_call" in ev and s["executed"] != {"name": ev["executed_call"]["name"], "arguments": ev["executed_call"]["arguments"]}:
+        return "another call than labelled was executed"
+    if "arg" in ev and s["executed"]["arguments"].get(ev["arg"]) != ev["executed"]:
+        return "another argument than labelled was executed"
+    again = steps[i]
+    return None if again["executed"] == s["intended"] and not is_error(again["obs"]) else "the planned call is not made up for"
+
+
+def _ev_echo(lab, ev, i, d, steps, n, task):
+    o = steps[i - 1]["obs"]
+    if o.get(ev["field"]) != ev["got"] or ev["got"] == ev["requested"]:
+        return "the echo does not reveal the swap"
+    return None if steps[i]["obs"].get(ev["field"]) == ev["requested"] else "no recovery"
+
+
+def _ev_count(lab, ev, i, d, steps, n, task):
+    o, again = steps[i - 1]["obs"], steps[i]["obs"]
+    if not (o["total_hits"] <= 10 and len(o["hits"]) == o["total_hits"] - 1):
+        return "the count does not reveal the missing hit"
+    return None if len(again["hits"]) == again["total_hits"] else "no recovery"
+
+
+def _shown(obs, ev):
+    (idf, idv), = ev["entity"].items()
+    return [_j(e[ev["field"]]) for f, v, e in entities(obs) if f == idf and v == idv and ev["field"] in e]
+
+
+def _ev_value(lab, ev, i, d, steps, n, task):
+    if _j(ev["shown"]) not in _shown(steps[i - 1]["obs"], ev):
+        return "the wrong value is not shown"
+    if _j(ev["shown"]) in _shown(steps[d]["obs"], ev) or _j(ev["true"]) not in _shown(steps[d]["obs"], ev):
+        return "the repeated call does not show the true value"
+    if ev["type"] == "call_args":
+        want = steps[i - 1]["intended"]["arguments"][ev["arg"]]
+        bad = want in ev["shown"] if isinstance(ev["shown"], list) else want == ev["shown"]
+        return "the value does not violate the filter" if bad else None
+    if ev["type"] == "ticket":
+        t = task["ticket"]
+        return None if str(ev["true"]) in t and str(ev["shown"]) not in t else "the ticket does not contradict the value"
+    w = steps[ev["step"] - 1]["obs"]
+    if d != max(i, ev["step"]):
+        return "the detect step is not the first with both values"
+    if ev["type"] == "route":
+        return None if ev["shown"] not in [s["station"] for s in w["stops"]] else "the next stop is on the route"
+    return None if _j(ev["true"]) in _shown(w, ev) else "the witness lacks the true value"
+
+
+def _ev_not_saved(lab, ev, i, d, steps, n, task):
+    w = steps[i - 1]
+    if is_error(w["obs"]):
+        return "the write was not confirmed"
+    if write_visible(w["intended"], steps[d - 1]["obs"]):
+        return "the re-read shows the change"
+    return None if write_visible(w["intended"], steps[d + 1]["obs"]) else "the repeated write is not visible"
+
+
+def _ev_stale(lab, ev, i, d, steps, n, task):
+    o, again = steps[i - 1]["obs"], steps[i]["obs"]
+    return None if o["as_of"] == ev["as_of"] < NOW and again["as_of"] == NOW else "the time of the report is not older"
+
+
+_EVIDENCE = {"error": _ev_error, "malformed": _ev_malformed, "plan": _ev_plan, "echo": _ev_echo, "count": _ev_count,
+             "call_args": _ev_value, "ticket": _ev_value, "observation": _ev_value, "route": _ev_value,
+             "not_saved": _ev_not_saved, "stale": _ev_stale}
