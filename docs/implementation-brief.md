@@ -148,7 +148,7 @@ Expectation-grounded plans are **not** ablated: every condition uses the same ou
 | O5 | Public benchmarks | τ²-bench (airline and retail; telecom or banking unseen) + BFCL v4 multi-turn | ✅ |
 | O6 | Teacher | Qwen3.6-35B-A3B; re-run the bake-off on English tasks with the new format | ✅ |
 | O7 | LLM judge | a large open model; validated on ≥100 manually labelled items; report agreement | ✅ |
-| O8 | Twin coverage | every faulty dev and test task gets a twin; in training, **≥50%, target 75%** of faulty tasks get a twin. Rationale: twins are the contrastive signal (same context, with and without the deviation) for the false-alarm side of the check signal | ✅ |
+| O8 | Twin coverage | **100%**: every faulty task in train, dev and test gets an unmanipulated twin (a 1:1 pairing). Rationale: twins provide the contrast (same situation with and without the deviation) for the false-alarm side of the two-sided check signal (component 2); a complete pairing needs no arbitrary threshold. **SFT keeps complete pairs only** (both trajectories verified), and the share of dropped pairs is reported. RL pools contain both twins of every pair. The cost is roughly double the teacher rollouts for faulty tasks; the number of pairs is set by what is feasible in the time available, never by a lower twin rate | ✅ |
 | O9 | General data legs (ToolACE, AReaL) | used identically in all conditions **and** tested by ablation A3 (C3 without them); judged on public benchmarks for preservation of general skills | ✅ |
 | O10 | Compute caps and K | **K=4** runs per task for now (time budget); if time remains, extend **all** conditions uniformly to K=6 or 8. Each variant trains to a dev plateau; caps are set after the first smoke tests; GPU hours are logged | ✅ |
 
@@ -181,7 +181,7 @@ Rules for all work packages:
 - Add silent-deviation injections (O2) in `tools.py` with ground truth.
 - Store per task: `deviation_kind`, the trigger (tool and call index), and the expected detection step, or the rule for computing it from a replay.
 - Splits: train / dev / test (per template, disjoint, with a hard check), and the RL pool drawn from train.
-- *Acceptance:* tests show each twin pair differs only in the injection; every labelled deviation is detectable from the agent's information (an automated check where possible); split disjointness holds.
+- *Acceptance:* tests show each twin pair differs only in the injection; **every faulty task has exactly one twin in the same split** (both twins always land in the same split); every labelled deviation is detectable from the agent's information (an automated check where possible); split disjointness holds.
 - *GPU smoke:* none (CPU only).
 
 **WP3 – Verifier: check scoring and self-caused labels (G2, G4; D7)**
@@ -213,6 +213,7 @@ Rules for all work packages:
   - **A2:** like C1, but self-caused-deviation traces removed from the check signal.
   - **A3:** like C1, but without the ToolACE/AReaL legs.
 - Keep the recovery harvest (B2) as a source of self-caused deviations, now with labels.
+- Pair integrity: SFT data keeps only complete twin pairs (both trajectories verified); the manifest reports generated, complete and dropped pairs per template and deviation kind.
 - Per-template caps derived from the **dev** eval.
 - *Acceptance:* a manifest per data variant (counts by deviation kind and source, twin share); a deterministic rebuild.
 - *GPU smoke:* full teacher rollout run (Marius).
@@ -257,4 +258,5 @@ Rules for all work packages:
 | 2026-12-21 | – | – | Brief v1 written; open decisions O1–O10 pending | – | Marius confirms O1–O10; start WP0 |
 | 2026-12-21 | – | – | O1–O10 confirmed (✅); ablation A3 added; K=4 to start | – | Push Methodology v7 and bib, sync, then start WP0 |
 | 2026-12-21 | – | – | Hardware change: no dedicated GB10; smoke tests on the cloud GPU cluster (self-contained scripts), final runs on an H100; hardware profiles added to WP0 | – | – |
-| 2026-12-21 | WP0 | `wp0-english-domain` → `thesis-alignment` | Domain fully English (13 tools, policy, prompts, 48 templates, verifier patterns, markers; glossary `docs/glossary-de-en.md`). RNG/ordering keyed on legacy strings → same tasks: 11-template subset (2,086 tasks) identical to ce44439 task by task (fixture `tests/fixtures/wp0_legacy_pool.json.gz`). Hardware profiles generic/gb10/h100 (`config/hardware/`). CPU: 185 passed, 10 skipped (data/torch); oracle dry-run 24/24 = 1.0, broken 24/24 = 0.0. Confidence loss left for WP6 | pending: `ops/smoke/wp0_teacher_rollout.sh` (20 tasks, yield + German leaks) | Marius runs the smoke; then WP1 |
+| 2026-12-21 | – | – | O8 changed to a 100% twin rate (1:1 pairing, complete pairs only in SFT); affects WP2 and WP5 | – | The current session (WP0) should re-read §5 before WP2 |
+| 2026-12-21 | WP0 | `wp0-english-domain` → `thesis-alignment` (PR #1) | Domain fully English (13 tools, policy, prompts, 48 templates, verifier patterns, markers; glossary `docs/glossary-de-en.md`). RNG/ordering keyed on legacy strings → same tasks: 11-template subset (2,086 tasks) identical to ce44439 task by task (fixture `tests/fixtures/wp0_legacy_pool.json.gz`). Hardware profiles generic/gb10/h100 (`config/hardware/`). CPU: 185 passed, 10 skipped (data/torch); oracle dry-run 24/24 = 1.0, broken 24/24 = 0.0. Confidence loss left for WP6. O8 change noted for WP2 | pending: `ops/smoke/wp0_teacher_rollout.sh` (20 tasks, yield + German leaks) | Marius runs the smoke and merges PR #1; then WP1 |
