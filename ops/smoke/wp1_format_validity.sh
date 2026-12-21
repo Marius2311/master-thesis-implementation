@@ -12,6 +12,10 @@
 # bakeoff_dev tasks with identical settings (D3). There is no dev split before WP2. Numbers from the
 # cluster are for debugging only, never thesis results.
 #
+# Tool calls (same for every model): the model's own chat template renders the tools and rollout.py parses
+# the raw text, so the server needs no parser flags. A call nobody could read ends up in
+# `unparsed_tool_calls` and as format error `malformed_tool_call`.
+#
 # Single self-contained script: it builds its own environments, generates the task pool if none is
 # given, starts each vLLM server itself and always stops it again.
 #
@@ -28,7 +32,8 @@
 #   N_TASKS       tasks per model                                       (default: 30)
 #   HW_PROFILE    hardware profile, config/hardware/*.yaml              (default: generic)
 #   VLLM_BIN      an existing vllm executable; else a venv is built with pip install "$VLLM_SPEC"
-#   VLLM_SPEC     pip spec for that venv                                (default: vllm — record the version!)
+#   VLLM_SPEC     pip spec for that venv                                (default: vllm==0.33.0, checked on the H100)
+#   CUDA_HOME     CUDA toolkit; its bin/ is put on PATH          (default: /usr/local/cuda)
 #   VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT                           (defaults: 0.85 / 20480 / 8000)
 # Needs: python3.12 (for the tau2 venv), an NVIDIA GPU, network access to PyPI, GitHub and Hugging Face.
 #
@@ -42,6 +47,7 @@ WORK=$(mkdir -p "${WORK:-$REPO/wp1_smoke}" && cd "${WORK:-$REPO/wp1_smoke}" && p
 MODELS=${MODELS:-"Qwen/Qwen3.6-35B-A3B Qwen/Qwen3-4B"}
 N_TASKS=${N_TASKS:-30}
 PORT=${PORT:-8000}
+VLLM_SPEC=${VLLM_SPEC:-vllm==0.33.0}
 export HW_PROFILE=${HW_PROFILE:-generic}
 LOG="$WORK/smoke.log"
 T0=$(date +%s)
@@ -58,12 +64,18 @@ TAU2PY="$WORK/venv-tau2/bin/python"
 HW_PYTHON="$TAU2PY" source ops/lib/hw_profile.sh || exit 1
 if [ -z "${VLLM_BIN:-}" ]; then
   if [ ! -x "$WORK/venv-vllm/bin/vllm" ]; then
-    say "[1/5] vLLM venv (pip install ${VLLM_SPEC:-vllm})"
-    python3.12 -m venv "$WORK/venv-vllm" && "$WORK/venv-vllm/bin/pip" install -q "${VLLM_SPEC:-vllm}" \
+    say "[1/5] vLLM venv (pip install $VLLM_SPEC)"
+    python3.12 -m venv "$WORK/venv-vllm" && "$WORK/venv-vllm/bin/pip" install -q "$VLLM_SPEC" \
       >>"$LOG" 2>&1 || { say "vLLM venv failed (see $LOG)"; exit 1; }
   fi
   VLLM_BIN="$WORK/venv-vllm/bin/vllm"
 fi
+# vLLM compiles GPU kernels at startup and calls ninja and nvcc by name: without them on PATH it dies with
+# FileNotFoundError: 'ninja'. ninja lives next to the vllm executable; CUDA_HOME can be preset.
+VLLM_DIR=$(cd "$(dirname "$(command -v "$VLLM_BIN")")" && pwd) || { say "vllm not found: $VLLM_BIN"; exit 1; }
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+export PATH="$VLLM_DIR:$CUDA_HOME/bin:$PATH"
+command -v ninja >/dev/null || say "warning: ninja not found (looked in $VLLM_DIR) — vLLM may fail to start"
 
 # --- 2. task pool + CPU checks --------------------------------------------------------------------
 export DB_BAHN_DATA="${TASKS_DIR:-$WORK/data}"
@@ -80,7 +92,7 @@ fi
 # CPU acceptance on this pool: format parser, prompt builder, verifier. A failure does not stop the
 # smoke; its verdict goes into the result file.
 PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" -m pytest -q tests/test_agent_format_parser.py \
-  tests/test_prompt_builder.py tests/test_trajectory_reward.py >"$WORK/cpu_checks.txt" 2>&1
+  tests/test_prompt_builder.py tests/test_tool_call_parsing.py tests/test_trajectory_reward.py >"$WORK/cpu_checks.txt" 2>&1
 CPU_CHECKS_RC=$?
 # the scripted oracle through the real harness: must be 100% format-valid and solved
 rm -f "$WORK/oracle.jsonl"
@@ -127,7 +139,7 @@ for MODEL in $MODELS; do
   rm -f "$WORK/traces_$S.jsonl"
   PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py \
     --config config/pipeline_config.yaml --split bakeoff_dev --n-tasks "$N_TASKS" --stratify --k 1 \
-    --model "$MODEL" --teacher-name "wp1-smoke-$S" --api-base "http://localhost:$PORT/v1" \
+    --model "$MODEL" --teacher-name "wp1-smoke-$S" --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" \
     --max-regen 0 --max-turns 14 --max-tokens-per-turn 3072 --concurrency 8 \
     --rollout-timeout-s 1800 --output "$WORK/traces_$S.jsonl" >>"$LOG" 2>&1
   echo "$S $? $T_START $T_SERVED $(date +%s)" >>"$WORK/runs.txt"
@@ -174,6 +186,8 @@ def summary(recs):
                                               for r, t in zip(recs, traces)) / max(1, fv["format_valid"]), 3),
         "failed_components": dict(Counter(k for r in recs if r["score"]["score"] != 1.0
                                           for k, v in (r["score"].get("components") or {}).items() if v is False)),
+        "unparsed_tool_calls": sum(r.get("n_unparsed_calls", 0) for r in recs),
+        "finish_reasons": dict(Counter(r["finish_reason"] for r in recs)),
         "truncated": sum(bool(r.get("truncated")) for r in recs),
         "avg_turns": round(sum(r["score"].get("turns_used", 0) for r in recs) / n, 2),
         "system_prompt_sha": sorted(sys_prompts),

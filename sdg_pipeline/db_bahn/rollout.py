@@ -62,6 +62,7 @@ except ImportError:
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
 from agent_format.prompt import build_system_prompt
+from agent_format.spec import TOOL_MARKUP_RE
 from data_pipeline.common import load_config
 from evaluation.trajectory_reward import score_trajectory
 
@@ -81,7 +82,6 @@ def system_prompt(env, native: bool) -> str:
 
 
 # home-format tool markup that survived WITHOUT a parsed call (native mode) = a format error, not an answer
-TOOL_MARKUP_RE = re.compile(r"<\|tool_call>|<atem:|to=functions\.|<tool_call>|<function=")
 THINK_TAG_RE = re.compile(r"<(?:seed:)?think>|</(?:seed:)?think>|\[THINK\]|\[/THINK\]")
 
 
@@ -137,7 +137,10 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
                    "presence_penalty": cfg["presence_penalty"]}
         if native:
             payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+            # client parsing: "none" still renders the tools in the prompt (vLLM default) but returns the raw
+            # text, so parse_tool_calls sees every call and a malformed one is counted. vLLM's Qwen parser
+            # drops the text of a garbled call without a trace.
+            payload["tool_choice"] = "none" if cfg.get("tool_parser") == "client" else "auto"
         if cfg.get("legacy_stop"):
             # pre-wave-3 behavior: halt right after the FIRST tool-call block. This also made
             # multi-call turns (parallel batching) impossible; the role-played-tool-RESPONSE
@@ -402,6 +405,49 @@ def parse_tool_calls(content: str, native: list[dict]) -> tuple[str, list[dict],
     return clean, calls, tail_chars
 
 
+def unparsed_calls(visible: str, calls: list[dict]) -> tuple[int, str]:
+    """Calls the model wrote but no parser could read -> (count, visible text with only the PARSED calls removed).
+
+    `calls` is what parse_tool_calls returned for `visible`. The text keeps the malformed markup, so the record
+    shows what the model wrote and agent_format.parser reports it as `malformed_tool_call`."""
+    if calls and calls[0]["id"][:1] in ("g", "b", "t") and calls[0]["id"][1:] == "00000001":
+        return 0, visible   # read by one of the wrapper-drift fallbacks: the markup around it is that call's
+
+    def drop_parsed(m):
+        try:
+            json.loads(m.group(1))
+            return ""
+        except json.JSONDecodeError:
+            return m.group(0)
+
+    rest = FUNC_XML_RE.sub("", TOOLCALL_RE.sub(drop_parsed, visible))
+    rest = re.sub(r"<tool_call>\s*</tool_call>", "", rest).strip()
+    if not TOOL_MARKUP_RE.search(rest):
+        return 0, rest
+    return max(1, rest.count("<tool_call>")), rest
+
+
+def coerce_xml_args(calls: list[dict], tools: list[dict]) -> list[dict]:
+    """Qwen's XML syntax carries every argument as text. Convert those whose schema wants a number, a boolean or
+    an object ("30" -> 30); string parameters and unreadable values stay as they are."""
+    schemas = {t["function"]["name"]: (t["function"].get("parameters") or {}).get("properties") or {} for t in tools}
+    for c in calls:
+        if not c["id"].startswith("x"):
+            continue
+        fn = c["function"]
+        props, args = schemas.get(fn["name"], {}), json.loads(fn["arguments"])
+        for k, v in args.items():
+            spec = props.get(k) or {}
+            types = {spec.get("type")} | {o.get("type") for o in spec.get("anyOf") or []}
+            if types - {None, "null"} and "string" not in types:
+                try:
+                    args[k] = json.loads(v)
+                except json.JSONDecodeError:
+                    pass
+        fn["arguments"] = json.dumps(args, ensure_ascii=False)
+    return calls
+
+
 def openai_tools(env) -> list[dict]:
     return [{"type": "function", "function": t.openai_schema["function"]} for t in env.get_tools()]
 
@@ -503,8 +549,10 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     resume_messages (A1 branch-on-failure): if given, the env state is reconstructed by replaying the
     prefix's assistant tool calls (mirrors trajectory_reward's replay), messages start from a copy of the
     prefix, and the teacher continues the tail. Default (None) = today's from-scratch behavior, untouched.
-    native (--native-tools): system prompt without our tools block / format rule; a turn without a parsed
-    call but with leftover tool markup ends as finish 'tool_format_error' (the score stays the verifier's).
+    native (--native-tools): system prompt without our tools block / format rule.
+    In both modes a turn without a parsed call but with leftover tool markup ends as finish 'tool_format_error',
+    not as a final answer; `n_unparsed_calls` counts every unreadable call of the episode, also in turns whose
+    other calls were fine. The malformed text stays in the record.
     """
     from tau2.data_model.tasks import EnvFunctionCall
 
@@ -549,7 +597,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     t0 = time.time()
     finish = "max_turns"
     truncated = False
-    tail_total = 0
+    tail_total = n_unparsed = 0
     for _ in range(max_turns):
         if time.time() - t0 > rollout_timeout_s:
             finish = "timeout"
@@ -568,6 +616,11 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
         think, visible = extract_think(content)
         clean, calls, tail_chars = parse_tool_calls(visible, server_calls)
         tail_total += tail_chars
+        if not server_calls:
+            calls = coerce_xml_args(calls, tools)
+        lost, rest = unparsed_calls(visible, calls)
+        if lost:
+            clean, n_unparsed = rest, n_unparsed + lost
         assistant = {"role": "assistant",
                      "content": (f"<think>\n{think}\n</think>\n\n" if think else "") + clean}
         if calls:
@@ -581,7 +634,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
             finish = "refusal"
             break
         if not calls:
-            if native and TOOL_MARKUP_RE.search(visible):  # the server's parser missed a home-format call
+            if lost:  # the model wanted to act, nobody could read the call
                 finish = "tool_format_error"
             else:
                 finish = "final_answer" if clean.strip() else f"empty({fr})"
@@ -598,7 +651,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     score = score_trajectory(task, messages, key)
     res = {"messages": messages, "score": score, "finish_reason": finish,
            "truncated": truncated, "degen": degen_stats(messages),
-           "roleplay_tail_chars": tail_total,
+           "roleplay_tail_chars": tail_total, "n_unparsed_calls": n_unparsed,
            "wall_s": round(time.time() - t0, 2)}
     if hasattr(teacher_call, "api_calls"):  # API backend: per-call token usage (cost) — absent on every other path
         res["api_calls"] = list(teacher_call.api_calls)
@@ -818,6 +871,11 @@ def main():
                     help="NATIVE tool mode: send `tools` (tool_choice auto), the server parses calls + reasoning "
                          "(needs vLLM --enable-auto-tool-choice --tool-call-parser X --reasoning-parser Y); "
                          "system prompt without our tools block; recorded as gen_params.tool_mode=native")
+    ap.add_argument("--tool-parser", choices=("server", "client"), default="server",
+                    help="with --native-tools: who reads the calls. server = the server's parser (default); client = the "
+                         "model's own template renders the tools, the raw text comes back and is parsed here (JSON and "
+                         "Qwen XML), so malformed calls are counted instead of dropped. Serve WITHOUT "
+                         "--tool-call-parser/--reasoning-parser then; recorded as gen_params.tool_parser=client")
     ap.add_argument("--backend", choices=("openai", "anthropic"), default="openai",
                     help="openai = OpenAI-compatible endpoint (vLLM, default); anthropic = Claude API via the "
                          "`anthropic` SDK (implies --native-tools, no sampling flags, needs --effort + ANTHROPIC_API_KEY; "
@@ -857,6 +915,8 @@ def main():
     ap.add_argument("--mlflow-tracking-uri", default=None,
                     help="default: $MLFLOW_TRACKING_URI, else the repo-local mlruns/ dir")
     args = ap.parse_args()
+    if args.tool_parser == "client" and (not args.native_tools or args.backend != "openai"):
+        ap.error("--tool-parser client needs --native-tools and --backend openai")
     extra_kwargs = None
     if args.chat_template_kwargs:
         try:
@@ -969,10 +1029,12 @@ def main():
             teacher_cfg["chat_template_kwargs"] = extra_kwargs
         if args.native_tools:
             teacher_cfg["native_tools"] = True
+        if args.tool_parser == "client":
+            teacher_cfg["tool_parser"] = "client"
     lock = threading.Lock()
     stats = {"n": 0, "verified": 0, "replan": 0, "turns": 0.0,
              "branched": 0, "emergent_rec": 0, "scripted_rec": 0,
-             "truncated": 0, "degen": 0, "roleplay_tail": 0}
+             "truncated": 0, "degen": 0, "roleplay_tail": 0, "unparsed": 0}
     tmpl_n, tmpl_verified = Counter(), Counter()  # per-template yield (eval breakdown)
     out_f = open(out_path, "a")
 
@@ -1012,6 +1074,7 @@ def main():
         stats["truncated"] += rec["truncated"]
         stats["degen"] += is_degenerate(res)
         stats["roleplay_tail"] += rec["roleplay_tail_chars"] > 0
+        stats["unparsed"] += rec["n_unparsed_calls"]
         stats["replan"] += sc["replan_occurred"]
         stats["turns"] += sc["turns_used"]
         stats["branched"] += res.get("n_branch_attempts", 0)
@@ -1055,6 +1118,7 @@ def main():
                "recovery_mode": res.get("recovery_mode", "direct"),
                "truncated": bool(res.get("truncated")), "degen": res.get("degen") or {},
                "roleplay_tail_chars": res.get("roleplay_tail_chars", 0),
+               "n_unparsed_calls": res.get("n_unparsed_calls", 0),
                "gen_params": None if teacher_cfg is None else
                api_gen_params(teacher_cfg) if teacher_cfg.get("backend") == "anthropic" else
                {**{k: teacher_cfg.get(k) for k in ("temperature", "top_p", "top_k", "min_p",
@@ -1063,7 +1127,8 @@ def main():
                 # only when set -> records of runs without extra switches stay byte-identical
                 **({"chat_template_kwargs": teacher_cfg["chat_template_kwargs"]}
                    if teacher_cfg.get("chat_template_kwargs") else {}),
-                **({"tool_mode": "native"} if teacher_cfg.get("native_tools") else {})},
+                **({"tool_mode": "native"} if teacher_cfg.get("native_tools") else {}),
+                **({"tool_parser": "client"} if teacher_cfg.get("tool_parser") == "client" else {})},
                "score": sc, "finish_reason": res["finish_reason"],
                "wall_s": res["wall_s"],
                **({"api_calls": res["api_calls"]} if "api_calls" in res else {}),
@@ -1113,7 +1178,7 @@ def main():
     if args.branch_on_fail:
         print(f"  branch-attempts   : {stats['branched']} total")
     print(f"  wave-3 gates      : truncated {stats['truncated']}, degen {stats['degen']}, "
-          f"roleplay-tails {stats['roleplay_tail']}")
+          f"roleplay-tails {stats['roleplay_tail']}, unparsed calls {stats['unparsed']}")
     # B0 self-recovery detector (share of VERIFIED traces that recovered from >=1 tool error)
     print(f"  self-recovery     : emergent {stats['emergent_rec']}/{stats['verified']} "
           f"({stats['emergent_rec'] / v:.1%}), scripted {stats['scripted_rec']}/{stats['verified']} "

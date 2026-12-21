@@ -68,9 +68,24 @@ def strip_think(text: str | None) -> str:
     return text.strip()
 
 
+# Tool-call markup that is still in the VISIBLE text after the harness took out every call it could parse:
+# a call the model wrote but nobody executed (WP0 smoke: 6 of 7 failures). Qwen/Hermes tags plus the home
+# formats of Gemma (<|tool_call>), Muse (<atem:) and gpt-oss (to=functions.).
+TOOL_MARKUP_RE = re.compile(r"<\|tool_call>|<atem:|to=functions\.|</?tool_call>|<function=|</function>|<parameter=")
+_TOOL_SPAN_RE = re.compile(
+    r"<tool_call>.*?(?:</tool_call>|\Z)|<function=.*?(?:</function>|\Z)|<\|tool_call>.*?(?:<tool_call\|>|\Z)"
+    r"|<atem:.*\Z|to=functions\..*\Z", re.DOTALL)
+_TOOL_STRAY_RE = re.compile(r"</tool_call>|</function>|</?parameter\b[^>]*>")
+
+
+def strip_tool_markup(text: str) -> str:
+    """Drop unparsed tool calls: a call that was never executed tells the user nothing."""
+    return _TOOL_STRAY_RE.sub(" ", _TOOL_SPAN_RE.sub(" ", text or ""))
+
+
 def answer_text(visible: str) -> str:
-    """Visible text minus every format tag: what the agent tells the user (graded by communicate)."""
-    return ALL_TAGS_RE.sub(" ", visible or "").strip()
+    """Visible text minus format tags and unparsed tool calls: what the agent tells the user (graded by communicate)."""
+    return ALL_TAGS_RE.sub(" ", strip_tool_markup(visible)).strip()
 
 
 def normalize_kind(raw: str) -> str | None:

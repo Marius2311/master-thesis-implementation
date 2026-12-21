@@ -57,6 +57,7 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 |---|---|
 | plan | `missing_plan` (a tool call without a plan), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering` |
 | tags | `unclosed_tag` |
+| tool calls | `malformed_tool_call` (a call the model wrote but nobody could parse, so it was never executed) |
 | checks | `malformed_check` (incl. a deviation without a reason), `missing_check`, `check_wrong_step`, `duplicate_check` |
 | revisions | `duplicate_revise`, `revise_without_plan`, `revise_out_of_range` |
 | trace | `no_assistant_turn` |
@@ -76,6 +77,6 @@ Behaviour that is well-formed but questionable is reported separately as **behav
 `build_system_prompt(policy, tools, tool_mode)` returns: the domain policy, the tool protocol, then the domain-neutral format block with a worked example on placeholder tools. The policy keeps every domain-specific rule (searching, rejections and the one retry after a temporary error, assignment and maintenance rules, write confirmations, infeasible requests). Only the generic behaviour instructions (planning, replanning, conciseness, bundling independent reads, the final answer) moved into the format block, so that it serves the public benchmarks unchanged. Its hash (`prompt_sha`, prefix `v1-`) is logged with every run.
 
 - `tool_mode="text"`: tool signatures in the prompt and `<tool_call>` JSON blocks in the output (teacher rollouts on vLLM without a tool parser).
-- `tool_mode="native"`: tool signatures travel through the function-calling interface (API models).
+- `tool_mode="native"`: tool signatures travel through the function-calling interface; the model's own chat template renders them, so every model calls tools in the syntax it was trained on. API models and both smoke scripts use it. For models served with vLLM, `rollout.py --tool-parser client` parses the raw text itself (JSON and Qwen XML), because vLLM's Qwen parser drops garbled calls without a trace.
 
 **Canonical student rendering.** verl's ToolAgentLoop always passes the tool schemas to the chat template. The student's canonical prompt is therefore the *native* builder prompt with the tools rendered by the chat template. The GRPO pool uses it, and `grpo_preflight.py` refuses to start when the verl prompt and the evaluation prompt differ in any line. SFT conversion and the student evaluation switch to this rendering in WP5/WP7.
