@@ -80,3 +80,23 @@ def test_the_example_in_the_prompt_is_valid_format():
     assert not tr.behavior_flags, tr.behavior_flags
     assert [c.verdict for c in tr.checks] == ["ok", "deviation", "ok", "ok"]
     assert tr.final_answer.startswith("Item X is now done")
+
+
+def test_format_block_carries_the_generic_behaviour_rules_removed_from_the_policy():
+    """Marius, 21 Dec 2026: only generic behaviour (planning, replanning, conciseness, bundling) left
+    policy.md, and all of it must reappear in the shared format block."""
+    low = FORMAT_BLOCK.lower()
+    assert "<plan>" in FORMAT_BLOCK and "<revise" in FORMAT_BLOCK                 # planning, replanning
+    assert "concise" in low and "wait" in low and "actually" in low               # conciseness
+    assert "independent" in low and "same turn" in low and "together" in low      # bundling, as an instruction
+
+
+def test_policy_keeps_every_domain_rule_and_no_generic_behaviour_rule():
+    from pathlib import Path
+    pol = (Path(__file__).resolve().parents[1] / "sdg_pipeline/db_bahn/tau2_domain/policy.md").read_text()
+    for domain_rule in ("search_employees", "never conclude from a truncated hit list", "never repeat the same",
+                        "TEMPORARY", 'role "train driver"', "ICE/IC/EC", "terminal status", "YYYY-MM-DD HH:MM",
+                        "write tool", "Make NO change", "do NOT do it again"):
+        assert domain_rule in pol, domain_rule
+    for generic in ("Plan in steps", "Replan when surprised", "Be concise", "Bundle independent", "Answer in English"):
+        assert generic not in pol, generic

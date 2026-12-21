@@ -190,13 +190,28 @@ def test_missing_duplicate_and_wrong_checks():
                    A('<check step="2">ok</check> x')) == ["check_wrong_step", "missing_check"]
 
 
-def test_unknown_kind_and_malformed_check():
-    assert "unknown_kind" in _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
-                                     A('<check step="1">deviation: timeout – slow</check> x'))
+def test_kind_is_optional_for_format_validity():
+    """Marius, 21 Dec 2026: the kind stays in the prompt and in every demonstration, but a check without a
+    (known) kind is still a valid check. Kind accuracy is a WP4 diagnostic, never a reward component."""
+    call = (A(PLAN2, ("get_delay", {})), ["{}"])
+    for body in ("deviation: timeout – the call was slow", "deviation: the call was slow",
+                 "deviation – the call was slow"):
+        tr = parse_trace(episode(call, A(f'<check step="1">{body}</check> x')))
+        assert tr.format_valid, (body, tr.format_errors)
+        c = tr.checks[0]
+        assert c.verdict == "deviation" and c.kind is None and "slow" in c.reason, (body, c)
+        assert "deviation_without_kind" in codes(tr.behavior_flags), body
+    tr = parse_trace(episode(call, A('<check step="1">deviation: failure – the call was rejected</check> x')))
+    assert tr.checks[0].kind == "failure" and "deviation_without_kind" not in codes(tr.behavior_flags)
+
+
+def test_malformed_check():
     assert "malformed_check" in _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
                                         A('<check step="1">looks fine to me</check> x'))
-    assert "malformed_check" in _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
-                                        A('<check step="1">deviation</check> x'))
+    # a deviation still needs a reason, only the kind is optional
+    for body in ("deviation", "deviation:", "deviation –"):
+        assert "malformed_check" in _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
+                                            A(f'<check step="1">{body}</check> x')), body
 
 
 def test_unclosed_tags_and_bad_revisions():

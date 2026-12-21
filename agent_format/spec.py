@@ -43,6 +43,9 @@ CHECK_OK_RE = re.compile(r"^ok\.?$", re.IGNORECASE)
 # separator so a hyphenated kind is not cut at its hyphen
 CHECK_DEV_RE = re.compile(r"^deviation\s*:\s*(\w+(?:[-_ ]\w+)?)\s*[–—:\-]\s*(.+)$", re.IGNORECASE | re.DOTALL)
 CHECK_DEV_BARE_RE = re.compile(r"^deviation\b", re.IGNORECASE)
+# the kind is optional for validity: "deviation: <reason>" or "deviation – <reason>" is a valid check
+# (a reason is still required). Kind accuracy is a diagnostic only (WP4), never part of the reward.
+CHECK_DEV_NOKIND_RE = re.compile(r"^deviation\s*[:–—\-]\s*(\S.*)$", re.IGNORECASE | re.DOTALL)
 
 # any opening/closing format tag, for detecting unclosed or stray tags
 TAG_OPEN_RE = re.compile(r"<(plan|check|revise)\b[^>]*>")

@@ -26,7 +26,7 @@ The thesis measures *whether* a model checks its steps and *how well* its verdic
 <check step="2">deviation: failure – the update was rejected: item is locked</check>
 ```
 
-The kind is mandatory and one of:
+The prompt and every demonstration always name the kind, one of:
 
 | kind | meaning |
 |---|---|
@@ -34,7 +34,7 @@ The kind is mandatory and one of:
 | `departure` | the action did not follow the plan |
 | `wrong_state` | the call looked successful, but the result is wrong or contradicts what is known |
 
-The kind is recorded but **not scored**; the check reward uses the binary verdict only (O3).
+The kind is **optional for format validity**: `deviation: <reason>` without a (known) kind is a valid check and is flagged `deviation_without_kind`. The kind is **never a reward component**; the check reward uses the binary verdict only (O3). Kind accuracy against the true kind of injected deviations is a diagnostic metric (WP4).
 
 **Revise.** After a deviation, in the same turn, the affected remaining part of the plan is replaced:
 
@@ -57,13 +57,13 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 |---|---|
 | plan | `missing_plan` (a tool call without a plan), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering` |
 | tags | `unclosed_tag` |
-| checks | `malformed_check`, `unknown_kind`, `missing_check`, `check_wrong_step`, `duplicate_check` |
+| checks | `malformed_check` (incl. a deviation without a reason), `missing_check`, `check_wrong_step`, `duplicate_check` |
 | revisions | `duplicate_revise`, `revise_without_plan`, `revise_out_of_range` |
 | trace | `no_assistant_turn` |
 
 A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid.
 
-Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `revise_without_deviation`, `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `ended_without_check`, `no_final_answer`.
+Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `revise_without_deviation`, `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`.
 
 ## 4. How the verifier uses the format
 
@@ -73,7 +73,7 @@ Behaviour that is well-formed but questionable is reported separately as **behav
 
 ## 5. Prompt and rendering
 
-`build_system_prompt(policy, tools, tool_mode)` returns: the domain policy (domain rules only; the behaviour rules were removed from `policy.md`), the tool protocol, then the domain-neutral format block with a worked example on placeholder tools. Its hash (`prompt_sha`, prefix `v1-`) is logged with every run.
+`build_system_prompt(policy, tools, tool_mode)` returns: the domain policy, the tool protocol, then the domain-neutral format block with a worked example on placeholder tools. The policy keeps every domain-specific rule (searching, rejections and the one retry after a temporary error, assignment and maintenance rules, write confirmations, infeasible requests). Only the generic behaviour instructions (planning, replanning, conciseness, bundling independent reads, the final answer) moved into the format block, so that it serves the public benchmarks unchanged. Its hash (`prompt_sha`, prefix `v1-`) is logged with every run.
 
 - `tool_mode="text"`: tool signatures in the prompt and `<tool_call>` JSON blocks in the output (teacher rollouts on vLLM without a tool parser).
 - `tool_mode="native"`: tool signatures travel through the function-calling interface (API models).

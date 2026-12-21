@@ -8,13 +8,13 @@ the metrics (WP4) score — the behavior is measured from the agent's explicit o
 
 Two kinds of findings are kept apart:
   - FORMAT ERRORS (`trace.format_errors`): the output breaks the syntax of agent_format/spec.py — no plan
-    before the first action, a step without expectation, a missing/extra/duplicate check, an unknown
-    deviation kind, a malformed or unclosed tag. `trace.format_valid` is False if there is any; per O3 the
+    before the first action, a step without expectation, a missing/extra/duplicate check, a
+    deviation without a reason, a malformed or unclosed tag. The deviation KIND is optional for validity. `trace.format_valid` is False if there is any; per O3 the
     check score of such an episode is 0. Base-model format failures are a finding, not something to fix
     per condition (O1).
   - BEHAVIOR FLAGS (`trace.behavior_flags`): well-formed output that departs from the target behavior —
     acting on after a deviation without a revision, a revision without a deviation, an action beyond the plan, a final answer
-    while plan steps are left. They are scored by WP3/WP4, not by format validity.
+    while plan steps are left, a deviation without a known kind (diagnostic for WP4 kind accuracy). They are scored by WP3/WP4, not by format validity.
 
 Step semantics (docs/agent-format.md): tool calls execute the steps of the currently valid plan in order;
 a turn with several calls executes consecutive steps; the next assistant turn must check exactly the steps
@@ -36,7 +36,7 @@ import json
 from dataclasses import asdict, dataclass, field
 
 from agent_format.spec import (
-    CHECK_DEV_BARE_RE, CHECK_DEV_RE, CHECK_OK_RE, CHECK_RE, PLAN_RE, REVISE_RE, STEP_NO_EXPECT_RE, STEP_RE,
+    CHECK_DEV_BARE_RE, CHECK_DEV_NOKIND_RE, CHECK_DEV_RE, CHECK_OK_RE, CHECK_RE, PLAN_RE, REVISE_RE, STEP_NO_EXPECT_RE, STEP_RE,
     TAG_CLOSE_RE, TAG_OPEN_RE, answer_text, normalize_kind, strip_think)
 
 
@@ -145,11 +145,13 @@ def _parse_check_body(body: str) -> tuple[str, str | None, str, str | None]:
     if CHECK_OK_RE.match(body):
         return "ok", None, "", None
     m = CHECK_DEV_RE.match(body)
-    if m:
-        kind = normalize_kind(m.group(1))
-        if kind is None:
-            return "deviation", None, m.group(2).strip(), "unknown_kind"
+    if m and (kind := normalize_kind(m.group(1))):
         return "deviation", kind, m.group(2).strip(), None
+    # no known kind: still a valid deviation verdict (the kind is optional, see spec); the whole text
+    # after "deviation:" is the reason, so an unknown word is not silently mistaken for a kind
+    m = CHECK_DEV_NOKIND_RE.match(body)
+    if m and m.group(1).strip(" –—-:"):
+        return "deviation", None, m.group(1).strip(), None
     if CHECK_DEV_BARE_RE.match(body):
         return "deviation", None, body, "malformed_check"
     return "malformed", None, body, "malformed_check"
@@ -196,6 +198,8 @@ def parse_trace(messages: list[dict]) -> Trace:
                 errors.append(Finding(err, turn, f"step {step}: {body.strip()[:120]}"))
             if verdict == "deviation":
                 turn_has_deviation = True
+                if kind is None:
+                    flags.append(Finding("deviation_without_kind", turn, f"step {step}"))
             if step in seen:
                 errors.append(Finding("duplicate_check", turn, f"step {step}"))
             elif step not in pending:
