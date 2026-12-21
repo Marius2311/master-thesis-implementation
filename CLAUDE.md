@@ -11,7 +11,7 @@ It compares SFT, RL and SFT→RL plus two ablations under equal conditions, in a
 **Before any work, read `docs/implementation-brief.md`.** It defines the conditions, the open decisions, the work packages and the status log. The scientific design is the thesis chapter `Methodology.tex` (repo `Marius2311/master-thesis`). If code and design disagree, the design wins: raise the conflict, don't silently deviate.
 
 ## Layout
-- `sdg_pipeline/db_bahn/`: world seeding, task templates and generation (answer keys, faults, splits), teacher rollout harness.
+- `sdg_pipeline/db_bahn/`: world seeding, task templates and generation (answer keys, deviation labels and twins in `deviations.py`, splits test/dev/rl_train/sft_train), teacher rollout harness. Spec: `docs/deviations.md`.
 - `sdg_pipeline/db_bahn/tau2_domain/`: the τ² domain (tools, injections, assertions, policy).
 - `agent_format/`: the output format of the target behaviour (O1): spec, the one system-prompt builder for every condition and model, the trace parser. Spec: `docs/agent-format.md`.
 - `evaluation/`: the deterministic verifier (`trajectory_reward.py`), the GRPO reward seam, eval reports, benchmark harnesses (`benchmarks/bfcl`, `benchmarks/tau2`).

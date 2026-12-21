@@ -118,6 +118,9 @@ class BahnDB(DB):
     # verifier's db_match/no_write hash comparison stays blind to consumed counters and
     # db.json serialization is unchanged. model_copy(deep=True) carries it (pydantic v2).
     _transient: Dict[str, int] = PrivateAttr(default_factory=dict)
+    # WP2: pending injected deviations (inject_deviation; Methodology §3.5 "deviations at known steps").
+    # Private for the same reason as _transient: the DB hash must not see whether one has fired.
+    _deviations: List[dict] = PrivateAttr(default_factory=list)
 
     meta: dict = Field(default_factory=dict)
     stations: Dict[str, Station] = Field(default_factory=dict)

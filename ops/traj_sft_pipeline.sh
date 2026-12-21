@@ -2,7 +2,7 @@
 # ops/traj_sft_pipeline.sh — Phase 6 (Plan B): traj_sft train -> merge -> AFTER-eval.
 # Der BEFORE-Eval liegt NICHT mehr hier: ops/build_sft_data.sh erzeugt ihn (skip-if-exists) und
 # nutzt ihn doppelt — als Vergleichsbasis UND als Quelle der db_bahn-Template-Caps im Mix.
-# Sequential (GB10 has no MIG). Eval = rollout.py on the heldout_eval tasks through the same verifier
+# Sequential (GB10 has no MIG). Eval = rollout.py on the dev tasks through the same verifier
 # (before = Basis aus build_sft_data.sh, after = merged student), K rollouts per task (ops/eval_heldout.sh
 # default 8 -> 3 epochs x 3.840 rollouts, ~12 h on the 4B). Logs to logs/traj_sft.log.
 # BASE wird HART gegen das Mix-Manifest gegatet (sft_mix_manifest.json traegt den vollen
@@ -30,7 +30,7 @@ echo "==== PHASE 6 START $(date) ===="
 DATA=${DATA:-data/final/sft_mix_chat.jsonl}     # 3-leg SFT mix (db_bahn gekappt + AReaL + ToolACE)
 VAL=${VAL:-data/final/sft_mix_val.jsonl}         # held-out val split (eval_loss, never in gradient)
 BEFORE=data/generated/eval/db_traces_heldout_before.jsonl
-EXPECTED=$(python3 -c 'import json;print(len(json.load(open("data/raw/db_sandbox/split_tasks.json"))["heldout_eval"]))')
+EXPECTED=$(python3 -c 'import json;print(len(json.load(open("data/raw/db_sandbox/split_tasks.json"))["dev"]))')
 if ! { [ -f "$BEFORE" ] && [ "$(wc -l < "$BEFORE")" -ge "$EXPECTED" ] && [ -s "$DATA" ] && [ -s "$VAL" ]; }; then
   echo "ABORT: Vorbedingung fehlt ($BEFORE >=$EXPECTED Zeilen + $DATA + $VAL) — erst: bash ops/build_sft_data.sh"
   exit 1
@@ -72,7 +72,7 @@ for EP in $(seq 1 "$EPOCHS"); do
     --config config/pipeline_config.yaml 2>&1 | tail -4
 done
 
-echo "== [3/3] AFTER-eval: eval ALL $EPOCHS epochs on heldout_eval (K=$K), keep the highest verified_yield =="
+echo "== [3/3] AFTER-eval: eval ALL $EPOCHS epochs on dev (K=$K), keep the highest verified_yield =="
 for EP in $(seq 1 "$EPOCHS"); do
   bash ops/eval_heldout.sh "${MERGED_CTR}/ep${EP}" "after_${CKPT_LABEL}_ep${EP}" \
     "${AFTER}_ep${EP}${KSUF}.jsonl" \

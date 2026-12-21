@@ -10,7 +10,8 @@ env assertions, communicate_info (as a sorted multiset), reward basis, answer-ke
 entity tokens of the ticket (ids, times, dates, train and vehicle numbers — the anchors a ticket must
 keep). Ticket wording and the `purpose` line are free text and are not compared.
 
-The legacy side is stored once as a compact gzip fixture (tests/fixtures/wp0_legacy_pool.json.gz,
+WP2 retired the test and its fixture on purpose (twins, labels and the dev split change the pool); the
+fixture is in git history (commit d7d5d40). The legacy side was stored once as a compact gzip fixture (tests/fixtures/wp0_legacy_pool.json.gz,
 built with --dump-legacy from a generation at ce44439) and mapped through translation_map at compare
 time, so a correction of the mapping never needs a new fixture.
 

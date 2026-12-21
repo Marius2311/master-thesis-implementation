@@ -69,10 +69,10 @@ if [ ! -f "$DB_BAHN_DATA/tasks.json" ]; then
 else
   say "[2/5] using the pool in $DB_BAHN_DATA"
 fi
-# CPU acceptance checks on this exact pool (cheap): the domain is English, the pool equals the
-# translated legacy pool. Their verdicts go into the result file; a failure does not stop the smoke.
+# CPU acceptance check on this exact pool (cheap): the domain is English. (The legacy-equivalence test of
+# WP0 was retired in WP2, which changes the pool on purpose.) A failure does not stop the smoke.
 PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" -m pytest -q tests/test_english_domain.py \
-  tests/test_translation_equivalence.py >"$WORK/cpu_checks.txt" 2>&1
+  >"$WORK/cpu_checks.txt" 2>&1
 CPU_CHECKS_RC=$?
 
 # --- 3. serve the teacher (stopped by the trap whatever happens) ----------------------------------

@@ -17,7 +17,7 @@
 #     bash ops/eval_heldout.sh <ep3-merged> ep3_corridor      # ~5 h; danach corridor_from_traces.py
 #
 # Env-Overrides (Defaults in Klammern):
-#   K (8)  SPLIT (heldout_eval)  EVAL_CONC (21)  ROLLOUT_TIMEOUT_S (1800)
+#   K (8)  SPLIT (dev; test only for the final evaluation)  EVAL_CONC (21)  ROLLOUT_TIMEOUT_S (1800)
 #   EVAL_TIMEOUT (5400 * K = 1,5 h je Rollout-Runde, bei K=8 also 12 h)
 # Das HTTP-Lese-Timeout je Zug (rollout.py --request-timeout-s, Default 600 s) wird hier auf das Episoden-Budget
 # ROLLOUT_TIMEOUT_S gesetzt: bei hoher Server-Parallelitaet dauert ein einzelner langer Zug sonst laenger als 600 s
@@ -117,7 +117,7 @@ fi
 
 MODEL=${1:?usage: eval_heldout.sh <MODEL> <LABEL> [OUTFILE]}
 LABEL=${2:?usage: eval_heldout.sh <MODEL> <LABEL> [OUTFILE]}
-SPLIT=${SPLIT:-heldout_eval}
+SPLIT=${SPLIT:-dev}   # decisions use dev (D4); the final test run passes SPLIT=test explicitly
 K=${K:-8}
 case "$K" in ''|*[!0-9]*|0) echo "K muss eine positive Ganzzahl sein, ist '$K'"; exit 2;; esac
 KSUF=""; [ "$K" -ne 1 ] && KSUF="_k${K}"

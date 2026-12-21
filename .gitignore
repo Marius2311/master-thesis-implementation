@@ -81,6 +81,7 @@ docs/*
 !docs/implementation-brief.md
 !docs/glossary-de-en.md
 !docs/agent-format.md
+!docs/deviations.md
 
 # Docker
 docker/*.tar

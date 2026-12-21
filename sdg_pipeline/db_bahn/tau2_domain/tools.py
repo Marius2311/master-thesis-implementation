@@ -16,8 +16,9 @@ tool-error observation: the "visible failure" deviation kind (Methodology §3.2)
 The domain was translated from German in WP0 (decision D1); docs/glossary-de-en.md lists every name.
 """
 
+import copy
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from tau2.environment.toolkit import ToolKitBase, ToolType, is_tool
 
@@ -43,6 +44,13 @@ SEVERITIES = ("low", "medium", "high")
 QUALIFIED_PRODUCTS = ("ICE", "IC", "EC")
 DUE_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
 HHMM_RE = re.compile(r"^\d{2}:\d{2}$")
+# WP2 injected deviations (inject_deviation). Each fires ONCE, on the first call of `tool` whose arguments
+# contain `match`; later calls behave normally, so re-reading or redoing the call recovers.
+#   entity_swap     departure:   the call is executed with one argument replaced (another train, employee,
+#                                order or vehicle); the echo shows the entity that was really used
+#   value_corrupt   wrong_state: the result is returned with one field of one entity set to a plausible
+#                                but wrong value (the DB is unchanged)
+DEVIATION_RECIPES = ("entity_swap", "value_corrupt")
 
 
 class BahnTools(ToolKitBase):
@@ -52,6 +60,29 @@ class BahnTools(ToolKitBase):
 
     def __init__(self, db: BahnDB) -> None:
         super().__init__(db)
+
+    # --- injected deviations (WP2) ---------------------------------------------------------
+    def use_tool(self, tool_name: str, **kwargs) -> Any:
+        """Every tool call passes here (agent, rollout, verifier replay, gold replay, tau2's runner), so an
+        injected deviation behaves identically on every path. Without a pending deviation this is the
+        plain tau2 call."""
+        dev = self._pending_deviation(tool_name, kwargs)
+        if dev is None:
+            return super().use_tool(tool_name, **kwargs)
+        dev["fired"] = True
+        if dev["recipe"] == "entity_swap":
+            return super().use_tool(tool_name, **{**kwargs, dev["arg"]: dev["value"]})
+        result = copy.deepcopy(super().use_tool(tool_name, **kwargs))
+        if not _set_entity_field(result, dev["id_field"], dev["id_value"], dev["field"], dev["value"]):
+            raise RuntimeError(f"inject_deviation: {dev['id_field']}={dev['id_value']} not in {tool_name} result")
+        return result
+
+    def _pending_deviation(self, tool_name: str, kwargs: dict) -> Optional[dict]:
+        for dev in self.db._deviations:
+            if (not dev["fired"] and dev["tool"] == tool_name
+                    and all(str(kwargs.get(k, "")).strip() == str(v) for k, v in dev["match"].items())):
+                return dev
+        return None
 
     # --- helpers (not tools) --------------------------------------------------------------
     def _find_trip(self, train_number: str):
@@ -548,6 +579,19 @@ class BahnTools(ToolKitBase):
         self.db._transient[tool_name] = int(count)
         return True
 
+    def inject_deviation(self, recipe: str, tool: str, match: dict, arg: str = "", value: Any = None,
+                         id_field: str = "", id_value: str = "", field: str = "") -> bool:
+        """Arms one deviation (see DEVIATION_RECIPES): entity_swap uses `arg`/`value`; value_corrupt sets
+        `field` = `value` in the result object whose `id_field` equals `id_value`."""
+        if recipe not in DEVIATION_RECIPES:
+            raise ValueError(f"Unknown deviation recipe '{recipe}'.")
+        if tool not in self._func_tools:
+            raise ValueError(f"Unknown tool '{tool}'.")
+        self.db._deviations.append({"recipe": recipe, "tool": tool, "match": dict(match), "arg": arg,
+                                    "value": value, "id_field": id_field, "id_value": id_value,
+                                    "field": field, "fired": False})
+        return True
+
     # --- assertions for task env_assertions (not tools) -----------------------------------
     def assert_maintenance_exists(self, vehicle_id: str, maintenance_type: str) -> bool:
         """True if the vehicle has a maintenance order of this type."""
@@ -566,3 +610,15 @@ class BahnTools(ToolKitBase):
         """True if the maintenance order has the expected status."""
         o = self.db.maintenance_orders.get(order_id)
         return o is not None and o.status == status
+
+
+def _set_entity_field(obj: Any, id_field: str, id_value: str, field: str, value: Any) -> bool:
+    """Set `field` in the first dict (depth-first) whose `id_field` equals `id_value`."""
+    if isinstance(obj, dict):
+        if str(obj.get(id_field)) == str(id_value) and field in obj:
+            obj[field] = value
+            return True
+        return any(_set_entity_field(v, id_field, id_value, field, value) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_set_entity_field(v, id_field, id_value, field, value) for v in obj)
+    return False

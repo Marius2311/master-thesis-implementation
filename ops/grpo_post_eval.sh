@@ -72,7 +72,7 @@ wait_gpu_free() {
 }
 
 # --- everything checkable now fails now, not after the training ----------------------------------------
-EXPECTED=$(( $(python3 -c 'import json;print(len(json.load(open("data/raw/db_sandbox/split_tasks.json"))["heldout_eval"]))') * K ))
+EXPECTED=$(( $(python3 -c 'import json;print(len(json.load(open("data/raw/db_sandbox/split_tasks.json"))["dev"]))') * K ))
 [ "$EXPECTED" -gt 0 ] || { echo "== cannot read the heldout split; abort"; exit 1; }
 for f in ops/grpo_export.sh ops/eval_heldout.sh evaluation/k8_class_compare.py training_pipeline/grpo_metrics.py "$TAU2PY" "$BASE"; do
   [ -e "$f" ] || { echo "== missing: $f; abort"; exit 1; }

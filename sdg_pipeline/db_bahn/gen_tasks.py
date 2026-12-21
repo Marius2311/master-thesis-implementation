@@ -22,15 +22,27 @@ Wave-2 design (2026-07-08, supersedes the archived wave 1):
     pins the exact entity either way. Rejected attempts are NEVER in reference actions (they do not
     mutate state, so the gold hash stays clean).
 
-Replan by design: state faults via `initial_state.initialization_actions` (inject_delay /
-inject_driver_dropout) — tau2 applies them to live AND gold env; runtime faults via the WRITE-tool
-validation gates in tools.py (the ticket steers the agent into a rejected call first).
+Scenario injections (inject_delay, inject_driver_dropout, …) via `initial_state.initialization_actions`
+are TASK CONTENT: the ticket asks about them, a correct plan expects them, so they are no deviation.
+The ticket-steered rejections of `runtime` templates whose reference path avoids the rejected call are
+deviations only if the agent causes them (labelled by WP3's replay rule, D7).
 
-Determinism: entity sampling + injections via sha256-seeded RNG (same helper as seed_worldstate);
-task ids are content-derived (template__entity__nr), NOT uuids -> byte-identical re-runs.
-Dedup/splits: unique (template, primary entity); splits bakeoff_dev / heldout_eval / rl_train /
-sft_train are disjoint by construction and HARD-FAIL-checked before writing. rl_train is the
-GRPO task reserve — it is never rolled out for SFT.
+Deviations at known steps and twins (WP2; Methodology §3.5, O2, O8; sdg_pipeline/db_bahn/deviations.py):
+  - every answer key carries `deviations` (labels: kind, trigger step + match, detect step, evidence,
+    impact), `twin_role` (manipulated | twin | none) and `pair_id`;
+  - a task whose reference path itself fails (ticket-steered, transient) is labelled and paired with a
+    twin: a template variant (TWIN_TEMPLATES, twin=True) or, for transient errors, the task without them;
+  - --pair-rate of the clean tasks get ONE injected deviation (failure / departure / wrong_state); the
+    clean task is the twin. Every pair is re-checked by deviations.check_labels — any problem HARD-FAILs.
+
+Determinism: entity sampling, injections, deviation picks and splits via sha256-seeded RNG (same helper
+as seed_worldstate); task ids are content-derived (template__entity__nr, +"__dev" / "__twin"), NOT uuids
+-> byte-identical re-runs (tests/test_wp2_determinism.py).
+Splits (D4): per template over GROUPS (a twin pair is one group, so both twins share a split): test /
+dev / rl_train / sft_train with fixed group counts; bakeoff_dev = one task per template from dev. Every
+decision uses dev, test only the final evaluation. Disjointness, completeness, twin co-location and
+template coverage are HARD-FAIL-checked before writing. rl_train is the GRPO reserve, never rolled out
+for SFT.
 
 Run inside the tau2 venv (needs tau2 + the domain):
     PYTHONPATH=. <tau2-venv>/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42
@@ -61,6 +73,7 @@ from sdg_pipeline.db_bahn.gen_templates_wave3 import (
     t_info_data_gap, t_info_employee_refine, t_info_iteration_conditional, t_info_name_search,
     t_info_order_refine, t_info_partially_done, t_info_shared_vehicle, t_info_transient,
     t_refusal_infeasible, t_refusal_nonexistent, t_refusal_policy)
+from sdg_pipeline.db_bahn import deviations as dv
 from sdg_pipeline.db_bahn.translation_map import TEMPLATES_REV, english_task_id
 
 
@@ -142,15 +155,21 @@ TEMPLATES = [
 ]
 
 
+# templates whose reference path itself contains a failing call steered by the ticket (a non-existent
+# train, rejected proposals, a terminal order): their twin is a template variant (twin=True) in which the
+# manipulated element is a valid one (WP2, O8). Transient-error templates get a generic twin instead.
+TWIN_TEMPLATES = {t_refusal_nonexistent, t_info_batch_phantom, t_action_batch_conflict, t_action_cascade}
+
+
 # pools whose entity key is a filter combo or station group built from translated values: their task
 # ids carry legacy vocabulary tokens that english_task_id() maps (all other entities are proper names)
 _TOKEN_POOLS = {"emp_filter_combos", "order_filter_combos", "order_combos_batch", "emp_refine_combos",
                 "order_refine_combos", "order_batch_conflict", "station_iter_groups"}
 
 
-def _to_english(tasks: list, keys: dict, splits: dict):
-    """Rename legacy task ids and template names to English, after every draw and split decision
-    has been made on the legacy strings. HARD-FAILs if the renaming is not one-to-one."""
+def _to_english(tasks: list, keys: dict):
+    """Rename legacy task ids and template names to English, after every draw has been made on the
+    legacy strings. Returns the id map. HARD-FAILs if the renaming is not one-to-one."""
     token_tpls = {TEMPLATES_REV[s.fn.__name__] for s in TEMPLATES if s.pool in _TOKEN_POOLS}
     eng_of_tpl = {TEMPLATES_REV[s.fn.__name__]: s.fn.__name__ for s in TEMPLATES}
     ren = {t["id"]: english_task_id(t["id"], keys[t["id"]]["template"] in token_tpls) for t in tasks}
@@ -161,25 +180,23 @@ def _to_english(tasks: list, keys: dict, splits: dict):
     for old_id, k in keys.items():
         k["template"] = eng_of_tpl[k["template"]]
         new_keys[ren[old_id]] = k
-    new_splits = {name: [ren[i] for i in ids] for name, ids in splits.items()}
-    return tasks, new_keys, new_splits
+    return tasks, new_keys, ren
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Generate db_bahn tasks with built-in answer keys (wave 2)")
+    ap = argparse.ArgumentParser(description="Generate db_bahn tasks with answer keys, deviation labels and twins")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--fault-rate", type=float, default=0.35)
-    # wave-2.5 defaults for the ~10.5k pool: bakeoff = one task per template (default tracks the
-    # registry, so a new template can't silently drop out); heldout/rl scaled for eval power + GRPO
+    ap.add_argument("--fault-rate", type=float, default=0.35,
+                    help="share of scenario injections (delay etc.) in injectable templates — task content")
+    ap.add_argument("--pair-rate", type=float, default=0.35,
+                    help="share of clean tasks that get an injected deviation + twin (WP2, O8)")
     ap.add_argument("--n-bakeoff", type=int, default=len(TEMPLATES))
-    # wave-3.5 split decision (2026-07-19): heldout AND rl are UNIFORM — a fixed count PER
-    # TEMPLATE instead of proportional-to-size. Rationale: per-class solve rates are the eval
-    # instrument (a 2-slot class can only read 0/50/100%), and the rl reserve must not be
-    # dominated by the big easy classes. Neutral rule, NOT hardness weighting. Consequence:
-    # headline eval numbers break with the proportional-397 era (86.6% baseline is stale).
-    ap.add_argument("--n-heldout-per-template", type=int, default=10)
+    # UNIFORM per-template group counts (a twin pair is one group). Every decision uses dev (D4);
+    # test is touched only by the final evaluation.
+    ap.add_argument("--n-test-per-template", type=int, default=10)
+    ap.add_argument("--n-dev-per-template", type=int, default=10)
     ap.add_argument("--n-rl-per-template", type=int, default=20,
-                    help="GRPO task reserve — disjoint from SFT, never rolled out for SFT")
+                    help="GRPO task reserve (from train) — disjoint from SFT, never rolled out for SFT")
     ap.add_argument("--out-dir", default=str(DATA_DIR))
     args = ap.parse_args()
 
@@ -187,10 +204,11 @@ def main():
     out_dir = Path(args.out_dir)
 
     tasks, keys, seen = [], {}, set()
+    twins_legacy: dict[str, tuple[dict, dict]] = {}
     stats = Counter()
     for spec in TEMPLATES:
-        # LEGACY template name: the seed material of every draw below and of the split shuffle
-        # (translation_map, WP0). The English name replaces it only when the files are written.
+        # LEGACY template name: the seed material of every draw below (translation_map, WP0). The
+        # English name replaces it only when the files are written.
         tname = TEMPLATES_REV[spec.fn.__name__]
         pool = g.pool(spec.pool)
         order = rng(args.seed, "pool", tname).sample(range(len(pool)), len(pool))
@@ -217,55 +235,35 @@ def main():
                 stats[f"{tname}__ineligible"] += 1
                 continue
             task, key = res
+            if spec.fn in TWIN_TEMPLATES:  # no task without its twin (O8)
+                tw = spec.fn(g, item, made, inject, twin=True)
+                if tw is None:
+                    stats[f"{tname}__no_twin"] += 1
+                    continue
+                twins_legacy[task["id"]] = tw
             seen.add(dedup_key)
-            key["template"] = tname
-            key["injected"] = bool(task.get("initial_state"))
-            key.setdefault("fault", "state" if key["injected"] else "none")
-            key["expected_calls"] = len(key.get("oracle_calls") or [])
+            for t_, k_ in ((task, key),) + ((twins_legacy[task["id"]],) if task["id"] in twins_legacy else ()):
+                k_["template"] = tname
+                k_["injected"] = bool(t_.get("initial_state"))
+                k_.setdefault("fault", "state" if k_["injected"] else "none")
+                k_["expected_calls"] = len(k_.get("oracle_calls") or [])
             tasks.append(task)
             keys[task["id"]] = key
             made += 1
             stats[tname] += 1
-            if key["injected"]:
-                stats["injected_total"] += 1
 
-    # splits: PER-TEMPLATE PROPORTIONAL — every template appears in EVERY disjoint split (small pools no
-    # longer starved by round-robin), with floors. bakeoff_dev is a NON-disjoint stratified sample (its job,
-    # teacher selection, is done → no need to burn unique tasks on it). HARD-FAIL disjointness + coverage.
-    by_tpl = {}
-    for t in tasks:
-        by_tpl.setdefault(keys[t["id"]]["template"], []).append(t["id"])
-    for tpl in by_tpl:
-        by_tpl[tpl] = sorted(by_tpl[tpl])
-        rng(args.seed, "split", tpl).shuffle(by_tpl[tpl])
+    tasks, keys, ren = _to_english(tasks, keys)
+    eng_of_tpl = {TEMPLATES_REV[s_.fn.__name__]: s_.fn.__name__ for s_ in TEMPLATES}
+    twins = {}
+    for legacy_id, (t_, k_) in twins_legacy.items():
+        base = ren[legacy_id]
+        t_["id"] = f"{base}__twin"
+        k_["template"] = eng_of_tpl[k_["template"]]
+        twins[base] = (t_, k_)
 
-    total = len(tasks)  # consumed by the disjointness hard-fail assert below
-    heldout, rl, sft = [], [], []
-    for tpl in sorted(by_tpl):
-        ids = by_tpl[tpl]
-        # UNIFORM per template, FIXED counts (Janneck 2026-07-19: no soft caps) — a template too
-        # small for 10+20+sft trips the "templates missing from sft_train" HARD-FAIL below,
-        # which is the intended loud signal (current smallest template: 57 -> 10/20/27)
-        n_hel = args.n_heldout_per_template
-        n_rl = args.n_rl_per_template
-        heldout += ids[:n_hel]
-        rl += ids[n_hel:n_hel + n_rl]
-        sft += ids[n_hel + n_rl:]                     # the rest -> sft (guaranteed non-empty per template)
-    # bakeoff_dev: 1 task per template from sft (non-disjoint smoke/dev subset)
-    sft_by_tpl = {}
-    for tid in sft:
-        sft_by_tpl.setdefault(keys[tid]["template"], []).append(tid)
-    bakeoff = [sft_by_tpl[tpl][0] for tpl in sorted(sft_by_tpl)][:args.n_bakeoff]
-    splits = {"bakeoff_dev": bakeoff, "heldout_eval": heldout, "rl_train": rl, "sft_train": sft}
+    tasks, keys, groups = _label_and_pair(g, tasks, keys, twins, args, stats)
+    splits = _split(tasks, keys, groups, args)
 
-    disjoint = [i for k in ("heldout_eval", "rl_train", "sft_train") for i in splits[k]]
-    assert len(disjoint) == len(set(disjoint)) == total, (
-        f"HARD-FAIL: sft/rl/heldout overlap or loss ({len(disjoint)} vs {len(set(disjoint))} vs {total})")
-    assert set(bakeoff) <= set(sft), "HARD-FAIL: bakeoff_dev must be a subset of sft_train"
-    missing = set(by_tpl) - {keys[t]["template"] for t in sft}
-    assert not missing, f"HARD-FAIL: templates missing from sft_train: {sorted(missing)}"
-
-    tasks, keys, splits = _to_english(tasks, keys, splits)
     tasks.sort(key=lambda t: t["id"])
     (out_dir / "tasks.json").write_text(
         json.dumps(tasks, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
@@ -273,25 +271,114 @@ def main():
         json.dumps({k: sorted(v) for k, v in splits.items()}, ensure_ascii=False, indent=1), encoding="utf-8")
     (out_dir / "answer_keys.json").write_text(
         json.dumps(keys, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+    _report(tasks, keys, splits, stats, out_dir)
 
-    # acceptance stats (gate d): diversity/difficulty profile of the generated pool
+
+def _label_and_pair(g: Gen, tasks: list, keys: dict, twins: dict, args, stats: Counter):
+    """WP2 (Methodology §3.5; O2, O8): label the deviations every task already contains, and turn a share
+    of the clean tasks into twin pairs by injecting one detectable deviation. Every pair is re-checked
+    independently (deviations.check_labels); any problem is a HARD-FAIL. Returns tasks, keys and the
+    group of every task (a pair is one group, so both twins always land in the same split)."""
+    master = g.master
+    pools = dv.ValuePools(master, args.seed)
+    out_tasks, out_keys, groups = [], {}, {}
+
+    def add(t, k, role, pair):
+        k["deviations"] = k.get("deviations") or []
+        k["twin_role"], k["pair_id"] = role, pair
+        k["injected"] = bool(t.get("initial_state"))
+        k["expected_calls"] = len(k.get("oracle_calls") or [])
+        out_tasks.append(t)
+        out_keys[t["id"]] = k
+        groups[t["id"]] = pair or t["id"]
+
+    for task in sorted(tasks, key=lambda t: t["id"]):
+        tid, key = task["id"], keys[task["id"]]
+        existing = dv.existing_deviations(master, task, key)
+        if existing:
+            key["deviations"] = existing
+            if tid in twins:
+                twin = twins[tid]
+            elif all(lab["recipe"] == "transient" for lab in existing):
+                twin = dv.transient_twin(task, key, f"{tid}__twin")
+            else:
+                raise AssertionError(f"HARD-FAIL: {tid} has a deviation on its reference path but no twin")
+            twin[1]["deviations"] = []
+            pair = (task, key)
+            stats["pairs_existing"] += 1
+        else:
+            pair = None
+            if rng(args.seed, "pairroll", key["template"], tid).random() < args.pair_rate:
+                cand = dv.pick(master, pools, task, key, args.seed)
+                if cand is None:
+                    stats["pair_no_candidate"] += 1
+                else:
+                    pair = dv.manipulate(task, key, cand, f"{tid}__dev")
+                    twin = (task, key)
+                    stats["pairs_injected"] += 1
+        if pair is None:
+            add(task, key, "none", None)
+            continue
+        probs = dv.check_labels(master, *pair, twin=twin)
+        assert not probs, f"HARD-FAIL: labels of {pair[0]['id']}: {probs}"
+        add(*pair, "manipulated", tid)
+        add(*twin, "twin", tid)
+    return out_tasks, out_keys, groups
+
+
+def _split(tasks: list, keys: dict, groups: dict, args) -> dict:
+    """Per template and over GROUPS: test, dev, rl_train, sft_train with fixed group counts (uniform per
+    template), bakeoff_dev = one task per template from dev (teacher selection is a decision -> dev).
+    HARD-FAILs: disjoint, complete, twins in the same split, every template in every split."""
+    by_tpl: dict[str, list[str]] = {}
+    for gid in sorted(set(groups.values())):
+        by_tpl.setdefault(keys[gid]["template"], []).append(gid)
+    members: dict[str, list[str]] = {}
+    for tid, gid in groups.items():
+        members.setdefault(gid, []).append(tid)
+    splits = {"test": [], "dev": [], "rl_train": [], "sft_train": []}
+    n_test, n_dev, n_rl = args.n_test_per_template, args.n_dev_per_template, args.n_rl_per_template
+    bakeoff = []
+    for tpl in sorted(by_tpl):
+        gids = list(by_tpl[tpl])
+        rng(args.seed, "split", tpl).shuffle(gids)
+        parts = {"test": gids[:n_test], "dev": gids[n_test:n_test + n_dev],
+                 "rl_train": gids[n_test + n_dev:n_test + n_dev + n_rl],
+                 "sft_train": gids[n_test + n_dev + n_rl:]}
+        for name, part in parts.items():
+            assert part, f"HARD-FAIL: template {tpl} has no group in {name} ({len(gids)} groups)"
+            for gid in part:
+                splits[name] += sorted(members[gid])
+        bakeoff.append(sorted(members[parts["dev"][0]])[0])
+    splits["bakeoff_dev"] = bakeoff[:args.n_bakeoff]
+
+    disjoint = [i for k in ("test", "dev", "rl_train", "sft_train") for i in splits[k]]
+    assert len(disjoint) == len(set(disjoint)) == len(tasks), "HARD-FAIL: splits overlap or lose tasks"
+    where = {i: k for k in ("test", "dev", "rl_train", "sft_train") for i in splits[k]}
+    for gid, ms in members.items():
+        assert len({where[m] for m in ms}) == 1, f"HARD-FAIL: twins of {gid} in different splits"
+    assert set(splits["bakeoff_dev"]) <= set(splits["dev"]), "HARD-FAIL: bakeoff_dev must lie in dev"
+    return splits
+
+
+def _report(tasks, keys, splits, stats, out_dir):
+    """Acceptance stats: difficulty profile, deviation labels and twin pairs of the generated pool."""
     n = len(tasks)
     multi = sum(1 for k in keys.values() if k["expected_calls"] >= 3)
-    single = sum(1 for k in keys.values() if k["expected_calls"] == 1)
-    fault_counts = Counter(k["fault"] for k in keys.values())
-    n_fault = n - fault_counts.get("none", 0)
+    roles = Counter(k["twin_role"] for k in keys.values())
+    kinds = Counter((lab["kind"], lab["recipe"]) for k in keys.values() for lab in k["deviations"])
+    impact = Counter(lab["impact"] for k in keys.values() for lab in k["deviations"])
     print(f"tasks: {n}  (near-dup skipped: {stats['near_dup_skipped']})")
     for spec in TEMPLATES:
         tname = spec.fn.__name__
         ks = [k for k in keys.values() if k["template"] == tname]
-        f = Counter(k["fault"] for k in ks)
-        ftxt = ", ".join(f"{v}× {t}" for t, v in sorted(f.items()) if t != "none") or "—"
-        print(f"  {tname:28s}: {len(ks):4d}  (calls≥3: {sum(k['expected_calls'] >= 3 for k in ks):4d}, "
-              f"fault: {ftxt})")
-    print(f"multi-tool (expected_calls>=3): {multi}/{n} = {multi / max(n, 1):.0%}   "
-          f"single-tool: {single}/{n} = {single / max(n, 1):.0%}")
-    print(f"fault total: {n_fault}/{n} = {n_fault / max(n, 1):.0%}  "
-          f"({', '.join(f'{v}× {t}' for t, v in sorted(fault_counts.items()) if t != 'none')})")
+        dk = Counter(lab["kind"] for k in ks for lab in k["deviations"])
+        print(f"  {tname:38s}: {len(ks):4d}  pairs {sum(k['twin_role'] == 'manipulated' for k in ks):4d}  "
+              f"kinds {dict(sorted(dk.items()))}")
+    print(f"multi-tool (expected_calls>=3): {multi}/{n} = {multi / max(n, 1):.0%}")
+    print(f"twin roles: {dict(roles)}   pairs: existing {stats['pairs_existing']}, injected "
+          f"{stats['pairs_injected']}, no candidate {stats['pair_no_candidate']}")
+    print(f"deviation labels: {dict(sorted(kinds.items()))}   outcome-relevant: {dict(impact)}")
     print("splits:", {k: len(v) for k, v in splits.items()})
     print(f"wrote tasks.json / split_tasks.json / answer_keys.json -> {out_dir}")
 

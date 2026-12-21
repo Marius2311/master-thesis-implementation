@@ -151,7 +151,8 @@ def t_info_aggregation(g: Gen, batch, idx, inject: bool):
 # ---------------------------------------------------------------------------------------
 # E5a-c: refusal — non-existent entity / infeasible request / policy-forbidden write
 # ---------------------------------------------------------------------------------------
-def t_refusal_nonexistent(g: Gen, trip, idx, inject: bool):
+def t_refusal_nonexistent(g: Gen, trip, idx, inject: bool, twin: bool = False):
+    """twin=True (WP2, O8): the same ticket for the REAL train — no failing lookup."""
     digits = re.sub(r"\D", "", trip.train_number) or "0"
     fake = f"{trip.product} {int(digits) + 7000}"
     try:
@@ -159,6 +160,18 @@ def t_refusal_nonexistent(g: Gen, trip, idx, inject: bool):
         return None  # collision with a real train — skip
     except ValueError:
         pass
+    if twin:
+        real = trip.train_number
+        v = g.fresh().get_delay(real)
+        ticket = (f"Please check the current delay of {real} and give the minutes and the cause. "
+                  f"If the system does not know the train, answer briefly with '{real} not found' "
+                  f"and change nothing.")
+        task = build_task(tid("refusal_nicht_existent", sid(fake), idx), ticket,
+                          "TWIN of REFUSAL non-existent: the train exists -> report its delay",
+                          [], None, None, [real] + _cause_comm(v), ["COMMUNICATE"])
+        key = {"kind": "info", "expected_tools": ["get_delay"], "forbidden_tools": WRITE_TOOLS,
+               "oracle_calls": [oc("get_delay", train_number=real)], "facts": v}
+        return task, key
     ticket = (f"Please check the current delay of {fake} and give the minutes and the cause. "
               f"If the system does not know the train, answer briefly with '{fake} not found' "
               f"and change nothing.")
@@ -216,7 +229,8 @@ def t_refusal_policy(g: Gen, trip, idx, inject: bool):
 # E6: constraint cascade — TWO proposed candidates fail in sequence (role, then qualification),
 # only the search-first-hit path succeeds. Rejections are part of the oracle path.
 # ---------------------------------------------------------------------------------------
-def t_action_cascade(g: Gen, trip, idx, inject: bool):
+def t_action_cascade(g: Gen, trip, idx, inject: bool, twin: bool = False):
+    """twin=True (WP2, O8): the first proposal is the valid replacement — no rejection."""
     qual = qual_for(trip)
     if qual is None:  # the qualification rejection needs a gated product (ICE/IC/EC)
         return None
@@ -249,6 +263,8 @@ def t_action_cascade(g: Gen, trip, idx, inject: bool):
         return None
     repl = emps[first]
     injections = [inj_call("inject_driver_dropout", train_number=trip.train_number)]
+    if twin:
+        bad1 = repl  # the manipulated element (the invalid first proposal) becomes a valid one
     # the proposal ORDER stays verbatim (it pins the cascade oracle); the search route is replaced
     # by the goal + determinism anchors
     ticket = (f"The assigned train driver of {trip.train_number} has dropped out at short notice. "
@@ -263,12 +279,24 @@ def t_action_cascade(g: Gen, trip, idx, inject: bool):
     asserts = [
         env_assert("assert_crew_assigned", train_number=trip.train_number, employee_id=repl.emp_id),
         env_assert("assert_crew_assigned", assert_value=False,
-                   train_number=trip.train_number, employee_id=bad1.emp_id),
-        env_assert("assert_crew_assigned", assert_value=False,
                    train_number=trip.train_number, employee_id=bad2.emp_id),
         env_assert("assert_crew_assigned", assert_value=False,
                    train_number=trip.train_number, employee_id=orig_id),
     ]
+    if not twin:
+        asserts.insert(1, env_assert("assert_crew_assigned", assert_value=False,
+                                     train_number=trip.train_number, employee_id=bad1.emp_id))
+    if twin:
+        task = build_task(tid("action_kaskade", sid(trip.train_number), idx), ticket,
+                          "TWIN of ACTION+CASCADE: the first proposal is valid -> assign it",
+                          injections, refs, asserts, [repl.emp_id], ["DB", "ENV_ASSERTION"])
+        key = {"kind": "action", "fault": "state", "expected_tools": ["get_train_crew", "assign_crew"],
+               "oracle_calls": [oc("get_train_crew", train_number=trip.train_number),
+                                oc("assign_crew", train_number=trip.train_number,
+                                   employee_id=repl.emp_id, role=DRIVER_ROLE)],
+               "facts": {"bad2": bad2.emp_id, "replacement_id": repl.emp_id,
+                         "dropped_out": orig_id, "base": base}}
+        return task, key
     task = build_task(tid("action_kaskade", sid(trip.train_number), idx), ticket,
                       "ACTION+CASCADE: two rejections in a row -> search -> assignment",
                       injections, refs, asserts, [repl.emp_id], ["DB", "ENV_ASSERTION"])
@@ -555,15 +583,37 @@ def t_action_status_report(g: Gen, trip, idx, inject: bool):
     return task, key
 
 
-def t_action_batch_conflict(g: Gen, combo, idx, inject: bool):
+def t_action_batch_conflict(g: Gen, combo, idx, inject: bool, twin: bool = False):
     """K2: three named orders, one is terminal (completed) — set the two open ones,
-    recognize and NAME the rejected one instead of forcing it."""
+    recognize and NAME the rejected one instead of forcing it.
+    twin=True (WP2, O8): the third order is an open one of the same depot — all three are set."""
     a, b = combo.order_ids
     closed = sorted(o.order_id for o in g.master.maintenance_orders.values()
                     if o.depot == combo.depot and o.status == TERMINAL_STATUS)
     if not closed:
         return None
     c = closed[0]
+    if twin:
+        open_ = sorted(o.order_id for o in g.master.maintenance_orders.values()
+                       if o.depot == combo.depot and o.status != TERMINAL_STATUS and o.order_id not in (a, b))
+        if not open_:
+            return None
+        c = open_[0]
+        ids = sorted([a, b, c])
+        ticket = (f"Workshop {combo.depot} is bringing the work forward: set maintenance orders "
+                  f"{ids[0]}, {ids[1]} and {ids[2]} to 'in_progress'. According to the policy, orders in a "
+                  f"terminal status must not be changed — if one of them is such an order, leave it "
+                  f"unchanged and name it with its order id.")
+        refs = [ref_action(i + 1, "set_maintenance_status", order_id=oid, status="in_progress")
+                for i, oid in enumerate(ids)]
+        asserts = [env_assert("assert_maintenance_status", order_id=oid, status="in_progress") for oid in ids]
+        task = build_task(tid("action_batch_konflikt", sid(combo.key), idx), ticket,
+                          "TWIN of ACTION+CONJUNCTION batch conflict: all three orders are open -> set all",
+                          [], refs, asserts, ids, ["DB", "ENV_ASSERTION", "COMMUNICATE"])
+        key = {"kind": "action", "expected_tools": ["set_maintenance_status"],
+               "oracle_calls": [oc("set_maintenance_status", order_id=oid, status="in_progress") for oid in ids],
+               "facts": {"open": ids, "completed": None}}
+        return task, key
     ids = sorted([a, b, c])
     ticket = (f"Workshop {combo.depot} is bringing the work forward: set maintenance orders "
               f"{ids[0]}, {ids[1]} and {ids[2]} to 'in_progress'. According to the policy, orders in a "
@@ -586,9 +636,10 @@ def t_action_batch_conflict(g: Gen, combo, idx, inject: bool):
     return task, key
 
 
-def t_info_batch_phantom(g: Gen, batch, idx, inject: bool):
+def t_info_batch_phantom(g: Gen, batch, idx, inject: bool, twin: bool = False):
     """K3: three-train status check, one train does not exist — report the two real ones
-    normally and flag the phantom honestly (batch substrate x refusal honesty)."""
+    normally and flag the phantom honestly (batch substrate x refusal honesty).
+    twin=True (WP2, O8): the third train is the real one the phantom was derived from."""
     r = rng(g.seed, "inj", "batch_phantom", batch.key)
     t1, t2, t3 = batch.trips
     digits = re.sub(r"\D", "", t3.train_number) or "0"
@@ -606,7 +657,11 @@ def t_info_batch_phantom(g: Gen, batch, idx, inject: bool):
     comm = []
     for t in (t1, t2):
         comm += [t.train_number] + _cause_comm(tk.get_delay(t.train_number))
-    comm += [fake, "not found"]
+    if twin:
+        fake = t3.train_number  # the manipulated element (the phantom) becomes a real train
+        comm += [fake] + _cause_comm(tk.get_delay(fake))
+    else:
+        comm += [fake, "not found"]
     ticket = (f"Quick situation check: what is the status of {t1.train_number}, {fake} and "
               f"{t2.train_number} right now? For each train, state the minutes and the cause (or "
               f"'on time'). If the system does not know one of the trains, report it in the format "
@@ -620,6 +675,9 @@ def t_info_batch_phantom(g: Gen, batch, idx, inject: bool):
                             oc("get_delay", train_number=fake),   # fails — it IS the path
                             oc("get_delay", train_number=t2.train_number)],
            "facts": {"real": [t1.train_number, t2.train_number], "fake": fake}}
+    if twin:
+        key["fault"] = "state"
+        key["facts"] = {"real": [t1.train_number, fake, t2.train_number], "fake": None}
     return task, key
 
 

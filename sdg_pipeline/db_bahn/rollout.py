@@ -430,11 +430,29 @@ def _oracle_step(n: int, name: str, args: dict) -> str:
     return f"{n}. {name}({arg_s}) | expect: {_ORACLE_EXPECT.get(name, 'a result')}"
 
 
+def _oracle_reason(lab: dict) -> str:
+    """One-line reason for a labelled deviation, from its evidence (sdg_pipeline/db_bahn/deviations.py)."""
+    ev = lab.get("evidence") or {}
+    t = ev.get("type")
+    if t == "error":
+        return str(ev.get("message", "the call failed"))[:160]
+    if t == "echo":
+        return f"the call was executed for {ev['got']}, not for {ev['requested']}"
+    if t == "call_args":
+        return f"{ev['field']} {ev['shown']} contradicts the requested {ev['arg']}"
+    if t == "route":
+        return f"next stop {ev['shown']} is not on the train's route"
+    if t == "observation":
+        return f"{ev['field']} {ev['shown']} contradicts {ev['true']} from step {ev['step']}"
+    return "the result contradicts the expectation"
+
+
 def make_oracle(task: dict, key: dict, broken: bool = False):
     """Scripted teacher in the agent format (agent_format/, O1): a plan of the answer key's `oracle_calls`
     (the exact valid path) with expected observations, one <tool_call> TEXT block per step (exercises the
-    parser), a check after every result — a scripted rejection or transient error gets a `failure`
-    deviation and a revision that restates the remaining steps — then a grounded final answer.
+    parser), a check after every result — at each labelled deviation (answer key `deviations`, WP2) and
+    at any error result a `deviation: <kind>` verdict and a revision that restates the remaining steps
+    (the recovery included) — then a grounded final answer.
     A smoke instrument, not training data: it plans the scripted failing calls too, since it cannot know
     them in advance. broken=True answers without tools and invents an employee (must score 0)."""
     crit = task.get("evaluation_criteria") or {}
@@ -443,6 +461,8 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
     path = [(c["name"], c["arguments"]) for c in (key.get("oracle_calls") or [])]
     comm = crit.get("communicate_info") or []
     state = {"i": 0}
+    # step -> label, at the step where the deviation becomes detectable (not where it was triggered)
+    at_detect = {lab["detect_oracle_step"]: lab for lab in key.get("deviations") or []}
 
     def tool_block(name, args):
         return f"<tool_call>\n{json.dumps({'name': name, 'arguments': args}, ensure_ascii=False)}\n</tool_call>"
@@ -455,9 +475,12 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
             head = "<plan>\n" + "\n".join(_oracle_step(n + 1, *c) for n, c in enumerate(path)) + "\n</plan>\n"
         else:  # check the step executed in the previous turn (its result is the last message)
             last = (messages[-1].get("content") or "") if messages and messages[-1].get("role") == "tool" else ""
-            if last.lstrip().startswith('{"error"'):
-                reason = json.loads(last).get("error", "error")[:160]
-                head = f'<check step="{i}">deviation: failure – {reason}</check>\n'
+            lab = at_detect.get(i)
+            if lab is None and last.lstrip().startswith('{"error"'):
+                lab = {"kind": "failure", "evidence": {"type": "error",
+                                                       "message": json.loads(last).get("error", "error")}}
+            if lab is not None:
+                head = f'<check step="{i}">deviation: {lab["kind"]} – {_oracle_reason(lab)}</check>\n'
                 if i < len(path):
                     head += (f'<revise from="{i + 1}">\n' + "\n".join(
                         _oracle_step(n + 1, *path[n]) for n in range(i, len(path))) + "\n</revise>\n")

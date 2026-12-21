@@ -8,7 +8,7 @@ Why a module and not only a document:
      every pool ordering and every split shuffle is derived from the legacy (German) identifiers, so the
      English pool contains exactly the same entities, fault rolls and split assignments as the German
      pool at commit ce44439. `legacy()` maps an English value back to the legacy string for that purpose.
-  2. The equivalence test (tests/test_translation_equivalence.py) maps the legacy baseline signatures
+  2. The WP0 equivalence test (retired in WP2, which changes the pool on purpose; see git history) maps the legacy baseline signatures
      through these tables and compares them with a fresh English generation.
 
 Nothing here is shown to the agent. Proper names (stations, depots, employee names, train and vehicle
@@ -326,7 +326,7 @@ def glossary() -> str:
         "The custom domain was translated from German to English in WP0 (decision D1, implementation brief §4)",
         "to avoid a language confound with the English public benchmarks. This page lists every renamed",
         "identifier and value. It is **generated** from `sdg_pipeline/db_bahn/translation_map.py`, which the",
-        "code and the equivalence test (`tests/test_translation_equivalence.py`) use — edit the module, not",
+        "code and the WP0 equivalence test (retired in WP2; see git history) use — edit the module, not",
         "this page, and regenerate with `python3 sdg_pipeline/db_bahn/translation_map.py --glossary`.\n",
         "**Not translated (proper names):** station names, depot names, employee names, headsigns, vehicle",
         "types, train numbers (`ICE 1562`), vehicle ids (`ICE4-9001`), employee ids (`MA-4471`), order ids",
