@@ -12,6 +12,10 @@
 # bakeoff_dev tasks with identical settings (D3). There is no dev split before WP2. Numbers from the
 # cluster are for debugging only, never thesis results.
 #
+# Tool calls (same for every model): the model's own chat template renders the tools and rollout.py parses
+# the raw text, so the server needs no parser flags. A call nobody could read ends up in
+# `unparsed_tool_calls` and as format error `malformed_tool_call`.
+#
 # Single self-contained script: it builds its own environments, generates the task pool if none is
 # given, starts each vLLM server itself and always stops it again.
 #
@@ -88,7 +92,7 @@ fi
 # CPU acceptance on this pool: format parser, prompt builder, verifier. A failure does not stop the
 # smoke; its verdict goes into the result file.
 PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" -m pytest -q tests/test_agent_format_parser.py \
-  tests/test_prompt_builder.py tests/test_trajectory_reward.py >"$WORK/cpu_checks.txt" 2>&1
+  tests/test_prompt_builder.py tests/test_tool_call_parsing.py tests/test_trajectory_reward.py >"$WORK/cpu_checks.txt" 2>&1
 CPU_CHECKS_RC=$?
 # the scripted oracle through the real harness: must be 100% format-valid and solved
 rm -f "$WORK/oracle.jsonl"
@@ -135,7 +139,7 @@ for MODEL in $MODELS; do
   rm -f "$WORK/traces_$S.jsonl"
   PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py \
     --config config/pipeline_config.yaml --split bakeoff_dev --n-tasks "$N_TASKS" --stratify --k 1 \
-    --model "$MODEL" --teacher-name "wp1-smoke-$S" --api-base "http://localhost:$PORT/v1" \
+    --model "$MODEL" --teacher-name "wp1-smoke-$S" --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" \
     --max-regen 0 --max-turns 14 --max-tokens-per-turn 3072 --concurrency 8 \
     --rollout-timeout-s 1800 --output "$WORK/traces_$S.jsonl" >>"$LOG" 2>&1
   echo "$S $? $T_START $T_SERVED $(date +%s)" >>"$WORK/runs.txt"
@@ -182,6 +186,8 @@ def summary(recs):
                                               for r, t in zip(recs, traces)) / max(1, fv["format_valid"]), 3),
         "failed_components": dict(Counter(k for r in recs if r["score"]["score"] != 1.0
                                           for k, v in (r["score"].get("components") or {}).items() if v is False)),
+        "unparsed_tool_calls": sum(r.get("n_unparsed_calls", 0) for r in recs),
+        "finish_reasons": dict(Counter(r["finish_reason"] for r in recs)),
         "truncated": sum(bool(r.get("truncated")) for r in recs),
         "avg_turns": round(sum(r["score"].get("turns_used", 0) for r in recs) / n, 2),
         "system_prompt_sha": sorted(sys_prompts),

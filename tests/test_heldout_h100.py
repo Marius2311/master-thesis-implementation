@@ -250,6 +250,20 @@ def test_native_mode_sends_tools_and_moves_think_into_reasoning(reply_server, mo
     assert history == HISTORY                                                  # Datensatz-Kopie bleibt inline
 
 
+def test_client_tool_parser_sends_tools_but_gets_the_raw_text(reply_server, monkeypatch):
+    pytest.importorskip("tau2")
+    pytest.importorskip("httpx")
+    _no_proxy(monkeypatch)
+    from sdg_pipeline.db_bahn.rollout import make_teacher_call, resolve_teacher
+    base, seen, replies = reply_server
+    raw = "<think>\nx\n</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call>"
+    replies.append({"content": raw})
+    cfg = {**resolve_teacher({}, base, "m"), "native_tools": True, "tool_parser": "client"}
+    content, native, _ = make_teacher_call(cfg)(HISTORY, TOOLS)
+    assert seen[0]["tools"] == TOOLS and seen[0]["tool_choice"] == "none"   # rendered, but not parsed by the server
+    assert content == raw and native == []
+
+
 def test_prompt_mode_payload_unchanged_but_reasoning_field_is_kept(reply_server, monkeypatch):
     pytest.importorskip("tau2")
     pytest.importorskip("httpx")
@@ -297,8 +311,8 @@ def test_native_rollout_uses_native_prompt_and_flags_format_errors(tasks, keys):
     assert nat["finish_reason"] == "tool_format_error"
     sys_nat = nat["messages"][0]["content"]
     assert "<tools>" not in sys_nat and "function-calling interface" in sys_nat
-    old = run_rollout(tasks[tid], keys[tid], _scripted(leak), 5, 60.0)        # Prompt-Modus: Verhalten wie bisher
-    assert old["finish_reason"] == "final_answer" and "<tools>" in old["messages"][0]["content"]
+    old = run_rollout(tasks[tid], keys[tid], _scripted(leak), 5, 60.0)   # text mode: a lost call is no final answer either
+    assert old["finish_reason"] == "tool_format_error" and "<tools>" in old["messages"][0]["content"]
 
 
 def test_native_rollout_executes_server_parsed_calls(tasks, keys):

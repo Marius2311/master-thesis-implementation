@@ -26,6 +26,9 @@
 #   VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT                   (defaults: 0.85 / 20480 / 8000)
 # Needs: python3.12 (for the tau2 venv), an NVIDIA GPU, network access to PyPI, GitHub and Hugging Face.
 #
+# Tool calls: the model's own chat template renders the tools and rollout.py parses the raw text, so the
+# server needs no parser flags. `unparsed_tool_calls` counts calls that nobody could read.
+#
 # Output: $WORK/result.json (send this back) + $WORK/traces.jsonl + $WORK/vllm.log
 # Exit code 0 = the smoke ran (whatever the yield); non-zero = it could not run.
 # =============================================================================
@@ -116,7 +119,7 @@ say "[4/5] rolling out $N_TASKS stratified bakeoff_dev tasks"
 rm -f "$WORK/traces.jsonl"
 PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py \
   --config config/pipeline_config.yaml --split bakeoff_dev --n-tasks "$N_TASKS" --stratify --k 1 \
-  --model "$MODEL" --teacher-name wp0-smoke --api-base "http://localhost:$PORT/v1" \
+  --model "$MODEL" --teacher-name wp0-smoke --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" \
   --max-regen 0 --max-turns 14 --max-tokens-per-turn 3072 --concurrency 8 \
   --rollout-timeout-s 1800 --output "$WORK/traces.jsonl" >>"$LOG" 2>&1
 ROLL_RC=$?
@@ -148,6 +151,8 @@ res = {
     "verified_yield": round(len(ok) / n, 3) if n else None,
     "verified": len(ok),
     "failed_components": dict(fails),
+    "unparsed_tool_calls": sum(r.get("n_unparsed_calls", 0) for r in recs),
+    "finish_reasons": dict(Counter(r["finish_reason"] for r in recs)),
     "truncated": sum(bool(r.get("truncated")) for r in recs),
     "avg_turns": round(sum(r["score"].get("turns_used", 0) for r in recs) / n, 2) if n else None,
     "tool_calls_valid": round(sum(r["score"].get("tool_calls_valid", 0) for r in recs) / n, 3) if n else None,

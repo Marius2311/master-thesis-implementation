@@ -40,7 +40,7 @@ import re
 import sys
 
 from agent_format.parser import parse_trace
-from agent_format.spec import answer_text
+from agent_format.spec import answer_text, strip_tool_markup
 from data_pipeline.common import args_dict, final_answer
 
 DEFAULT_MAX_REPLAY_CALLS = 64
@@ -89,8 +89,9 @@ _TYPO_MAP = str.maketrans({" ": " ", " ": " ", " ": " ", " ": " ", "‑":
 
 
 def _visible(text) -> str:
-    """The graded part of one assistant turn: reasoning dropped, typographic variants normalized."""
-    return _strip_think(text).translate(_TYPO_MAP)
+    """The graded part of one assistant turn: reasoning and unparsed tool calls dropped (a call that was never
+    executed is neither an answer nor a reported fact), typographic variants normalized."""
+    return strip_tool_markup(_strip_think(text)).translate(_TYPO_MAP)
 
 
 def _answer_text(messages: list[dict]) -> str:

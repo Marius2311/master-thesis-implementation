@@ -9,7 +9,7 @@ the metrics (WP4) score — the behavior is measured from the agent's explicit o
 Two kinds of findings are kept apart:
   - FORMAT ERRORS (`trace.format_errors`): the output breaks the syntax of agent_format/spec.py — no plan
     before the first action, a step without expectation, a missing/extra/duplicate check, a
-    deviation without a reason, a malformed or unclosed tag. The deviation KIND is optional for validity. `trace.format_valid` is False if there is any; per O3 the
+    deviation without a reason, a malformed or unclosed tag, a tool call nobody could parse. The deviation KIND is optional for validity. `trace.format_valid` is False if there is any; per O3 the
     check score of such an episode is 0. Base-model format failures are a finding, not something to fix
     per condition (O1).
   - BEHAVIOR FLAGS (`trace.behavior_flags`): well-formed output that departs from the target behavior —
@@ -37,7 +37,7 @@ from dataclasses import asdict, dataclass, field
 
 from agent_format.spec import (
     CHECK_DEV_BARE_RE, CHECK_DEV_NOKIND_RE, CHECK_DEV_RE, CHECK_OK_RE, CHECK_RE, PLAN_RE, REVISE_RE, STEP_NO_EXPECT_RE, STEP_RE,
-    TAG_CLOSE_RE, TAG_OPEN_RE, answer_text, normalize_kind, strip_think)
+    TAG_CLOSE_RE, TAG_OPEN_RE, TOOL_MARKUP_RE, answer_text, normalize_kind, strip_think)
 
 
 @dataclass
@@ -173,6 +173,9 @@ def parse_trace(messages: list[dict]) -> Trace:
         visible = strip_think(m.get("content"))
         calls = m.get("tool_calls") or []
         _check_tag_balance(visible, turn, errors)
+        # rollout.py removes every call it parsed, so markup left in the text is a call that was lost
+        if m_lost := TOOL_MARKUP_RE.search(visible):
+            errors.append(Finding("malformed_tool_call", turn, visible[m_lost.start():][:120]))
 
         # 1. plan (only one, before the first action)
         plans = PLAN_RE.findall(visible)
