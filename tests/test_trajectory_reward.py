@@ -100,6 +100,42 @@ def test_01_good_action_passes(action_crew):
     assert r["self_recovery"] == 0.0, f"clean trace must not flag self_recovery: {r}"
 
 
+def test_01a_cut_off_episode_is_never_solved(action_crew):
+    """WP1 GPU smoke: an episode that hit the context limit counted as solved, because its writes were done and
+    the facts stood in the text next to a tool call. Without a finished answer it is not solved."""
+    task, key, msgs = action_crew
+    cut = copy(msgs[:-1])   # context limit / max turns / timeout: the episode ends with a tool result
+    cut[2]["content"] += " " + msgs[-1]["content"]
+    r = score_trajectory(task, cut, key)
+    assert [c for c, ok in r["components"].items() if not ok] == ["completed"], r
+    assert r["score"] == r["task_solved"] == 0.0
+
+    for tail in ("", "<think>\nso the assignment is", "<think>\ndone\n</think>\n\n"):   # no answer in the last turn
+        r = score_trajectory(task, cut + [{"role": "assistant", "content": tail}], key)
+        assert r["score"] == 0.0 and not r["components"]["completed"], (tail, r)
+
+    # a last turn that hit its token limit looks finished in the messages; only the harness knows
+    assert score_trajectory(task, msgs, key, cut_off=True)["score"] == 0.0
+    assert score_trajectory(task, msgs, key)["components"]["completed"] is True
+
+
+def test_01c_rollout_ended_by_a_server_error_scores_zero(action_crew):
+    """The same case through the harness: HTTP 400 (context length) after the correct write."""
+    from sdg_pipeline.db_bahn import rollout
+    task, key, msgs = action_crew
+    turn = iter([(msgs[-1]["content"], msgs[2]["tool_calls"], "tool_calls")])
+
+    def teacher(_messages, _tools):
+        try:
+            return next(turn)
+        except StopIteration:
+            raise RuntimeError("HTTP 400: maximum context length is 20480 tokens") from None
+
+    res = rollout.run_rollout(task, key, teacher, max_turns=14, rollout_timeout_s=60)
+    assert res["finish_reason"].startswith("teacher_error"), res["finish_reason"]
+    assert res["score"]["components"]["db_match"] and res["score"]["score"] == 0.0, res["score"]
+
+
 def test_01b_think_block_with_bogus_id_is_stripped(action_crew):
     # thinking-mode eval: speculative values in the reasoning must be stripped, not graded
     task, key, msgs = action_crew

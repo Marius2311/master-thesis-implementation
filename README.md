@@ -198,7 +198,7 @@ bash ops/gen_traces.sh          # serve winner -> thinking rollout over sft_trai
                                 #      data/generated/sdg/db_failed-for-SFT_rl-candidates.jsonl
                                 #                       (tasks in no verified trace — diagnostic only; the
                                 #                        Stage-2 pool comes from the corridor measurement)
-                                #   (defaults: ctx 20480, concurrency 48, 72 h cap; ~41 h on GB10)
+                                #   (defaults: ctx 32768, concurrency 48, 72 h cap; ~41 h on GB10)
 ```
 
 `gen_traces.sh` runs 40+ hours — start it detached, with the watchdog next to it:

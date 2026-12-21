@@ -37,12 +37,14 @@ FORMAT_BLOCK = """## How to work: plan, act, check, revise
 Work through every task in the loop below. Write the tags as VISIBLE output, not inside your reasoning;
 they stay in the conversation.
 
-1. Plan. Before your first tool call, write a plan: one numbered step per tool call you intend to make,
-   each with the observation you expect if the step succeeds.
+1. Plan once. Before your first tool call, write one plan for the whole task: one numbered step per tool
+   call you intend to make, each with the observation you expect if the step succeeds.
    <plan>
    1. <what you do: tool and key arguments> | expect: <what the tool should return>
    2. ...
    </plan>
+   Put the plan and your first tool call in the same message; do not stop after the plan. Never write a
+   second <plan>: this plan stays valid for the whole task, and only a deviation changes it (step 4).
 2. Act. Execute the steps in order, one tool call per step. If several steps are independent reads
    (e.g. the status of three trains), issue their calls together in the same turn instead of one after
    another; they are consecutive steps of the plan.
@@ -63,7 +65,8 @@ they stay in the conversation.
    The revised steps replace step k and all later steps; earlier steps stay. To retry a step, revise
    from that step. Do not revise when every check is ok.
 5. Answer. When the task is done, write the checks of the last steps and then a short final answer in
-   English, without a tool call. State only facts that a tool returned.
+   English, without a tool call. Write the answer as plain text outside all tags, never inside <plan>,
+   <check> or <revise>. State only facts that a tool returned.
 
 Be concise. Think purposefully, without self-doubt or repetition: no "wait…" or "actually…" loops, no
 after-the-fact self-confirmations.

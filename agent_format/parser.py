@@ -8,7 +8,7 @@ the metrics (WP4) score — the behavior is measured from the agent's explicit o
 
 Two kinds of findings are kept apart:
   - FORMAT ERRORS (`trace.format_errors`): the output breaks the syntax of agent_format/spec.py — no plan
-    before the first action, a step without expectation, a missing/extra/duplicate check, a
+    before the first action, a plan that is never acted on, a step without expectation, a missing/extra/duplicate check, a
     deviation without a reason, a malformed or unclosed tag, a tool call nobody could parse. The deviation KIND is optional for validity. `trace.format_valid` is False if there is any; per O3 the
     check score of such an episode is 0. Base-model format failures are a finding, not something to fix
     per condition (O1).
@@ -263,6 +263,10 @@ def parse_trace(messages: list[dict]) -> Trace:
         flags.append(Finding("ended_without_check", turn, f"steps {pending}"))
     elif turn >= 0 and not tr.final_answer:
         flags.append(Finding("no_final_answer", turn))
+    # a plan alone shows none of the behavior (act, check, revise): without this rule a model that stops after
+    # its plan counts as format-valid (WP1 smoke: all 3 "valid" base-model episodes). A lost call has its own code.
+    if tr.plan_versions and not acted and not any(e.code == "malformed_tool_call" for e in errors):
+        errors.append(Finding("plan_without_action", turn))
     if turn == -1:
         errors.append(Finding("no_assistant_turn", -1))
     return tr

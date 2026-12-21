@@ -173,6 +173,14 @@ def test_plan_after_the_first_action():
     assert "missing_plan" in errs and "plan_after_action" in errs
 
 
+def test_a_plan_without_any_action_is_not_format_valid():
+    """WP1 GPU smoke: the 3 "format-valid" base-model episodes had only written a plan and stopped."""
+    assert _errors(A(PLAN2)) == ["plan_without_action"]
+    assert _errors(A(PLAN2 + " The train is on time.")) == ["plan_without_action"]
+    assert _errors(A("Train ICE 9 does not exist.")) == []                    # a direct answer needs no plan
+    assert _errors((A(PLAN2, ("get_delay", {})), ["{}"])) == []              # acted, then cut off
+
+
 def test_step_without_expectation_and_bad_numbering():
     assert "step_without_expect" in _errors((A("<plan>\n1. get_delay(x)\n</plan>", ("get_delay", {})), ["{}"]),
                                             A('<check step="1">ok</check> x'))

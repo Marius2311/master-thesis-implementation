@@ -91,6 +91,16 @@ def test_format_block_carries_the_generic_behaviour_rules_removed_from_the_polic
     assert "independent" in low and "same turn" in low and "together" in low      # bundling, as an instruction
 
 
+def test_format_block_asks_for_one_plan_not_a_plan_per_step():
+    """Marius, 21 Dec 2026: one plan before the first action, a check after every observation, a change of the
+    plan only after a deviation. The wording must not invite a new plan at every step."""
+    text = " ".join(FORMAT_BLOCK.split())
+    assert "write one plan for the whole task" in text and "Never write a second <plan>" in text
+    assert "plan and your first tool call in the same message" in text
+    assert "Do not revise when every check is ok" in text
+    assert "outside all tags" in text                                             # the final answer
+
+
 def test_policy_keeps_every_domain_rule_and_no_generic_behaviour_rule():
     from pathlib import Path
     pol = (Path(__file__).resolve().parents[1] / "sdg_pipeline/db_bahn/tau2_domain/policy.md").read_text()
