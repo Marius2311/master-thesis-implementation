@@ -58,6 +58,9 @@ they stay in the conversation.
    <check step="k">deviation: <kind> – <reason></check>
    Number the calls of a "for each" step in order and check each one: <check step="2.1">ok</check>
    <check step="2.2">ok</check>. After "ok" write nothing more inside the tag.
+   "ok" means: the expectation is met and the rest of the plan can stay exactly as it is. If the result
+   forces you to change the plan, e.g. because it rules out a later step, that is a deviation, even when
+   the call itself succeeded. Never write "ok" and then revise.
    kind is one of:
    - failure: the tool returned an error or rejected the call;
    - departure: the action did not follow the plan;

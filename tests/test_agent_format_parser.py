@@ -141,13 +141,12 @@ def test_answer_without_tools_needs_no_plan():
 def test_behavior_flags_are_recorded_but_keep_the_format_valid():
     tr = parse_trace(episode(
         (A(PLAN2, ("get_delay", {})), ["{}"]),
-        (A('<check step="1">ok</check><revise from="2">\n2. get_timetable(x) | expect: y\n</revise>',
-           ("get_timetable", {})), ["{}"]),
+        (A('<check step="1">ok</check>', ("get_timetable", {})), ["{}"]),
         (A('<check step="2">deviation: wrong_state – contradicts the ticket</check>', ("get_delay", {})), ["{}"]),
         A('<check step="3">ok</check> Answer.'),
     ))
     assert tr.format_valid, tr.format_errors
-    assert codes(tr.behavior_flags) == ["revise_without_deviation", "deviation_without_revise", "unplanned_action"]
+    assert codes(tr.behavior_flags) == ["deviation_without_revise", "unplanned_action"]
 
 
 def test_answer_with_steps_left_is_flagged():
@@ -166,6 +165,18 @@ def _errors(*turns) -> list[str]:
 def test_missing_plan():
     assert _errors((A("", ("get_delay", {})), ["{}"]), A('<check step="1">ok</check> x')) == ["missing_plan",
                                                                                               "check_wrong_step"]
+
+
+def test_ok_followed_by_a_revision_is_a_format_error():
+    """Marius, 21 Dec 2026: if a plan step has to be adapted, that is a deviation and the model must say so. In the
+    WP1 smoke the 27B wrote ok and revised in 5 of 30 episodes, mostly after a lookup ruled out a planned step."""
+    rev = '<revise from="2">\n2. get_timetable(x) | expect: y\n</revise>'
+    first, last = (A(PLAN2, ("get_delay", {})), ["{}"]), A('<check step="2">ok</check> x')
+    assert _errors(first, (A('<check step="1">ok</check>' + rev, ("get_timetable", {})), ["{}"]), last) == [
+        "revise_without_deviation"]
+    for kind in ("wrong_state – ", "failure – ", "departure – ", ""):   # any reported deviation justifies the revision
+        dev = f'<check step="1">deviation: {kind}the driver lacks the qualification, so step 2 is impossible</check>'
+        assert _errors(first, (A(dev + rev, ("get_timetable", {})), ["{}"]), last) == [], kind
 
 
 # ----------------------------------------------------------------------------- "for each" steps

@@ -99,6 +99,7 @@ def test_format_block_asks_for_one_plan_not_a_plan_per_step():
     assert "plan and your first tool call in the same message" in text
     assert "Do not revise when every check is ok" in text
     assert "names exactly one tool" in text and '<check step="2.1">' in text     # "for each" steps, checked per call
+    assert "rest of the plan can stay exactly as it is" in text and 'Never write "ok" and then revise' in text
     assert "outside all tags" in text                                             # the final answer
 
 

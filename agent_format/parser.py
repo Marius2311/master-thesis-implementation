@@ -9,11 +9,11 @@ the metrics (WP4) score — the behavior is measured from the agent's explicit o
 Two kinds of findings are kept apart:
   - FORMAT ERRORS (`trace.format_errors`): the output breaks the syntax of agent_format/spec.py — no plan
     before the first action, a plan that is never acted on, a step without expectation, a missing/extra/duplicate check, a
-    deviation without a reason, a malformed or unclosed tag, a tool call nobody could parse. The deviation KIND is optional for validity. `trace.format_valid` is False if there is any; per O3 the
+    deviation without a reason, a revision although every check says ok, a malformed or unclosed tag, a tool call nobody could parse. The deviation KIND is optional for validity. `trace.format_valid` is False if there is any; per O3 the
     check score of such an episode is 0. Base-model format failures are a finding, not something to fix
     per condition (O1).
   - BEHAVIOR FLAGS (`trace.behavior_flags`): well-formed output that departs from the target behavior —
-    acting on after a deviation without a revision, a revision without a deviation, an action beyond the plan, a final answer
+    acting on after a deviation without a revision, an action beyond the plan, a final answer
     while plan steps are left, a deviation without a known kind (diagnostic for WP4 kind accuracy). They are scored by WP3/WP4, not by format validity.
 
 Step semantics (docs/agent-format.md): tool calls execute the steps of the currently valid plan in order;
@@ -250,8 +250,10 @@ def parse_trace(messages: list[dict]) -> Trace:
                 # a revision right behind a running "for each" step ends it: a retry of one item is a new step
                 if k <= next_step or (items and k == next_step + 1):
                     next_step, items = k, 0
+            # "ok" says that the plan can stay, so an ok-turn that revises contradicts itself: the model noticed
+            # something and did not report it. Visible from the output alone, hence a format error (Marius, 21 Dec 2026)
             if not turn_has_deviation:
-                flags.append(Finding("revise_without_deviation", turn))
+                errors.append(Finding("revise_without_deviation", turn))
         elif turn_has_deviation and calls:
             # acting on after a deviation without revising; a deviation followed by the final answer is
             # a legitimate stop (e.g. "train not found" -> report and change nothing)

@@ -28,7 +28,9 @@ The thesis measures *whether* a model checks its steps and *how well* its verdic
 
 Calls that are known when planning keep one step each. The parser assigns every call of the named tool to the step until another tool is called or a revision ends it. If the earlier result is empty, the step has no call (behaviour flag `for_each_not_executed` or `plan_not_completed`). Limit: a planned step right after it must use a different tool, otherwise its call is counted as another item.
 
-**Check.** The turn after tool results opens with exactly one verdict per call executed in the previous turn; the calls of a "for each" step are checked one by one (`step="2.1"`, `step="2.2"`). After `ok` the tag holds nothing else:
+**Check.** The turn after tool results opens with exactly one verdict per call executed in the previous turn; the calls of a "for each" step are checked one by one (`step="2.1"`, `step="2.2"`). After `ok` the tag holds nothing else.
+
+`ok` means that the expectation is met **and** the rest of the plan can stay as it is. A result that forces a change of the plan is a deviation even if the call succeeded, e.g. a lookup that rules out a later step:
 
 ```
 <check step="2">ok</check>
@@ -68,12 +70,12 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 | tags | `unclosed_tag` |
 | tool calls | `malformed_tool_call` (a call the model wrote but nobody could parse, so it was never executed) |
 | checks | `malformed_check` (incl. a deviation without a reason), `missing_check`, `check_wrong_step`, `duplicate_check` |
-| revisions | `duplicate_revise`, `malformed_revise` (e.g. `from="2.1"`), `revise_without_plan`, `revise_out_of_range` |
+| revisions | `revise_without_deviation` (every check of the turn says `ok`, yet the plan changes: the output contradicts itself), `duplicate_revise`, `malformed_revise` (e.g. `from="2.1"`), `revise_without_plan`, `revise_out_of_range` |
 | trace | `no_assistant_turn` |
 
 A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid. A plan that is never acted on is not: it shows none of the behaviour the format is meant to record.
 
-Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `revise_without_deviation`, `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`.
+Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`.
 
 ## 4. How the verifier uses the format
 
