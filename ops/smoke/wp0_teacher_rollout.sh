@@ -21,7 +21,8 @@
 #   N_TASKS       tasks to roll out                             (default: 20)
 #   HW_PROFILE    hardware profile, config/hardware/*.yaml      (default: generic)
 #   VLLM_BIN      an existing vllm executable; else a venv is built with pip install "$VLLM_SPEC"
-#   VLLM_SPEC     pip spec for that venv                        (default: vllm — record the version!)
+#   VLLM_SPEC     pip spec for that venv                        (default: vllm==0.33.0, checked on the H100)
+#   CUDA_HOME     CUDA toolkit; its bin/ is put on PATH          (default: /usr/local/cuda)
 #   VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT                   (defaults: 0.85 / 20480 / 8000)
 # Needs: python3.12 (for the tau2 venv), an NVIDIA GPU, network access to PyPI, GitHub and Hugging Face.
 #
@@ -35,6 +36,7 @@ WORK=$(mkdir -p "${WORK:-$REPO/wp0_smoke}" && cd "${WORK:-$REPO/wp0_smoke}" && p
 MODEL=${MODEL:-Qwen/Qwen3.6-35B-A3B}
 N_TASKS=${N_TASKS:-20}
 PORT=${PORT:-8000}
+VLLM_SPEC=${VLLM_SPEC:-vllm==0.33.0}
 export HW_PROFILE=${HW_PROFILE:-generic}
 LOG="$WORK/smoke.log"
 T0=$(date +%s)
@@ -50,12 +52,18 @@ TAU2PY="$WORK/venv-tau2/bin/python"
 HW_PYTHON="$TAU2PY" source ops/lib/hw_profile.sh || exit 1
 if [ -z "${VLLM_BIN:-}" ]; then
   if [ ! -x "$WORK/venv-vllm/bin/vllm" ]; then
-    say "[1/5] vLLM venv (pip install ${VLLM_SPEC:-vllm})"
-    python3.12 -m venv "$WORK/venv-vllm" && "$WORK/venv-vllm/bin/pip" install -q "${VLLM_SPEC:-vllm}" \
+    say "[1/5] vLLM venv (pip install $VLLM_SPEC)"
+    python3.12 -m venv "$WORK/venv-vllm" && "$WORK/venv-vllm/bin/pip" install -q "$VLLM_SPEC" \
       >>"$LOG" 2>&1 || { say "vLLM venv failed (see $LOG)"; exit 1; }
   fi
   VLLM_BIN="$WORK/venv-vllm/bin/vllm"
 fi
+# vLLM compiles GPU kernels at startup and calls ninja and nvcc by name: without them on PATH it dies with
+# FileNotFoundError: 'ninja'. ninja lives next to the vllm executable; CUDA_HOME can be preset.
+VLLM_DIR=$(cd "$(dirname "$(command -v "$VLLM_BIN")")" && pwd) || { say "vllm not found: $VLLM_BIN"; exit 1; }
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+export PATH="$VLLM_DIR:$CUDA_HOME/bin:$PATH"
+command -v ninja >/dev/null || say "warning: ninja not found (looked in $VLLM_DIR) — vLLM may fail to start"
 
 # --- 2. task pool ---------------------------------------------------------------------------------
 export DB_BAHN_DATA="${TASKS_DIR:-$WORK/data}"
