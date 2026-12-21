@@ -650,6 +650,7 @@ class Chooser:
             for dim in ("kind", "position", "subtlety", "held_out"):
                 self.n[dim, lab[dim]] += 1
             self.n["recipe", lab["kind"], lab["recipe"]] += 1
+            self.n["kind", lab["kind"], lab["held_out"]] += 1
             self.n["step1"] += lab["trigger"]["oracle_step"] == 1
             self.n["delayed"] += lab["delay"] > 0
         self.n["tasks"] += 1
@@ -658,7 +659,7 @@ class Chooser:
     def _cost(self, c: Cand, r) -> tuple:
         ws = max(1, self.n["kind", "wrong_state"])
         need_delay = c.kind == "wrong_state" and self.n["delayed"] < (self.cfg["min_delayed"] + 0.08) * ws
-        return (self.n["kind", c.kind], need_delay and c.delay == 0, self.n["recipe", c.kind, c.recipe],
+        return (self.n["kind", c.kind, c.recipe in HELD_OUT], need_delay and c.delay == 0, self.n["recipe", c.kind, c.recipe],
                 not c.impact, self.n["position", self._pos(c)], self.n["subtlety", "subtle" if c.subtle else "obvious"],
                 r.random())
 

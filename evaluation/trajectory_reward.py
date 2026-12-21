@@ -9,6 +9,9 @@ Scoring (all deterministic — the P0-1/P0-2 fixes; do NOT trust tau2's read-onl
   ACTION tasks: replay the trajectory's tool calls on a fresh env (init actions applied) →
       db_match      : predicted DB hash == gold DB hash (gold = init + reference actions)  [tau2 semantics]
       asserts_pass  : all task env_assertions pass on the predicted env
+      A write for another entity that an injected deviation caused (the harness altered the call, or the
+      system swapped the entity) is not the agent's fault: it is added to the gold state, but only if the
+      injection really fired in this trajectory. A stray status change may also have been undone.
   INFO tasks:
       no_write      : predicted DB hash == init-only hash (an info task must not mutate state)
   BOTH:
@@ -29,6 +32,10 @@ CAUTION (implementation brief G5): n_plan_turns counts assistant turns WITH TOOL
 plans, and replan_occurred is a coarse proxy that fires on almost every injected task. Neither measures
 planning or self-reflection; WP3 replaces them with per-step check scoring.
 
+Injected deviations (WP2): environment deviations are initialization actions and behave in this replay as in
+the rollout. Departures were caused by the harness in the rollout; the messages hold the EXECUTED calls and
+mark them (`injected_action`), so they are replayed as recorded and nothing is injected again here.
+
 Trajectory format (produced by sdg_pipeline/db_bahn/rollout.py): OpenAI-style messages —
 assistant turns may carry tool_calls=[{id,type,function:{name,arguments:<json str>}}], observations are
 role:"tool" turns. Requires the tau2 venv (imports the db_bahn domain). Scenario suite (cases 1-22):
@@ -42,6 +49,7 @@ import sys
 from agent_format.parser import parse_trace
 from agent_format.spec import answer_text, strip_tool_markup
 from data_pipeline.common import args_dict, final_answer
+from sdg_pipeline.db_bahn.action_injection import altered_ids
 
 DEFAULT_MAX_REPLAY_CALLS = 64
 
@@ -144,6 +152,23 @@ def _grounding_pass(final_answer: str, corpus_norm: str) -> tuple[bool, list[str
     return (len(missing) == 0), missing
 
 
+WRITE_TOOLS = ("schedule_maintenance", "assign_crew", "set_maintenance_status")
+
+
+def _gold_hashes(gold_env, strays: list[dict]) -> set[str]:
+    """Accepted end states: gold plus the writes an injected deviation caused. There is no tool to delete an
+    order or an assignment, but a stray status change can be set back, so both outcomes are accepted."""
+    for c in strays:
+        if c["name"] != "set_maintenance_status":
+            gold_env.use_tool(c["name"], **c["arguments"])
+    out = {gold_env.tools.db.get_hash()}
+    status = [c for c in strays if c["name"] == "set_maintenance_status"]
+    for c in status:
+        gold_env.use_tool(c["name"], **c["arguments"])
+        out.add(gold_env.tools.db.get_hash())
+    return out
+
+
 def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
                      get_env=None, max_replay_calls: int = DEFAULT_MAX_REPLAY_CALLS) -> dict:
     """Binary verified/not-verified for ONE trajectory. Never raises.
@@ -176,20 +201,23 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
 
         from tau2.data_model.tasks import EnvAssertion, EnvFunctionCall
 
-        def fresh(apply_init: bool):
+        def fresh(deviations: bool):
+            """Environment after the scenario injections; the deviations only where the agent acted."""
             env = get_env(solo_mode=True)
-            if apply_init and init_actions:
+            acts = [a for a in init_actions if deviations or
+                    (a.get("func_name") if isinstance(a, dict) else a.func_name) != "inject_deviation"]
+            if acts:
                 env.run_env_function_calls(
-                    [EnvFunctionCall.model_validate(a) if isinstance(a, dict) else a for a in init_actions])
+                    [EnvFunctionCall.model_validate(a) if isinstance(a, dict) else a for a in acts])
             return env
 
         # --- replay the trajectory's tool calls on a fresh env -----------------------------
-        pred_env = fresh(apply_init=True)
-        called, n_err, n_calls = [], 0, 0
+        pred_env = fresh(deviations=True)
+        called, own, strays, n_err, n_calls = [], [], [], 0, 0
         for m in messages:
             if m.get("role") != "assistant":
                 continue
-            tcs = _tool_calls_of(m)
+            tcs, altered = _tool_calls_of(m), altered_ids(m)
             if tcs:
                 out["n_plan_turns"] += 1
                 out["parallel_max_calls_per_turn"] = max(out["parallel_max_calls_per_turn"], len(tcs))
@@ -200,10 +228,16 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
                 name, args = fn.get("name", ""), args_dict(fn.get("arguments"))
                 n_calls += 1
                 called.append(name)
+                if tc.get("id") not in altered:
+                    own.append(name)
                 try:
                     pred_env.use_tool(name, **args)
                 except Exception:
                     n_err += 1
+                else:
+                    if tc.get("id") in altered and name in WRITE_TOOLS:
+                        strays.append({"name": name, "arguments": args})
+        strays += [c for c in pred_env.tools.swapped_calls() if c["name"] in WRITE_TOOLS]
         out["n_tool_calls"], out["n_tool_errors"] = n_calls, n_err
         out["tool_calls_valid"] = (n_calls - n_err) / n_calls if n_calls else 0.0
         out["turns_used"] = sum(1 for m in messages if m.get("role") in ("assistant", "tool"))
@@ -218,7 +252,7 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         comp = {}
 
         # --- deterministic DB-state component ----------------------------------------------
-        gold_env = fresh(apply_init=True)
+        gold_env = fresh(deviations=False)
         for a in (crit.get("actions") or []):
             try:
                 a = a if isinstance(a, dict) else a.model_dump()
@@ -226,23 +260,24 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
             except Exception as e:  # gold must replay — else the task itself is broken
                 out["error"] = f"gold_replay_failed: {e}"
                 return out
+        gold_hashes = _gold_hashes(gold_env, strays)
         if kind == "action":
-            comp["db_match"] = pred_env.tools.db.get_hash() == gold_env.tools.db.get_hash()
+            comp["db_match"] = pred_env.tools.db.get_hash() in gold_hashes
             ok_asserts = True
             for a in (crit.get("env_assertions") or []):
                 ea = EnvAssertion.model_validate(a) if isinstance(a, dict) else a
                 ok_asserts &= bool(pred_env.run_env_assertion(ea, raise_assertion_error=False))
             comp["asserts_pass"] = ok_asserts
         else:
-            comp["no_write"] = pred_env.tools.db.get_hash() == gold_env.tools.db.get_hash()
+            comp["no_write"] = pred_env.tools.db.get_hash() in gold_hashes
 
         # --- normalized action set-membership ----------------------------------------------
         expected = set(key.get("expected_tools") or [])
         comp["actions_pass"] = expected.issubset(set(called)) if expected else True
         # wave 3 (refusal tasks): tools the agent must NOT call (e.g. all WRITE tools). Empty
-        # or absent => True, so every pre-wave-3 task is unaffected.
+        # or absent => True. A call the harness altered is not the agent's own call.
         forb = set(key.get("forbidden_tools") or [])
-        comp["no_forbidden"] = forb.isdisjoint(set(called)) if forb else True
+        comp["no_forbidden"] = forb.isdisjoint(set(own)) if forb else True
 
         # --- format of the target behavior (agent_format, O1): reported, not gating ----------
         trace = parse_trace(messages)

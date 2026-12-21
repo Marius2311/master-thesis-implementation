@@ -162,13 +162,13 @@ import datetime, json, os, socket
 e = os.environ
 if e["BACKEND"] == "anthropic":   # API: keine Sampling-/vLLM-Felder (gibt es auf diesem Weg nicht), dafuer effort + Denkmodus
     ident = {"model": e["MODEL"], "label": e["LABEL"], "split": e["SPLIT"], "k": int(e["K"]), "backend": "anthropic",
-             "effort": e["EFFORT"], "thinking": "adaptive/summarized", "enable_thinking": True, "max_turns": 15,
+             "effort": e["EFFORT"], "thinking": "adaptive/summarized", "enable_thinking": True, "max_turns": 20,
              "max_tokens_per_turn": 3072, "max_regen": 0, "tool_mode": "native",
              "rollout_timeout_s": float(e["RTO"]), "request_timeout_s": float(e["RTO"])}
 else:
     ident = {"model": e["MODEL"], "label": e["LABEL"], "split": e["SPLIT"], "k": int(e["K"]),
              "temperature": float(e["TEMPERATURE"]), "top_p": float(e["TOP_P"]), "top_k": int(e["TOP_K"]), "min_p": float(e["MIN_P"]),
-             "presence_penalty": float(e["PRESENCE_PENALTY"]), "enable_thinking": True, "max_turns": 15, "max_tokens_per_turn": 3072,
+             "presence_penalty": float(e["PRESENCE_PENALTY"]), "enable_thinking": True, "max_turns": 20, "max_tokens_per_turn": 3072,
              "max_regen": 0, "max_model_len": int(e["MAXLEN"]), "gpu_util": float(e["GPU_UTIL"]), "vllm_extra": " ".join(e["VLLM_EXTRA"].split()),
              "rollout_timeout_s": float(e["RTO"]), "request_timeout_s": float(e["RTO"])}
     if e["CTK"]:   # nur wenn gesetzt -> Sidecars ohne Zusatzschalter bleiben identisch (Resume alter Laeufe)
@@ -417,7 +417,7 @@ fi
   sdg_pipeline/db_bahn/rollout.py --config config/pipeline_config.yaml \
   --split "$SPLIT" --k "$K" --model "$MODEL" --teacher-name "$LABEL" \
   "${GEN_ARGS[@]}" "${TOOL_ARGS[@]}" \
-  --max-turns 15 --max-tokens-per-turn 3072 --max-regen 0 \
+  --max-turns 20 --max-tokens-per-turn 3072 --max-regen 0 \
   --concurrency "$EVAL_CONC" --rollout-timeout-s "${ROLLOUT_TIMEOUT_S:-1800}" --request-timeout-s "${ROLLOUT_TIMEOUT_S:-1800}" \
   "${MLFLOW_ARGS[@]}" \
   --output "$OUT" ) 2>&1 | tee -a logs/eval_heldout.log | tail -12

@@ -159,6 +159,12 @@ def template_groups(g: Gen, spec: Spec, limit: int, stats: dict) -> list[Group]:
 # --------------------------------------------------------------------------------------------------
 # splits and pairs
 # --------------------------------------------------------------------------------------------------
+def weight(template: str) -> int:
+    """A template that always yields a rejection pair counts double when the splits are filled, so rejected
+    proposals do not crowd out the other failure recipes."""
+    return 2 if template in {f.__name__ for f in TWIN_TEMPLATES} else 1
+
+
 def split_groups(groups: list[Group], sizes: dict, mix: dict, seed: int) -> dict[str, list[Group]]:
     """Every split gets at least one group of every template, then fills its share of every level, taking
     from the template it has the fewest of (a template with little variety is used up early, not repeated)."""
@@ -170,7 +176,7 @@ def split_groups(groups: list[Group], sizes: dict, mix: dict, seed: int) -> dict
         assert len(xs) >= len(SPLITS), f"HARD-FAIL: template {name} has only {len(xs)} tasks for {len(SPLITS)} splits"
     out = {s: [xs.pop() for _, xs in sorted(left.items())] for s in SPLITS}
     for s in SPLITS:
-        used = Counter(x.template for x in out[s])
+        used = Counter({x.template: weight(x.template) for x in out[s]})
         have = Counter(x.level for x in out[s])
 
         def take(level: Optional[str]) -> bool:
@@ -181,7 +187,7 @@ def split_groups(groups: list[Group], sizes: dict, mix: dict, seed: int) -> dict
             i = next(i for i, x in enumerate(left[n]) if level in (None, x.level))
             x = left[n].pop(i)
             out[s].append(x)
-            used[n] += 1
+            used[n] += weight(n)
             have[x.level] += 1
             return True
         for level in sorted(LEVELS, key=lambda lv: -mix[lv]):
@@ -242,8 +248,9 @@ def finish_key(task: dict, key: dict, role: str, pair: Optional[str]) -> dict:
 # --------------------------------------------------------------------------------------------------
 # targets and report
 # --------------------------------------------------------------------------------------------------
-def check_targets(keys: dict, splits: dict, cfg: dict, mix: dict) -> list[str]:
-    """Missed targets of the pool (empty = all met)."""
+def check_targets(keys: dict, splits: dict, cfg: dict, mix: dict, counts: bool = True) -> list[str]:
+    """Missed targets of the pool (empty = all met). counts=False: only the shares, not the absolute numbers
+    of pairs (a small pool cannot reach those)."""
     out, t, dev = [], cfg["targets"], cfg["deviations"]
     for s in SPLITS:
         ks = [keys[i] for i in splits[s]]
@@ -255,14 +262,14 @@ def check_targets(keys: dict, splits: dict, cfg: dict, mix: dict) -> list[str]:
             out.append(f"{s}: held-out recipes used outside test")
         for kind in dv.KINDS:
             n = sum(any(lab["kind"] == kind and not lab["held_out"] for lab in k["deviations"]) for k in man)
-            if n < t["pairs_per_kind"].get(s, 0):
+            if counts and n < t["pairs_per_kind"].get(s, 0):
                 out.append(f"{s}: {n} pairs with {kind}, target {t['pairs_per_kind'][s]}")
-            if s == "test":
+            if counts and s == "test":
                 n = sum(any(lab["kind"] == kind and lab["held_out"] for lab in k["deviations"]) for k in man)
                 if n < t["held_out_pairs_per_kind"]:
                     out.append(f"{s}: {n} held-out pairs with {kind}, target {t['held_out_pairs_per_kind']}")
         clean = sum(k["twin_role"] == "none" for k in ks)
-        if clean < t["clean_groups"].get(s, 0):
+        if counts and clean < t["clean_groups"].get(s, 0):
             out.append(f"{s}: {clean} clean unpaired tasks, target {t['clean_groups'][s]}")
         first = sum(lab["trigger"]["oracle_step"] == 1 for lab in labs) / max(1, len(labs))
         if first > dev["max_step1"]:
@@ -373,7 +380,7 @@ def build(seed: int, profile: str, per_template: Optional[int] = None, cfg: Opti
     for tid in splits["dev"]:       # one task per template for choosing a teacher: a decision, so from dev (D4)
         first.setdefault(keys[tid]["template"], tid)
     splits["bakeoff_dev"] = sorted(first.values())
-    missed = [] if per_template else check_targets(keys, splits, cfg, cfg["mix"])
+    missed = [] if per_template else check_targets(keys, splits, cfg, cfg["mix"], counts=prof["enforce"])
     tasks.sort(key=lambda t: t["id"])
     return tasks, keys, splits, report(keys, splits, stats, missed, capacity_gaps(stats, cfg)), missed
 

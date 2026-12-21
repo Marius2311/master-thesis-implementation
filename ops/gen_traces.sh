@@ -9,7 +9,7 @@
 #
 # Env-Overrides (Defaults in Klammern):
 #   TEACHER (Qwen/Qwen3.6-35B-A3B)  SHORT (q36-35b-a3b)  SPLIT (sft_train)
-#   TOPUP (1 = k=2-Top-up an; 0 = nur k=1)   MAX_TURNS (14)   CONCURRENCY (48)
+#   TOPUP (1 = k=2-Top-up an; 0 = nur k=1)   MAX_TURNS (20)   CONCURRENCY (48)
 #   ROLL_TIMEOUT (259200 = 72h Hard-Cap pro Rollout-Pass)
 #   ROLLOUT_TIMEOUT_S (1800 = Pro-Rollout-Budget, zwischen Turns geprueft). MIT CONCURRENCY MITHEBEN:
 #     hoehere Concurrency => hoehere Per-Turn-Latenz => sonst werden Rollouts als score=0 gekappt.
@@ -27,7 +27,7 @@ TEACHER=${TEACHER:-"Qwen/Qwen3.6-35B-A3B"}       # bake-off winner: 92% yield, ~
 SHORT=${SHORT:-"q36-35b-a3b-w3"}
 SPLIT=${SPLIT:-"sft_train"}
 TOPUP=${TOPUP:-1}
-MAX_TURNS=${MAX_TURNS:-14}                        # wave-3: iteration chains + transient retries
+MAX_TURNS=${MAX_TURNS:-20}                        # wave-3: iteration chains + transient retries
 # GB10-Messung 2026-07-19 (20-min-Fenster, Wave-3.5-Volllauf), Qualitaet in allen Faellen 100% verified:
 #   conc  8 / timeout  300 = 147 Tasks/h   (alter "smoke-S4-Sieger" — war der 300s-Cap, nicht die HW)
 #   conc 24 / timeout  900 = 288 Tasks/h   (Skalierungs-Effizienz 65%)

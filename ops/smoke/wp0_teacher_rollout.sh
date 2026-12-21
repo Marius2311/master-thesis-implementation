@@ -120,7 +120,7 @@ rm -f "$WORK/traces.jsonl"
 PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py \
   --config config/pipeline_config.yaml --split bakeoff_dev --n-tasks "$N_TASKS" --stratify --k 1 \
   --model "$MODEL" --teacher-name wp0-smoke --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" \
-  --max-regen 0 --max-turns 14 --max-tokens-per-turn 3072 --concurrency 8 \
+  --max-regen 0 --max-turns 20 --max-tokens-per-turn 3072 --concurrency 8 \
   --rollout-timeout-s 1800 --output "$WORK/traces.jsonl" >>"$LOG" 2>&1
 ROLL_RC=$?
 T_DONE=$(date +%s)

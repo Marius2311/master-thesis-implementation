@@ -39,19 +39,6 @@ from data_pipeline.common import args_dict, final_answer
 DEGEN_MAX_THINK_CHARS = 12_000
 DEGEN_MAX_DUP8_RATIO = 0.5
 
-# gen_tasks.py:202 sets expected_calls = len(oracle_calls) — those are the STATE-CHANGING calls only
-# (they exist for the verifier's gold replay). Templates whose ticket demands a fallback check
-# ("first choice X, else Y") also need READ calls to make that choice, and those are not in
-# oracle_calls. The >=3x filter below compares against n_tool_calls, which counts ALL calls — so
-# correct traces were dropped (measured on the wave-3.5 run: 102 tasks, 77 crew_duplicate + 25 crew,
-# with an observed maximum of 4 resp. 3 calls, i.e. no flailing at all).
-# Values = the minimal sensible path INCLUDING reads. If expected_calls is ever fixed at the source
-# in gen_tasks.py, this table MUST go — otherwise the correction applies twice and the filter goes slack.
-EXPECTED_CALLS_OVERRIDE = {
-    "t_action_crew_duplicate": 3,   # check current crew + check first choice + assign
-    "t_action_crew":           2,   # check + assign
-}
-
 VALID_ROLES = {"system", "user", "assistant", "tool"}
 
 
@@ -122,12 +109,12 @@ def main():
 
     n_in = n_out = 0
     drops = {"unverified": 0, "structure": 0, "off_split": 0,
-             "truncated": 0, "degen": 0, "inefficient": 0}
+             "truncated": 0, "degen": 0, "inefficient": 0, "altered_call": 0}
     written_ids = set()
     # per task: the LEAST-bad drop reason seen + its record (a task may have several rollouts —
     # top-up, restart — and only counts as missing if none of them survived)
     rejected: dict[str, tuple[str, dict]] = {}
-    RANK = {"unverified": 0, "truncated": 1, "degen": 2, "inefficient": 3, "structure": 4}
+    RANK = {"unverified": 0, "truncated": 1, "degen": 2, "inefficient": 3, "structure": 4, "altered_call": 5}
 
     def reject(rec: dict, reason: str):
         drops[reason] += 1
@@ -159,9 +146,14 @@ def main():
                     or d.get("max_think_chars", 0) > DEGEN_MAX_THINK_CHARS:
                 reject(rec, "degen")
                 continue
-            exp = EXPECTED_CALLS_OVERRIDE.get(rec.get("template")) or int(rec.get("expected_calls") or 0)
+            exp = int(rec.get("expected_calls") or 0)   # the full reference path, reads and recoveries included
             if exp > 0 and rec["score"]["n_tool_calls"] >= 3 * exp:  # flail: >=3x the oracle path
                 reject(rec, "inefficient")
+                continue
+            # WP2 departures: a call the harness altered must never be a training target. The collator cannot
+            # mask a single call yet (WP5), so these traces are held back instead of trained on.
+            if any(m.get("injected_action") for m in rec.get("messages") or []):
+                reject(rec, "altered_call")
                 continue
             conv = convert(rec)
             if conv is None:
