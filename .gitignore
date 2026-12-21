@@ -80,6 +80,7 @@ docs/*
 # tracked exceptions: the implementation brief (copy of the project doc) and the WP0 glossary
 !docs/implementation-brief.md
 !docs/glossary-de-en.md
+!docs/agent-format.md
 
 # Docker
 docker/*.tar

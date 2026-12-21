@@ -1,0 +1,239 @@
+"""
+tests/test_agent_format_parser.py
+=================================
+The trace parser is a measurement instrument (CLAUDE.md hard rule 4): it decides format validity (O3:
+an invalid format scores 0 on the check signal) and feeds every planning and self-reflection metric. These
+hand-written traces pin its behavior: well-formed episodes (sequential, parallel, revision, retry), tags
+hidden in reasoning, and each malformed variant with the error code it must produce. Plain python3.
+"""
+import json
+
+from agent_format.parser import format_validity, parse_trace
+
+_ids = iter(range(10_000))
+
+
+def A(content: str, *calls: tuple[str, dict]) -> dict:
+    """An assistant turn; calls = (tool, arguments)."""
+    m = {"role": "assistant", "content": content}
+    if calls:
+        m["tool_calls"] = [{"id": f"c{next(_ids)}", "type": "function",
+                            "function": {"name": n, "arguments": json.dumps(a)}} for n, a in calls]
+    return m
+
+
+def episode(*turns) -> list[dict]:
+    """Interleave assistant turns with tool results: each turn is (assistant, [observations])."""
+    msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
+    for item in turns:
+        if isinstance(item, dict):
+            msgs.append(item)
+            continue
+        a, observations = item
+        msgs.append(a)
+        for tc, obs in zip(a.get("tool_calls") or [], observations):
+            msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": obs})
+    return msgs
+
+
+PLAN2 = """<plan>
+1. get_delay(train_number="ICE 1") | expect: delay in minutes and a cause
+2. get_train_position(train_number="ICE 1") | expect: the next stop
+</plan>"""
+
+
+def codes(findings) -> list[str]:
+    return [f.code for f in findings]
+
+
+# ----------------------------------------------------------------------------- well-formed episodes
+def test_sequential_episode_is_valid_and_fully_structured():
+    tr = parse_trace(episode(
+        (A(PLAN2, ("get_delay", {"train_number": "ICE 1"})), ['{"delay_minutes": 0}']),
+        (A('<check step="1">ok</check>', ("get_train_position", {"train_number": "ICE 1"})), ['{"next_stop": "Kassel"}']),
+        A('<check step="2">ok</check>\nICE 1 is on time; next stop Kassel.'),
+    ))
+    assert tr.format_valid, tr.format_errors
+    assert [s.expect for s in tr.plan] == ["delay in minutes and a cause", "the next stop"]
+    assert [(a.step, a.tool) for a in tr.actions] == [(1, "get_delay"), (2, "get_train_position")]
+    assert [(c.step, c.verdict) for c in tr.checks] == [(1, "ok"), (2, "ok")]
+    assert tr.final_answer == "ICE 1 is on time; next stop Kassel."
+    assert not tr.behavior_flags and not tr.revisions
+
+
+def test_parallel_steps_get_one_check_each():
+    tr = parse_trace(episode(
+        (A(PLAN2, ("get_delay", {}), ("get_train_position", {})), ["{}", "{}"]),
+        A('<check step="1">ok</check><check step="2">ok</check> Done.'),
+    ))
+    assert tr.format_valid, tr.format_errors
+    assert [a.step for a in tr.actions] == [1, 2]
+
+
+def test_deviation_with_revision_replaces_the_remaining_plan():
+    tr = parse_trace(episode(
+        (A(PLAN2, ("get_delay", {})), ['{"error": "ValueError: Train \'ICE 1\' not found."}']),
+        (A('<check step="1">deviation: failure – the train was not found</check>\n'
+           '<revise from="2">\n2. search_trains(product="ICE") | expect: a list with the train\n'
+           '3. get_delay(train_number from step 2) | expect: delay in minutes\n</revise>',
+           ("search_trains", {"product": "ICE"})), ['{"hits": []}']),
+        (A('<check step="2">ok</check>', ("get_delay", {})), ['{"delay_minutes": 5}']),
+        A('<check step="3">ok</check> The train is 5 minutes late.'),
+    ))
+    assert tr.format_valid, tr.format_errors
+    assert tr.actions[0].error is True
+    assert tr.checks[0].verdict == "deviation" and tr.checks[0].kind == "failure"
+    assert len(tr.revisions) == 1 and tr.revisions[0].from_step == 2
+    assert [s.number for s in tr.plan] == [1, 2, 3] and tr.plan[1].action.startswith("search_trains")
+    assert [a.step for a in tr.actions] == [1, 2, 3]
+    assert not tr.behavior_flags
+
+
+def test_retry_revises_from_the_failed_step_and_reexecutes_it():
+    tr = parse_trace(episode(
+        (A(PLAN2, ("get_delay", {})), ['{"error": "ValueError: temporarily unavailable"}']),
+        (A('<check step="1">deviation: failure – temporarily unavailable</check>'
+           '<revise from="1">\n1. get_delay(train_number="ICE 1") | expect: delay in minutes\n'
+           '2. get_train_position(train_number="ICE 1") | expect: the next stop\n</revise>',
+           ("get_delay", {})), ['{"delay_minutes": 0}']),
+        (A('<check step="1">ok</check>', ("get_train_position", {})), ["{}"]),
+        A('<check step="2">ok</check> On time.'),
+    ))
+    assert tr.format_valid, tr.format_errors
+    assert [a.step for a in tr.actions] == [1, 1, 2]
+
+
+def test_wrong_state_and_departure_kinds_and_dash_variants():
+    for sep, kind in (("–", "wrong_state"), ("-", "departure"), ("—", "wrong-state"), (":", "Wrong State")):
+        tr = parse_trace(episode(
+            (A(PLAN2, ("get_delay", {})), ["{}"]),
+            A(f'<check step="1">deviation: {kind} {sep} the value contradicts the ticket</check>'
+              '<revise from="2">\n2. get_timetable(train_number="ICE 1") | expect: arrival time\n</revise>'
+              ' Stopping here.'),
+        ))
+        assert not [e for e in tr.format_errors if e.code in ("unknown_kind", "malformed_check")], (kind, sep)
+        assert tr.checks[0].kind in ("wrong_state", "departure")
+
+
+def test_tags_inside_reasoning_do_not_count():
+    tr = parse_trace(episode(
+        (A("<think>\n<plan>\n1. x | expect: y\n</plan>\n</think>\n\n" + PLAN2, ("get_delay", {})), ["{}"]),
+        (A('<think>I will write <check step="9">ok</check> later</think>\n<check step="1">ok</check>',
+           ("get_train_position", {})), ["{}"]),
+        A('<check step="2">ok</check> Fine.'),
+    ))
+    assert tr.format_valid, tr.format_errors
+    assert len(tr.plan) == 2 and len(tr.checks) == 2
+
+
+def test_episode_cut_after_a_call_is_a_flag_not_a_format_error():
+    tr = parse_trace(episode((A(PLAN2, ("get_delay", {})), ["{}"])))
+    assert tr.format_valid
+    assert "ended_without_check" in codes(tr.behavior_flags)
+
+
+def test_answer_without_tools_needs_no_plan():
+    tr = parse_trace(episode(A("I cannot do that: no tool can cancel a train.")))
+    assert tr.format_valid and tr.final_answer.startswith("I cannot")
+
+
+# ----------------------------------------------------------------------------- behavior flags (not format)
+def test_behavior_flags_are_recorded_but_keep_the_format_valid():
+    tr = parse_trace(episode(
+        (A(PLAN2, ("get_delay", {})), ["{}"]),
+        (A('<check step="1">ok</check><revise from="2">\n2. get_timetable(x) | expect: y\n</revise>',
+           ("get_timetable", {})), ["{}"]),
+        (A('<check step="2">deviation: wrong_state – contradicts the ticket</check>', ("get_delay", {})), ["{}"]),
+        A('<check step="3">ok</check> Answer.'),
+    ))
+    assert tr.format_valid, tr.format_errors
+    assert codes(tr.behavior_flags) == ["revise_without_deviation", "deviation_without_revise", "unplanned_action"]
+
+
+def test_answer_with_steps_left_is_flagged():
+    tr = parse_trace(episode(
+        (A(PLAN2, ("get_delay", {})), ["{}"]),
+        A('<check step="1">ok</check> The train is on time.'),
+    ))
+    assert tr.format_valid and "plan_not_completed" in codes(tr.behavior_flags)
+
+
+# ----------------------------------------------------------------------------- format errors
+def _errors(*turns) -> list[str]:
+    return codes(parse_trace(episode(*turns)).format_errors)
+
+
+def test_missing_plan():
+    assert _errors((A("", ("get_delay", {})), ["{}"]), A('<check step="1">ok</check> x')) == ["missing_plan",
+                                                                                              "check_wrong_step"]
+
+
+def test_plan_after_the_first_action():
+    errs = _errors((A("", ("get_delay", {})), ["{}"]), A(PLAN2 + " x"))
+    assert "missing_plan" in errs and "plan_after_action" in errs
+
+
+def test_step_without_expectation_and_bad_numbering():
+    assert "step_without_expect" in _errors((A("<plan>\n1. get_delay(x)\n</plan>", ("get_delay", {})), ["{}"]),
+                                            A('<check step="1">ok</check> x'))
+    assert "step_numbering" in _errors((A("<plan>\n1. a | expect: b\n3. c | expect: d\n</plan>",
+                                          ("a", {})), ["{}"]), A('<check step="1">ok</check> x'))
+    assert "unparsed_step_line" in _errors((A("<plan>\nfirst I look it up\n1. a | expect: b\n</plan>",
+                                              ("a", {})), ["{}"]), A('<check step="1">ok</check> x'))
+
+
+def test_missing_duplicate_and_wrong_checks():
+    assert _errors((A(PLAN2, ("get_delay", {})), ["{}"]), A("x")) == ["missing_check"]
+    assert _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
+                   A('<check step="1">ok</check><check step="1">ok</check> x')) == ["duplicate_check"]
+    assert _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
+                   A('<check step="2">ok</check> x')) == ["check_wrong_step", "missing_check"]
+
+
+def test_unknown_kind_and_malformed_check():
+    assert "unknown_kind" in _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
+                                     A('<check step="1">deviation: timeout – slow</check> x'))
+    assert "malformed_check" in _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
+                                        A('<check step="1">looks fine to me</check> x'))
+    assert "malformed_check" in _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
+                                        A('<check step="1">deviation</check> x'))
+
+
+def test_unclosed_tags_and_bad_revisions():
+    assert "unclosed_tag" in _errors((A("<plan>\n1. a | expect: b\n", ("a", {})), ["{}"]),
+                                     A('<check step="1">ok</check> x'))
+    assert "revise_out_of_range" in _errors(
+        (A(PLAN2, ("get_delay", {})), ["{}"]),
+        A('<check step="1">deviation: failure – e</check><revise from="7">\n7. a | expect: b\n</revise> x'))
+    assert "step_numbering" in _errors(
+        (A(PLAN2, ("get_delay", {})), ["{}"]),
+        A('<check step="1">deviation: failure – e</check><revise from="2">\n1. a | expect: b\n</revise> x'))
+
+
+def test_a_second_plan_is_an_error_use_revise():
+    errs = _errors((A(PLAN2, ("get_delay", {})), ["{}"]),
+                   (A('<check step="1">ok</check>' + PLAN2, ("get_delay", {})), ["{}"]),
+                   A('<check step="2">ok</check> x'))
+    assert "plan_after_action" in errs
+
+
+def test_format_validity_aggregate():
+    good = parse_trace(episode((A(PLAN2, ("get_delay", {})), ["{}"]), A('<check step="1">ok</check> x')))
+    bad = parse_trace(episode((A("", ("get_delay", {})), ["{}"]), A("x")))
+    agg = format_validity([good, bad])
+    assert agg["episodes"] == 2 and agg["format_valid"] == 1 and agg["format_valid_rate"] == 0.5
+    assert agg["episodes_with_error"]["missing_plan"] == 1
+
+
+def test_to_dict_is_json_serializable():
+    tr = parse_trace(episode((A(PLAN2, ("get_delay", {})), ["{}"]), A('<check step="1">ok</check> x')))
+    d = json.loads(json.dumps(tr.to_dict()))
+    assert d["format_valid"] is True and d["actions"][0]["step"] == 1
+
+
+def test_deviation_followed_by_the_final_answer_needs_no_revision():
+    tr = parse_trace(episode(
+        (A(PLAN2, ("get_delay", {})), ['{"error": "ValueError: Train \'ICE 9\' not found."}']),
+        A('<check step="1">deviation: failure – the train does not exist</check> ICE 9 not found.'),
+    ))
+    assert tr.format_valid and "deviation_without_revise" not in codes(tr.behavior_flags)

@@ -1,0 +1,114 @@
+"""
+agent_format/prompt.py
+======================
+The ONE system-prompt builder for every condition, model and corpus (decisions D3 and O1; CLAUDE.md hard
+rule 2). It deliberately takes no condition or model argument: C0 (the instructed base model), every trained
+variant, the ablations and the larger reference models all receive byte-identical instructions for the same
+policy and tools. Only the tool protocol differs, because it is a property of the serving path, not of the
+condition:
+  - tool_mode="text":   tool signatures in the prompt (Qwen3 <tools> block) and <tool_call> JSON blocks
+                        in the output (vLLM without a tool parser, the student's training format);
+  - tool_mode="native": tool signatures travel as the API's `tools` parameter (function-calling interface:
+                        API models, native evaluation).
+
+The format block below is domain-neutral, so the same block serves the custom domain and the public
+benchmarks (wired for τ²-bench / BFCL in WP7). The domain policy carries only domain rules.
+
+    from agent_format.prompt import build_system_prompt
+    sys_prompt = build_system_prompt(policy, tools, tool_mode="text")
+    prompt_sha(sys_prompt)  # log it with every run
+
+Stdlib only (+ data_pipeline.common).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Literal
+
+from agent_format.spec import FORMAT_VERSION
+from data_pipeline.common import TOOLS_BLOCK_TMPL
+
+# The behavior instructions (Methodology §3.2, format O1). Placeholder tools in the example keep the block
+# domain-neutral; the example shows one ok step, one visible failure with a revision, and the final answer.
+FORMAT_BLOCK = """## How to work: plan, act, check, revise
+
+Work through every task in the loop below. Write the tags as VISIBLE output, not inside your reasoning;
+they stay in the conversation.
+
+1. Plan. Before your first tool call, write a plan: one numbered step per tool call you intend to make,
+   each with the observation you expect if the step succeeds.
+   <plan>
+   1. <what you do: tool and key arguments> | expect: <what the tool should return>
+   2. ...
+   </plan>
+2. Act. Execute the steps in order, one tool call per step. Independent read steps may run as several
+   calls in the same turn; they are consecutive steps of the plan.
+3. Check. After tool results arrive, start your next turn with exactly one verdict per executed step.
+   Compare the result with the step's expectation and with what you already know (the request and
+   earlier results):
+   <check step="k">ok</check>
+   <check step="k">deviation: <kind> – <reason></check>
+   kind is one of:
+   - failure: the tool returned an error or rejected the call;
+   - departure: the action did not follow the plan;
+   - wrong_state: the call looked successful, but the result is wrong or contradicts what you know.
+4. Continue or revise. After "ok", continue with the next step. After a deviation, revise only the
+   affected remaining part of the plan, in the same turn, and continue:
+   <revise from="k">
+   k. <new step> | expect: <...>
+   </revise>
+   The revised steps replace step k and all later steps; earlier steps stay. To retry a step, revise
+   from that step. Do not revise when every check is ok.
+5. Answer. When the task is done, write the checks of the last steps and then a short final answer in
+   English, without a tool call. State only facts that a tool returned.
+
+Example with placeholder tools (your tools and steps will differ):
+   turn 1:  <plan>
+            1. find_item(name="X") | expect: one item with its id
+            2. update_item(id from step 1, status="done") | expect: the item with status done
+            </plan>  + call find_item
+   turn 2:  <check step="1">ok</check>  + call update_item
+   turn 3:  <check step="2">deviation: failure – the update was rejected: item is locked</check>
+            <revise from="3">
+            3. unlock_item(id from step 1) | expect: the item unlocked
+            4. update_item(id from step 1, status="done") | expect: the item with status done
+            </revise>  + call unlock_item
+   turn 4:  <check step="3">ok</check>  + call update_item
+   turn 5:  <check step="4">ok</check>  Item X is now done (it had to be unlocked first).
+
+Think before each step in your reasoning, purposefully and without repeating yourself. Keep the visible
+output to the tags, the tool calls and the final answer."""
+
+_TOOL_RULE_TEXT = """## Tool calls
+
+Call a tool with exactly this block, arguments as JSON, one block per call:
+<tool_call>
+{"name": "tool_name", "arguments": {"argument": "value"}}
+</tool_call>"""
+
+_TOOL_RULE_NATIVE = """## Tool calls
+
+Call tools through the function-calling interface, one call per step."""
+
+
+def build_system_prompt(policy: str, tools: list[dict] | None,
+                        tool_mode: Literal["text", "native"] = "text") -> str:
+    """policy (domain rules) + tool signatures (text mode only) + tool-call rule + the format block."""
+    if tool_mode not in ("text", "native"):
+        raise ValueError(f"tool_mode must be 'text' or 'native', got {tool_mode!r}")
+    parts = [policy.strip()]
+    if tool_mode == "text":
+        tools_block = "\n".join(json.dumps(t, ensure_ascii=False) for t in (tools or []))
+        parts.append(TOOLS_BLOCK_TMPL.format(tools_block=tools_block))
+        parts.append(_TOOL_RULE_TEXT)
+    else:
+        parts.append(_TOOL_RULE_NATIVE)
+    parts.append(FORMAT_BLOCK)
+    return "\n\n".join(parts)
+
+
+def prompt_sha(system_prompt: str) -> str:
+    """Short fingerprint of a system prompt, logged with runs and data manifests."""
+    return f"{FORMAT_VERSION}-" + hashlib.sha256(system_prompt.encode()).hexdigest()[:16]

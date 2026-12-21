@@ -1,0 +1,75 @@
+"""
+agent_format/spec.py
+====================
+The output format of the target behavior (Methodology §3.2; decision O1 in docs/implementation-brief.md):
+an explicit plan whose steps state their expected observation, one check verdict per executed step, and a
+revision of the remaining plan after a detected deviation. One format for every condition, model and
+corpus (decision D3) — this module holds its vocabulary and syntax; docs/agent-format.md describes it.
+
+    <plan>
+    1. <action> | expect: <expected observation>
+    2. ...
+    </plan>
+    <check step="k">ok</check>
+    <check step="k">deviation: <kind> – <reason></check>
+    <revise from="k">
+    k. <action> | expect: <expected observation>
+    </revise>
+
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import re
+
+FORMAT_VERSION = "v1"
+
+# The three deviation kinds of Methodology §3.2 / Related Work (sec:agents-joint):
+#   failure     — a step fails visibly (tool error or rejection)
+#   departure   — the action departs from the plan
+#   wrong_state — the step looks successful, but leaves a wrong state / returns a wrong result
+DEVIATION_KINDS = ("failure", "departure", "wrong_state")
+
+PLAN_RE = re.compile(r"<plan>(.*?)</plan>", re.DOTALL)
+REVISE_RE = re.compile(r'<revise\s+from="(\d+)"\s*>(.*?)</revise>', re.DOTALL)
+CHECK_RE = re.compile(r'<check\s+step="(\d+)"\s*>(.*?)</check>', re.DOTALL)
+# one plan/revision step: "<n>. <action> | expect: <observation>" (also "<n>)")
+STEP_RE = re.compile(r"^\s*(\d+)\s*[.)]\s*(.+?)\s*\|\s*expect\s*:\s*(.+?)\s*$", re.IGNORECASE)
+STEP_NO_EXPECT_RE = re.compile(r"^\s*(\d+)\s*[.)]\s*(.+?)\s*$")
+CHECK_OK_RE = re.compile(r"^ok\.?$", re.IGNORECASE)
+# "deviation: <kind> – <reason>"; the separator may be an en/em dash, a hyphen or a colon
+# the kind is one or two words ("wrong_state", "wrong-state", "Wrong State"), read greedily before the
+# separator so a hyphenated kind is not cut at its hyphen
+CHECK_DEV_RE = re.compile(r"^deviation\s*:\s*(\w+(?:[-_ ]\w+)?)\s*[–—:\-]\s*(.+)$", re.IGNORECASE | re.DOTALL)
+CHECK_DEV_BARE_RE = re.compile(r"^deviation\b", re.IGNORECASE)
+
+# any opening/closing format tag, for detecting unclosed or stray tags
+TAG_OPEN_RE = re.compile(r"<(plan|check|revise)\b[^>]*>")
+TAG_CLOSE_RE = re.compile(r"</(plan|check|revise)>")
+# everything a format tag spans (removed to obtain the answer text)
+ALL_TAGS_RE = re.compile(r"<plan>.*?</plan>|<revise\b[^>]*>.*?</revise>|<check\b[^>]*>.*?</check>", re.DOTALL)
+
+# Reasoning dialects (parity with sdg_pipeline/db_bahn/rollout.py strip_think): tags inside reasoning
+# never count — the format is visible output.
+_THINK_RE = re.compile(r"<(?:seed:)?think>.*?</(?:seed:)?think>\s*", re.DOTALL)
+_THINK_BRACKET_RE = re.compile(r"\[THINK\].*?\[/THINK\]\s*", re.DOTALL)
+
+
+def strip_think(text: str | None) -> str:
+    text = _THINK_RE.sub("", text or "")
+    text = _THINK_BRACKET_RE.sub("", text)
+    for close in ("</seed:think>", "</think>", "[/THINK]"):
+        if close in text:
+            text = text.rsplit(close, 1)[1]
+    return text.strip()
+
+
+def answer_text(visible: str) -> str:
+    """Visible text minus every format tag: what the agent tells the user (graded by communicate)."""
+    return ALL_TAGS_RE.sub(" ", visible or "").strip()
+
+
+def normalize_kind(raw: str) -> str | None:
+    k = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    return k if k in DEVIATION_KINDS else None

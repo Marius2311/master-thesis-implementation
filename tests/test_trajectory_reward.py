@@ -536,3 +536,38 @@ def test_22b_invented_id_with_nonbreaking_hyphen_fails_grounding(info_crew):
     bad[-1]["content"] += " The stand-in would be MA‑99999."
     r = score_trajectory(task, bad, key)
     assert r["score"] == 0.0 and not r["components"]["grounding"], f"invented MA‑99999 must fail: {r}"
+
+
+# --- WP1: the agent format (agent_format, O1) ---------------------------------------------------
+def _formatted_info_crew(dom, task, zug, zn, answer: str, expect: str) -> list[dict]:
+    obs = dom.get_environment(solo_mode=True).use_tool("get_train_crew", train_number=zn)
+    return [
+        {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
+        {"role": "assistant", "content": f'<plan>\n1. get_train_crew(train_number="{zn}") | expect: {expect}\n</plan>',
+         "tool_calls": [mk_call(1, "get_train_crew", train_number=zn)]},
+        {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs, ensure_ascii=False)},
+        {"role": "assistant", "content": f'<check step="1">ok</check>\n{answer}'},
+    ]
+
+
+def test_23_formatted_good_info_passes_and_is_format_valid(dom, info_crew):
+    task, key, zug, zn, _ = info_crew
+    msgs = _formatted_info_crew(dom, task, zug, zn, f"{zug['name']} ({zug['employee_id']}) is the train driver.",
+                                "the crew with its train driver")
+    r = score_trajectory(task, msgs, key)
+    assert r["score"] == 1.0 and r["format_valid"] == 1.0 and r["n_format_errors"] == 0, r
+
+
+def test_23b_fact_only_in_a_plan_expectation_is_not_communicated(dom, info_crew):
+    """An expectation is a guess written BEFORE the observation; it must never pass for a reported fact."""
+    task, key, zug, zn, _ = info_crew
+    msgs = _formatted_info_crew(dom, task, zug, zn, "Done.",
+                                f"train driver {zug['name']} ({zug['employee_id']})")
+    r = score_trajectory(task, msgs, key)
+    assert r["score"] == 0.0 and not r["components"]["communicate"], r
+
+
+def test_23c_format_validity_is_reported_but_does_not_gate_the_outcome(info_crew):
+    task, key, _zug, _zn, msgs = info_crew   # the old free-text "<plan>" is not the agent format
+    r = score_trajectory(task, msgs, key)
+    assert r["score"] == 1.0 and r["format_valid"] == 0.0 and r["n_format_errors"] >= 1, r

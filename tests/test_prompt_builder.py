@@ -1,0 +1,82 @@
+"""
+tests/test_prompt_builder.py
+============================
+The system prompt is one of the equal conditions (D3, CLAUDE.md hard rule 2): every condition and model
+gets the same instructions for the same policy and tools. The builder therefore has no condition or model
+parameter, is deterministic, and the text/native modes differ only in the tool protocol. The format block
+is domain-neutral (it is reused for τ²-bench and BFCL) and its example is itself valid format.
+Plain python3.
+"""
+import inspect
+import re
+
+import pytest
+
+from agent_format.parser import parse_trace
+from agent_format.prompt import FORMAT_BLOCK, build_system_prompt, prompt_sha
+
+POLICY = "# Policy\n\nDomain rules only."
+TOOLS = [{"type": "function", "function": {"name": "get_x", "description": "d",
+                                           "parameters": {"type": "object", "properties": {}}}}]
+
+
+def test_builder_has_no_condition_or_model_parameter():
+    assert list(inspect.signature(build_system_prompt).parameters) == ["policy", "tools", "tool_mode"]
+
+
+def test_builder_is_deterministic():
+    assert build_system_prompt(POLICY, TOOLS) == build_system_prompt(POLICY, TOOLS)
+    assert prompt_sha(build_system_prompt(POLICY, TOOLS)).startswith("v1-")
+
+
+def test_text_and_native_differ_only_in_the_tool_protocol():
+    text = build_system_prompt(POLICY, TOOLS, "text")
+    native = build_system_prompt(POLICY, TOOLS, "native")
+    assert "<tools>" in text and '"name": "get_x"' in text and "<tool_call>" in text
+    assert "<tools>" not in native and "<tool_call>" not in native and "function-calling interface" in native
+    for p in (text, native):
+        assert p.startswith(POLICY) and p.endswith(FORMAT_BLOCK)
+
+
+def test_invalid_tool_mode_is_rejected():
+    with pytest.raises(ValueError):
+        build_system_prompt(POLICY, TOOLS, "xml")
+
+
+def test_format_block_is_domain_neutral():
+    from sdg_pipeline.db_bahn.translation_map import TOOLS as DOMAIN_TOOLS
+    for name in DOMAIN_TOOLS.values():
+        assert name not in FORMAT_BLOCK, f"domain tool {name} in the generic format block"
+    assert not re.search(r"[äöüß]", FORMAT_BLOCK)
+
+
+def test_format_block_names_every_deviation_kind_and_tag():
+    from agent_format.spec import DEVIATION_KINDS
+    for kind in DEVIATION_KINDS:
+        assert f"- {kind}:" in FORMAT_BLOCK
+    for tag in ("<plan>", "</plan>", '<check step="k">', '<revise from="k">'):
+        assert tag in FORMAT_BLOCK
+
+
+def test_the_example_in_the_prompt_is_valid_format():
+    """The worked example must parse cleanly, or the prompt would teach an invalid format."""
+    ex = FORMAT_BLOCK.split("Example with placeholder tools", 1)[1]
+    turns = re.split(r"\n\s*turn \d+:\s*", "\n" + ex)[1:]
+    assert len(turns) == 5
+    calls = ["find_item", "update_item", "unlock_item", "update_item", None]
+    msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
+    for i, (body, call) in enumerate(zip(turns, calls)):
+        body = body.split("+ call")[0]
+        body = "\n".join(line.strip() for line in body.splitlines())
+        m = {"role": "assistant", "content": body}
+        if call:
+            m["tool_calls"] = [{"id": f"t{i}", "type": "function", "function": {"name": call, "arguments": "{}"}}]
+        msgs.append(m)
+        if call:
+            msgs.append({"role": "tool", "tool_call_id": f"t{i}",
+                         "content": '{"error": "ValueError: locked"}' if i == 1 else "{}"})
+    tr = parse_trace(msgs)
+    assert tr.format_valid, tr.format_errors
+    assert not tr.behavior_flags, tr.behavior_flags
+    assert [c.verdict for c in tr.checks] == ["ok", "deviation", "ok", "ok"]
+    assert tr.final_answer.startswith("Item X is now done")

@@ -14,6 +14,8 @@ Scoring (all deterministic — the P0-1/P0-2 fixes; do NOT trust tau2's read-onl
   BOTH:
       actions_pass  : answer-key expected_tools ⊆ called tools (normalized set-membership, order-free)
       communicate   : every communicate_info string is a (case-insensitive) substring of assistant text
+                      OUTSIDE the format tags (plan/check/revise of agent_format; a plan's expectation
+                      is not a reported fact)
       grounding     : every entity-like token in the FINAL answer (ids, times, dates, train numbers)
                       appears in the grounding corpus = ticket + tool observations (+ tool-call args)
                       → hallucinated ids/times score 0.
@@ -37,6 +39,8 @@ import json
 import re
 import sys
 
+from agent_format.parser import parse_trace
+from agent_format.spec import answer_text
 from data_pipeline.common import args_dict, final_answer
 
 DEFAULT_MAX_REPLAY_CALLS = 64
@@ -89,8 +93,9 @@ def _visible(text) -> str:
     return _strip_think(text).translate(_TYPO_MAP)
 
 
-def _assistant_text(messages: list[dict]) -> str:
-    return "\n".join(_visible(m.get("content")) for m in messages if m.get("role") == "assistant")
+def _answer_text(messages: list[dict]) -> str:
+    """Assistant text outside the format tags of agent_format (plan, check, revise)."""
+    return "\n".join(answer_text(_visible(m.get("content"))) for m in messages if m.get("role") == "assistant")
 
 
 def _final_answer(messages: list[dict]) -> str:
@@ -154,6 +159,8 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
            # wave 3 soft aux (never gating): efficiency vs the oracle path + parallel emission
            "parallel_max_calls_per_turn": 0, "efficiency_expected_calls": 0,
            "efficiency_call_ratio": 0.0, "efficiency_within_3x": 1.0,
+           # WP1 soft aux (never gating yet; O3 gates the CHECK score on it from WP3/WP6 on)
+           "format_valid": 0.0, "n_format_errors": 0,
            "components": {}, "error": None}
     try:
         if get_env is None:
@@ -236,8 +243,15 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         forb = set(key.get("forbidden_tools") or [])
         comp["no_forbidden"] = forb.isdisjoint(set(called)) if forb else True
 
+        # --- format of the target behavior (agent_format, O1): reported, not gating ----------
+        trace = parse_trace(messages)
+        out["format_valid"] = 1.0 if trace.format_valid else 0.0
+        out["n_format_errors"] = len(trace.format_errors)
+
         # --- communicate substrings ---------------------------------------------------------
-        atext = _assistant_text(messages).lower()
+        # graded on what the agent TELLS the user: the text outside plan/check/revise tags, so an
+        # expectation in a plan ("expect: 45 minutes delay") can never pass for a reported fact
+        atext = _answer_text(messages).lower()
         comm = crit.get("communicate_info") or []
         comp["communicate"] = all((c or "").translate(_TYPO_MAP).lower() in atext for c in comm)
 

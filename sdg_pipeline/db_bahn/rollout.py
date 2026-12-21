@@ -24,7 +24,7 @@ and splits calls + reasoning with its own parsers (vLLM --enable-auto-tool-choic
 tools in the model's format). Records stay identical in shape: reasoning is stored inline as <think>…</think>.
 
 ANTHROPIC backend (--backend anthropic, Claude API via the official `anthropic` SDK): the same native protocol
-(SYSTEM_TEMPLATE_NATIVE, tools as a request parameter, tool_choice auto) — but NO sampling parameters (the API rejects
+(agent_format native tool mode, tools as a request parameter, tool_choice auto) — but NO sampling parameters (the API rejects
 them), adaptive thinking at an explicit --effort, thinking returned as a SUMMARY (display "summarized") and stored
 inline as <think> like every other model's. The signed thinking blocks of a turn must be replayed byte-for-byte (the
 API rejects an edited history), so the per-rollout closure keeps the raw response blocks and the history is
@@ -61,7 +61,8 @@ except ImportError:
 
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
-from data_pipeline.common import TOOLS_BLOCK_TMPL, load_config
+from agent_format.prompt import build_system_prompt
+from data_pipeline.common import load_config
 from evaluation.trajectory_reward import score_trajectory
 
 TOOLCALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -72,30 +73,13 @@ PARAM_XML_RE = re.compile(r"<parameter=([\w-]+)>\s*(.*?)\s*</parameter>", re.DOT
 TRAIN_RE = re.compile(r"\b(?:ICE|IC|EC|ECE|RJ|EN)\s\d+\b")
 MAX_TOOL_CONTENT = 4000
 
-SYSTEM_TEMPLATE = "{policy}\n\n" + TOOLS_BLOCK_TMPL + """
+# The system prompt comes from agent_format.prompt.build_system_prompt — ONE builder for every condition,
+# model and backend (decisions D3/O1). text mode: tool signatures + <tool_call> blocks in the prompt;
+# native mode (API backends, --native-tools): tools as the request parameter, same instructions otherwise.
+def system_prompt(env, native: bool) -> str:
+    return build_system_prompt(env.get_policy(), openai_tools(env), "native" if native else "text")
 
-## Way of working (important)
 
-- Think carefully before every step (thinking mode), but keep the VISIBLE output short:
-  no self-doubt, no "wait"/"actually", no repetitions.
-- Call tools in exactly this format (one block per call, arguments as JSON);
-  you bundle INDEPENDENT queries as SEVERAL blocks in the same turn:
-<tool_call>
-{{"name": "tool_name", "arguments": {{"argument": "value"}}}}
-</tool_call>
-- After every tool result: briefly check whether your approach still fits; replan when surprised.
-- When the task is solved: NO further tool call, but a short final answer in English with the
-  verified facts (only values that a tool returned)."""
-
-# NATIVE tool mode: same prompt minus our tools block and the <tool_call> format rule (the chat template
-# renders the `tools` param in the model's own format). Derived from SYSTEM_TEMPLATE so the rest can't drift.
-_PROMPT_FORMAT_RULE = SYSTEM_TEMPLATE[SYSTEM_TEMPLATE.index("- Call tools in exactly"):
-                                      SYSTEM_TEMPLATE.index("</tool_call>") + len("</tool_call>")]
-SYSTEM_TEMPLATE_NATIVE = (SYSTEM_TEMPLATE
-                          .replace("\n\n" + TOOLS_BLOCK_TMPL, "", 1)
-                          .replace(_PROMPT_FORMAT_RULE,
-                                   "- Call tools through the function-calling interface (one call per tool);\n"
-                                   "  you bundle INDEPENDENT queries as SEVERAL calls in the same turn.", 1))
 # home-format tool markup that survived WITHOUT a parsed call (native mode) = a format error, not an answer
 TOOL_MARKUP_RE = re.compile(r"<\|tool_call>|<atem:|to=functions\.|<tool_call>|<function=")
 THINK_TAG_RE = re.compile(r"<(?:seed:)?think>|</(?:seed:)?think>|\[THINK\]|\[/THINK\]")
@@ -423,29 +407,67 @@ def openai_tools(env) -> list[dict]:
 
 
 # --- oracle teachers for GPU-free smoke ------------------------------------------------------
+# What the oracle expects from each tool (its plan's expected observations; generic, like a careful agent's)
+_ORACLE_EXPECT = {
+    "get_timetable": "the stops with arrival and departure times",
+    "get_delay": "the delay in minutes and its cause",
+    "get_train_position": "the train en route with its next stop",
+    "get_maintenance_status": "the vehicle id and its maintenance orders",
+    "get_train_crew": "the crew assigned to the train",
+    "get_employee_details": "the employee's role, qualifications and shift",
+    "search_trains": "the matching trains",
+    "search_employees": "the matching employees, smallest id first",
+    "list_maintenance_orders": "the matching maintenance orders",
+    "check_connection": "the buffer and whether the connection is reachable",
+    "schedule_maintenance": "the created maintenance order",
+    "assign_crew": "the created assignment",
+    "set_maintenance_status": "the order with its new status",
+}
+
+
+def _oracle_step(n: int, name: str, args: dict) -> str:
+    arg_s = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
+    return f"{n}. {name}({arg_s}) | expect: {_ORACLE_EXPECT.get(name, 'a result')}"
+
+
 def make_oracle(task: dict, key: dict, broken: bool = False):
-    """Scripted teacher: replays the answer key's `oracle_calls` (the exact valid path) as
-    <tool_call> TEXT (exercises the parser), then a grounded final answer."""
+    """Scripted teacher in the agent format (agent_format/, O1): a plan of the answer key's `oracle_calls`
+    (the exact valid path) with expected observations, one <tool_call> TEXT block per step (exercises the
+    parser), a check after every result — a scripted rejection or transient error gets a `failure`
+    deviation and a revision that restates the remaining steps — then a grounded final answer.
+    A smoke instrument, not training data: it plans the scripted failing calls too, since it cannot know
+    them in advance. broken=True answers without tools and invents an employee (must score 0)."""
     crit = task.get("evaluation_criteria") or {}
     m = TRAIN_RE.search(task.get("ticket") or "")
     train_number = m.group(0) if m else ""
-    plan = [(c["name"], c["arguments"]) for c in (key.get("oracle_calls") or [])]
+    path = [(c["name"], c["arguments"]) for c in (key.get("oracle_calls") or [])]
     comm = crit.get("communicate_info") or []
     state = {"i": 0}
 
+    def tool_block(name, args):
+        return f"<tool_call>\n{json.dumps({'name': name, 'arguments': args}, ensure_ascii=False)}\n</tool_call>"
+
     def call(messages, tools):
         if broken:
-            return (f"<plan>I will answer this directly.</plan>\n"
-                    f"Max Muster (MA-99999) is recorded as responsible. {' '.join(comm)}", [], "stop")
+            return (f"Max Muster (MA-99999) is recorded as responsible. {' '.join(comm)}", [], "stop")
         i = state["i"]
-        if i < len(plan):
+        if i == 0:
+            head = "<plan>\n" + "\n".join(_oracle_step(n + 1, *c) for n, c in enumerate(path)) + "\n</plan>\n"
+        else:  # check the step executed in the previous turn (its result is the last message)
+            last = (messages[-1].get("content") or "") if messages and messages[-1].get("role") == "tool" else ""
+            if last.lstrip().startswith('{"error"'):
+                reason = json.loads(last).get("error", "error")[:160]
+                head = f'<check step="{i}">deviation: failure – {reason}</check>\n'
+                if i < len(path):
+                    head += (f'<revise from="{i + 1}">\n' + "\n".join(
+                        _oracle_step(n + 1, *path[n]) for n in range(i, len(path))) + "\n</revise>\n")
+            else:
+                head = f'<check step="{i}">ok</check>\n'
+        if i < len(path):
             state["i"] += 1
-            name, args = plan[i]
-            return (f"<plan>Step {i + 1}: call {name}.</plan>\n"
-                    f"<tool_call>\n{json.dumps({'name': name, 'arguments': args}, ensure_ascii=False)}\n</tool_call>",
-                    [], "stop")
+            return head + tool_block(*path[i]), [], "stop"
         facts = " ".join(str(c) for c in comm) or "Task done."
-        return (f"Result: {facts} (details in the tool outputs for {train_number}.)", [], "stop")
+        return head + f"Result: {facts} (details in the tool outputs for {train_number}.)", [], "stop"
 
     return call
 
@@ -469,10 +491,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
         env.run_env_function_calls([EnvFunctionCall.model_validate(a) for a in inits])
     tools = openai_tools(env)
     if resume_messages is None:
-        tools_block = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
-        sys_prompt = (SYSTEM_TEMPLATE_NATIVE if native else SYSTEM_TEMPLATE).format(
-            policy=env.get_policy(), tools_block=tools_block)
-        messages = [{"role": "system", "content": sys_prompt},
+        messages = [{"role": "system", "content": system_prompt(env, native)},
                     {"role": "user", "content": task["ticket"]}]
     else:
         messages = [dict(m) for m in resume_messages]  # continue from the verified prefix
@@ -840,7 +859,7 @@ def main():
             ap.error("--backend anthropic needs --model (e.g. claude-sonnet-5-5)")
         if not os.environ.get("ANTHROPIC_API_KEY"):
             ap.error("--backend anthropic: ANTHROPIC_API_KEY is not set")
-        args.native_tools = True   # the API path IS the native protocol (tools parameter, SYSTEM_TEMPLATE_NATIVE)
+        args.native_tools = True   # the API path IS the native protocol (tools parameter, native prompt)
     elif args.effort and args.backend != "anthropic":
         ap.error("--effort only applies to --backend anthropic")
 

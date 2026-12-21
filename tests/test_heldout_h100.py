@@ -267,12 +267,15 @@ def test_prompt_mode_payload_unchanged_but_reasoning_field_is_kept(reply_server,
     assert second == "<think>\ninline\n</think>\n\nAntwort"                    # nie doppelt einwickeln
 
 
-def test_native_system_prompt_and_markup_detector():
+def test_native_system_prompt_and_markup_detector(data_dir):
     pytest.importorskip("tau2")
     import sdg_pipeline.db_bahn.rollout as ro
-    nat = ro.SYSTEM_TEMPLATE_NATIVE
-    assert nat.startswith("{policy}\n\n## Way of working") and "<tool_call>" not in nat and "{tools_block}" not in nat
-    assert nat.endswith(ro.SYSTEM_TEMPLATE[ro.SYSTEM_TEMPLATE.index("- After every tool result"):])
+    from agent_format.prompt import FORMAT_BLOCK
+    env = ro.get_environment(solo_mode=True)
+    nat, txt = ro.system_prompt(env, native=True), ro.system_prompt(env, native=False)
+    assert nat.startswith(env.get_policy().strip()) and "<tool_call>" not in nat and "<tools>" not in nat
+    assert "<tools>" in txt and "<tool_call>" in txt
+    assert nat.endswith(FORMAT_BLOCK) and txt.endswith(FORMAT_BLOCK)
     for leak in ("<|tool_call>call:f{a:1}<tool_call|>",                       # Gemma 4
                  '<atem:function_calls>\n<atem:invoke name="f">',               # Muse (ATEM)
                  'to=functions.f <|constrain|>json{"a": 1}',                   # gpt-oss (Harmony)

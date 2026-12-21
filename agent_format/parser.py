@@ -1,0 +1,272 @@
+"""
+agent_format/parser.py
+======================
+Turns a trajectory (the messages of one episode) into a structured trace of the target behavior
+(Methodology §3.2): the plan and every revision of it (with expected observations), each action with the
+plan step it executes, each check verdict, and the final answer. This trace is what the verifier (WP3) and
+the metrics (WP4) score — the behavior is measured from the agent's explicit output, not inferred.
+
+Two kinds of findings are kept apart:
+  - FORMAT ERRORS (`trace.format_errors`): the output breaks the syntax of agent_format/spec.py — no plan
+    before the first action, a step without expectation, a missing/extra/duplicate check, an unknown
+    deviation kind, a malformed or unclosed tag. `trace.format_valid` is False if there is any; per O3 the
+    check score of such an episode is 0. Base-model format failures are a finding, not something to fix
+    per condition (O1).
+  - BEHAVIOR FLAGS (`trace.behavior_flags`): well-formed output that departs from the target behavior —
+    acting on after a deviation without a revision, a revision without a deviation, an action beyond the plan, a final answer
+    while plan steps are left. They are scored by WP3/WP4, not by format validity.
+
+Step semantics (docs/agent-format.md): tool calls execute the steps of the currently valid plan in order;
+a turn with several calls executes consecutive steps; the next assistant turn must check exactly the steps
+executed in the previous turn. `<revise from="k">` replaces steps k.. of the current plan; if k is not
+after the next pending step, execution continues at step k (a retry or a re-plan of executed steps).
+
+Input: OpenAI-style messages as stored by sdg_pipeline/db_bahn/rollout.py — assistant `content` (reasoning
+inline as <think>…</think>, tool-call markup already parsed out) and `tool_calls`, followed by `tool`
+messages. Tags inside reasoning are ignored. Stdlib only.
+
+    from agent_format.parser import parse_trace
+    trace = parse_trace(record["messages"])
+    trace.format_valid, trace.format_errors, trace.checks, trace.to_dict()
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+
+from agent_format.spec import (
+    CHECK_DEV_BARE_RE, CHECK_DEV_RE, CHECK_OK_RE, CHECK_RE, PLAN_RE, REVISE_RE, STEP_NO_EXPECT_RE, STEP_RE,
+    TAG_CLOSE_RE, TAG_OPEN_RE, answer_text, normalize_kind, strip_think)
+
+
+@dataclass
+class Step:
+    number: int
+    action: str
+    expect: str
+
+
+@dataclass
+class PlanVersion:
+    """The full plan valid after `turn` (version 0 = the initial plan; later ones after a revision)."""
+    turn: int
+    from_step: int          # 1 for the initial plan, k for <revise from="k">
+    steps: list[Step]
+
+
+@dataclass
+class Action:
+    turn: int
+    step: int | None        # the plan step this call executes (None: no plan yet)
+    tool: str
+    arguments: dict
+    observation: str
+    error: bool             # the tool returned an error/rejection (a visible failure)
+
+
+@dataclass
+class Check:
+    turn: int
+    step: int
+    verdict: str            # "ok" | "deviation" | "malformed"
+    kind: str | None        # one of DEVIATION_KINDS for a deviation
+    reason: str
+
+
+@dataclass
+class Finding:
+    code: str
+    turn: int
+    detail: str = ""
+
+
+@dataclass
+class Trace:
+    plan_versions: list[PlanVersion] = field(default_factory=list)
+    actions: list[Action] = field(default_factory=list)
+    checks: list[Check] = field(default_factory=list)
+    final_answer: str = ""
+    format_errors: list[Finding] = field(default_factory=list)
+    behavior_flags: list[Finding] = field(default_factory=list)
+
+    @property
+    def format_valid(self) -> bool:
+        return not self.format_errors
+
+    @property
+    def plan(self) -> list[Step]:
+        """The plan valid at the end of the episode."""
+        return self.plan_versions[-1].steps if self.plan_versions else []
+
+    @property
+    def revisions(self) -> list[PlanVersion]:
+        return self.plan_versions[1:]
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["format_valid"] = self.format_valid
+        return d
+
+
+def _parse_steps(body: str, first: int, turn: int, where: str, errors: list[Finding]) -> list[Step]:
+    steps: list[Step] = []
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        m = STEP_RE.match(line)
+        if m:
+            steps.append(Step(int(m.group(1)), m.group(2).strip(), m.group(3).strip()))
+        elif STEP_NO_EXPECT_RE.match(line):
+            errors.append(Finding("step_without_expect", turn, f"{where}: {line.strip()[:120]}"))
+            steps.append(Step(int(STEP_NO_EXPECT_RE.match(line).group(1)), line.strip(), ""))
+        else:
+            errors.append(Finding("unparsed_step_line", turn, f"{where}: {line.strip()[:120]}"))
+    if not steps:
+        errors.append(Finding("empty_plan", turn, where))
+    numbers = [s.number for s in steps]
+    if numbers != list(range(first, first + len(steps))):
+        errors.append(Finding("step_numbering", turn, f"{where}: expected {first}.. got {numbers}"))
+    return steps
+
+
+def _check_tag_balance(visible: str, turn: int, errors: list[Finding]) -> None:
+    opens = [m.group(1) for m in TAG_OPEN_RE.finditer(visible)]
+    closes = [m.group(1) for m in TAG_CLOSE_RE.finditer(visible)]
+    for tag in ("plan", "check", "revise"):
+        if opens.count(tag) != closes.count(tag):
+            errors.append(Finding("unclosed_tag", turn, f"<{tag}>: {opens.count(tag)} open, "
+                                                        f"{closes.count(tag)} close"))
+
+
+def _parse_check_body(body: str) -> tuple[str, str | None, str, str | None]:
+    """-> (verdict, kind, reason, error_code)"""
+    body = " ".join(body.split())
+    if CHECK_OK_RE.match(body):
+        return "ok", None, "", None
+    m = CHECK_DEV_RE.match(body)
+    if m:
+        kind = normalize_kind(m.group(1))
+        if kind is None:
+            return "deviation", None, m.group(2).strip(), "unknown_kind"
+        return "deviation", kind, m.group(2).strip(), None
+    if CHECK_DEV_BARE_RE.match(body):
+        return "deviation", None, body, "malformed_check"
+    return "malformed", None, body, "malformed_check"
+
+
+def parse_trace(messages: list[dict]) -> Trace:
+    tr = Trace()
+    errors, flags = tr.format_errors, tr.behavior_flags
+    obs_by_id = {m.get("tool_call_id"): m.get("content") or "" for m in messages if m.get("role") == "tool"}
+    plan: list[Step] = []
+    next_step = 1               # the plan step the next tool call executes
+    pending: list[int] = []     # steps executed in the previous assistant turn, awaiting their checks
+    acted = False               # a tool call has happened
+    turn = -1
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        turn += 1
+        visible = strip_think(m.get("content"))
+        calls = m.get("tool_calls") or []
+        _check_tag_balance(visible, turn, errors)
+
+        # 1. plan (only one, before the first action)
+        plans = PLAN_RE.findall(visible)
+        if len(plans) > 1:
+            errors.append(Finding("duplicate_plan", turn))
+        if plans:
+            if acted or tr.plan_versions:
+                errors.append(Finding("plan_after_action" if acted else "duplicate_plan", turn))
+            else:
+                plan = _parse_steps(plans[0], 1, turn, "plan", errors)
+                tr.plan_versions.append(PlanVersion(turn, 1, list(plan)))
+        if calls and not tr.plan_versions:
+            errors.append(Finding("missing_plan", turn))
+
+        # 2. checks: exactly the steps executed in the previous turn, once each
+        seen: set[int] = set()
+        turn_has_deviation = False
+        for step_s, body in CHECK_RE.findall(visible):
+            step = int(step_s)
+            verdict, kind, reason, err = _parse_check_body(body)
+            tr.checks.append(Check(turn, step, verdict, kind, reason))
+            if err:
+                errors.append(Finding(err, turn, f"step {step}: {body.strip()[:120]}"))
+            if verdict == "deviation":
+                turn_has_deviation = True
+            if step in seen:
+                errors.append(Finding("duplicate_check", turn, f"step {step}"))
+            elif step not in pending:
+                errors.append(Finding("check_wrong_step", turn, f"step {step}, pending {pending}"))
+            seen.add(step)
+        for step in pending:
+            if step not in seen:
+                errors.append(Finding("missing_check", turn, f"step {step}"))
+
+        # 3. revision of the remaining plan
+        revisions = REVISE_RE.findall(visible)
+        if len(revisions) > 1:
+            errors.append(Finding("duplicate_revise", turn))
+        if revisions:
+            k = int(revisions[0][0])
+            if not tr.plan_versions:
+                errors.append(Finding("revise_without_plan", turn))
+            elif not 1 <= k <= len(plan) + 1:
+                errors.append(Finding("revise_out_of_range", turn, f"from={k}, plan has {len(plan)} steps"))
+            else:
+                new = _parse_steps(revisions[0][1], k, turn, f"revise from {k}", errors)
+                plan = plan[:k - 1] + new
+                tr.plan_versions.append(PlanVersion(turn, k, list(plan)))
+                next_step = min(next_step, k)
+            if not turn_has_deviation:
+                flags.append(Finding("revise_without_deviation", turn))
+        elif turn_has_deviation and calls:
+            # acting on after a deviation without revising; a deviation followed by the final answer is
+            # a legitimate stop (e.g. "train not found" -> report and change nothing)
+            flags.append(Finding("deviation_without_revise", turn))
+
+        # 4. actions execute the next steps of the current plan, in order
+        pending = []
+        for tc in calls:
+            fn = tc.get("function") or {}
+            raw = fn.get("arguments")
+            try:
+                args = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+            except (json.JSONDecodeError, TypeError):
+                args = {}
+            obs = obs_by_id.get(tc.get("id"), "")
+            step = next_step if tr.plan_versions else None
+            if step is not None:
+                if step > len(plan):
+                    flags.append(Finding("unplanned_action", turn, f"step {step} beyond plan ({len(plan)})"))
+                pending.append(step)
+                next_step += 1
+            tr.actions.append(Action(turn, step, fn.get("name", ""), args if isinstance(args, dict) else {},
+                                     obs, obs.lstrip().startswith('{"error"')))
+            acted = True
+
+        if not calls:   # the final turn of an episode (or a turn that ends it)
+            tr.final_answer = answer_text(visible)
+            if tr.plan_versions and next_step <= len(plan):
+                flags.append(Finding("plan_not_completed", turn, f"steps {next_step}..{len(plan)} not executed"))
+
+    if pending:   # the episode was cut after a tool call (max turns / timeout): unchecked, not a format error
+        flags.append(Finding("ended_without_check", turn, f"steps {pending}"))
+    elif turn >= 0 and not tr.final_answer:
+        flags.append(Finding("no_final_answer", turn))
+    if turn == -1:
+        errors.append(Finding("no_assistant_turn", -1))
+    return tr
+
+
+def format_validity(traces: list[Trace]) -> dict:
+    """Share of format-valid episodes and the frequency of each error code (the WP1 metric)."""
+    from collections import Counter
+    n = len(traces)
+    codes = Counter(e.code for t in traces for e in t.format_errors)
+    eps_with = Counter(c for t in traces for c in {e.code for e in t.format_errors})
+    return {"episodes": n, "format_valid": sum(t.format_valid for t in traces),
+            "format_valid_rate": round(sum(t.format_valid for t in traces) / n, 4) if n else None,
+            "error_counts": dict(codes.most_common()), "episodes_with_error": dict(eps_with.most_common())}

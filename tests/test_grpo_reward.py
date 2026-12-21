@@ -148,3 +148,21 @@ def test_roundtrip_failed_and_accepted_rows(tasks, keys):
             if p := roundtrip_row(r, tasks[r["task_id"]], keys.get(r["task_id"])):
                 problems.append((r["task_id"], r.get("sample_idx"), p))
     assert n_fail >= 50 and not problems, problems[:5]
+
+
+def test_agent_format_survives_the_hermes_seam():
+    """WP1: plan/check/revise live in the assistant content around the <tool_call> tags; the seam must keep
+    them in the rebuilt messages so format_valid means the same in GRPO as in the eval."""
+    from agent_format.parser import parse_trace
+    from evaluation.grpo_reward import hermes_to_messages
+    text = ('<plan>\n1. find_item(name="X") | expect: the item\n2. update_item(id="1") | expect: updated\n</plan>\n'
+            '<tool_call>\n{"name": "find_item", "arguments": {"name": "X"}}\n</tool_call>'
+            'user<tool_response>\n{"id": "1"}\n</tool_response>assistant\n'
+            '<check step="1">ok</check>\n'
+            '<tool_call>\n{"name": "update_item", "arguments": {"id": "1"}}\n</tool_call>'
+            'user<tool_response>\n{"error": "locked"}\n</tool_response>assistant\n'
+            '<check step="2">deviation: failure – the item is locked</check>\nItem X is locked; nothing changed.')
+    tr_ = parse_trace(hermes_to_messages(text))
+    assert tr_.format_valid, tr_.format_errors
+    assert [c.verdict for c in tr_.checks] == ["ok", "deviation"] and tr_.checks[1].kind == "failure"
+    assert "nothing changed" in tr_.final_answer

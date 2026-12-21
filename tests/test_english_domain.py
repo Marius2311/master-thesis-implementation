@@ -70,8 +70,8 @@ def test_tool_schemas_are_english(env, proper_names):
 def test_policy_and_system_prompts_are_english(env, proper_names):
     from sdg_pipeline.db_bahn import rollout
     _assert_english({"policy": env.get_policy(),
-                     "system_template": rollout.SYSTEM_TEMPLATE,
-                     "system_template_native": rollout.SYSTEM_TEMPLATE_NATIVE}, proper_names)
+                     "system_prompt_text": rollout.system_prompt(env, native=False),
+                     "system_prompt_native": rollout.system_prompt(env, native=True)}, proper_names)
 
 
 def test_tool_messages_are_english(dom, env, proper_names):

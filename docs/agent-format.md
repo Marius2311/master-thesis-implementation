@@ -1,0 +1,81 @@
+# Agent format v1 (decision O1)
+
+This document specifies the output format of the target behaviour (Methodology §3.2: plan, act, check, continue or revise). It is the reference for the prompt builder (`agent_format/prompt.py`), the parser (`agent_format/parser.py`) and the verifier, and it is written so that it can move into the Experimental Setup chapter.
+
+## 1. Why a fixed format
+
+The thesis measures *whether* a model checks its steps and *how well* its verdicts match reality. Both need the plan, the expectations and the verdicts as machine-readable text. One format therefore serves every condition (C0–C3, A1–A3), the larger reference models and the public benchmarks (D3): the instructions are byte-identical, only the tool protocol differs with the serving path (§5).
+
+## 2. The format
+
+**Plan.** Before the first tool call, one numbered step per intended tool call, each with the observation expected if the step succeeds:
+
+```
+<plan>
+1. find_item(name="X") | expect: one item with its id
+2. update_item(id from step 1, status="done") | expect: the item with status done
+</plan>
+```
+
+**Act.** Steps run in order, one tool call per step. Several calls in one turn execute consecutive steps.
+
+**Check.** The turn after tool results opens with exactly one verdict per step executed in the previous turn:
+
+```
+<check step="2">ok</check>
+<check step="2">deviation: failure – the update was rejected: item is locked</check>
+```
+
+The kind is mandatory and one of:
+
+| kind | meaning |
+|---|---|
+| `failure` | the tool returned an error or rejected the call |
+| `departure` | the action did not follow the plan |
+| `wrong_state` | the call looked successful, but the result is wrong or contradicts what is known |
+
+The kind is recorded but **not scored**; the check reward uses the binary verdict only (O3).
+
+**Revise.** After a deviation, in the same turn, the affected remaining part of the plan is replaced:
+
+```
+<revise from="3">
+3. unlock_item(id from step 1) | expect: the item unlocked
+4. update_item(id from step 1, status="done") | expect: the item with status done
+</revise>
+```
+
+The revised steps replace step *k* and all later steps; earlier steps stay. *k* may not lie beyond the next pending step. A retry is a `failure` deviation plus a revision from the failed step.
+
+**Answer.** The last turn holds the checks of the last steps and a short final answer without a tool call.
+
+## 3. Validity rules
+
+A trace is *format-valid* when the parser records no format error. The errors are:
+
+| group | codes |
+|---|---|
+| plan | `missing_plan` (a tool call without a plan), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering` |
+| tags | `unclosed_tag` |
+| checks | `malformed_check`, `unknown_kind`, `missing_check`, `check_wrong_step`, `duplicate_check` |
+| revisions | `duplicate_revise`, `revise_without_plan`, `revise_out_of_range` |
+| trace | `no_assistant_turn` |
+
+A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid.
+
+Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `revise_without_deviation`, `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `ended_without_check`, `no_final_answer`.
+
+## 4. How the verifier uses the format
+
+- `format_valid` and `n_format_errors` are reported for every episode (also as GRPO reward keys). Until WP3/WP6 they do **not** gate the score; from then on, O3 sets the reward to 0 for an invalid format.
+- The `communicate` criterion is graded only on the answer text **outside** the format tags. An expectation in a plan is a guess written before the observation and can never pass for a reported fact.
+- Think blocks are stripped before parsing, so tags inside the reasoning do not count.
+
+## 5. Prompt and rendering
+
+`build_system_prompt(policy, tools, tool_mode)` returns: the domain policy (domain rules only; the behaviour rules were removed from `policy.md`), the tool protocol, then the domain-neutral format block with a worked example on placeholder tools. Its hash (`prompt_sha`, prefix `v1-`) is logged with every run.
+
+- `tool_mode="text"`: tool signatures in the prompt and `<tool_call>` JSON blocks in the output (teacher rollouts on vLLM without a tool parser).
+- `tool_mode="native"`: tool signatures travel through the function-calling interface (API models).
+
+**Canonical student rendering.** verl's ToolAgentLoop always passes the tool schemas to the chat template. The student's canonical prompt is therefore the *native* builder prompt with the tools rendered by the chat template. The GRPO pool uses it, and `grpo_preflight.py` refuses to start when the verl prompt and the evaluation prompt differ in any line. SFT conversion and the student evaluation switch to this rendering in WP5/WP7.
