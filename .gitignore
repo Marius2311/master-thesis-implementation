@@ -76,7 +76,10 @@ Thumbs.db
 archive/
 
 # Design docs & decision log (local working notes, not repo content)
-docs/
+docs/*
+# tracked exceptions: the implementation brief (copy of the project doc) and the WP0 glossary
+!docs/implementation-brief.md
+!docs/glossary-de-en.md
 
 # Docker
 docker/*.tar

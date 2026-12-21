@@ -1,0 +1,259 @@
+# Implementation Brief – Aligning `master-thesis-implementation` with the Methodology
+
+**Version:** v1, 21 Dec 2026. **Owner:** Marius. **Single source of truth** for all implementation sessions.
+Copy kept in the repo as `docs/implementation-brief.md`; when the two differ, the project doc wins.
+
+**How to use this brief (for every Claude Code session):**
+1. Read this brief completely, then the status log (§8).
+2. Read `Methodology.tex` (synced repo `master-thesis`). The code must implement that design; this brief translates it into engineering terms.
+3. Read `claude/implementation-methodology-alignment.md` (the review that produced this brief).
+4. Propose a plan for the next open work package (§6) and wait for Marius's OK before changing code.
+5. At the end of a work package: update the status log (§8) here and in `docs/implementation-brief.md`.
+
+---
+
+## 1 The thesis in one page
+
+**Title:** Post-Training Small Language Models for Planning and Self-Reflection in Agentic Tasks.
+
+**Research gap:** No reviewed publication trains an SLM to check every step of an agentic task against its own plan and to revise this plan only when it detects a deviation. It is unknown whether SLMs can learn this and detect deviations reliably, and whether SFT, RL or their combination teaches it best.
+
+**Research questions**
+- **RQ1 (learnability):** Can post-training enable an SLM to check every step against its own plan, detect deviations reliably and revise only when a deviation occurred? The ablations test which component causes the effect.
+- **RQ2 (training variant):** SFT vs. RL vs. SFT→RL under equal conditions.
+- **RQ3 (domain and model size):** Custom domain vs. public benchmarks; post-trained SLMs vs. larger LMs.
+
+**Target behavior (the agent loop, Methodology §3.2)**
+1. **Plan:** an explicit plan before the first action; every step states its *expected observation*.
+2. **Act:** one tool call per step (parallel calls are allowed for independent reads).
+3. **Check:** after every observation, an explicit verdict: no deviation, or deviation.
+4. **Continue or revise:** without a deviation, continue. With a deviation, revise only the affected remaining part of the plan and continue in the same episode.
+
+Deviation kinds: (a) visible failure (error or rejection), (b) departure from the plan, (c) silent wrong state (the step looks successful, but the result is wrong).
+
+**The contribution = the training method (Methodology §3.3), three components**
+1. **Expectation-grounded plans:** every plan step carries an expected observation, so the check becomes a comparison.
+2. **Two-sided check signal:** every check verdict is trained and rewarded. A correct check flags a real deviation *and* confirms a correct step. Labels come from injected deviations at known steps and their unmanipulated twins, so no judge is needed for training.
+3. **Mixed deviation sources:** injected deviations (labelled, all three kinds) plus deviations the teacher or model causes itself. For the latter, the label is the step at which the trajectory departs from the task's reference solution.
+
+The method is not a new learning algorithm. It changes what the training signal contains, and works with both SFT and RL.
+
+**Conditions (Methodology §3.4).** Stage 1 runs all of them on one primary SLM; stage 2 runs Base plus the best variant on further SLMs.
+
+| ID | Condition | Training signal |
+|---|---|---|
+| C0 | Base (instructed) | none; same prompt and format |
+| C1 | SFT-only | verified demonstrations (outcome **and** all checks correct), incl. recovery traces |
+| C2 | RL-only (from base) | reward = outcome + check correctness |
+| C3 | SFT→RL | C1 checkpoint, then C2's RL |
+| A1 | Ablation: outcome-only | as C3, but SFT filtered by outcome only and RL reward = outcome only |
+| A2 | Ablation: injected deviations only | as C3, but deviations the model or teacher caused itself are excluded from the check signal |
+| A3 | Ablation: without general tool-use data | as C3, but without the ToolACE/AReaL legs; tests whether that data preserves general skills (public benchmarks) |
+
+Expectation-grounded plans are **not** ablated: every condition uses the same output format.
+
+**Larger reference models:** evaluated only, never trained, in the same harness with the same prompt.
+
+**Equal conditions:**
+- same task pool, harness, prompt, tools and decoding for every condition;
+- any general tool-use data is mixed in identically for every variant;
+- **not** equal compute: each variant trains until its dev performance plateaus, within a fixed cap, and GPU hours are logged per run;
+- ablations get the same budget as C3.
+
+**Splits:**
+- train / **dev** / test per template;
+- *every* selection decision (data caps, hyperparameters, checkpoints, GRPO validation) uses **dev**;
+- **test** is used once, for the final evaluation;
+- at least one domain is unseen in training (τ²-bench telecom and/or banking).
+
+**Measures (Methodology §3.6, Table 3.1)**
+- **Outcome:** task success, reliability (pass^k), efficiency (steps, tokens).
+- **Planning:** plan quality (isolated planning test against the reference solution, or a validated judge), plan adherence (relative to the currently valid plan), revision quality (the revised plan, judged from the deviation state; only the affected part changed).
+- **Self-reflection:** detection rate and latency, false-alarm rate, revision success, over-correction (paired twins).
+- **Failure attribution** of every failed episode, as the first break in the loop:
+  - a faulty plan followed faithfully;
+  - a missed deviation;
+  - a failed revision;
+  - an unnecessary revision.
+- **Statistics:** K runs per task, means with confidence intervals, paired per-task tests, interval estimates across seeds. Report per domain and per deviation kind.
+
+**Language:** the custom domain **must be English**, to avoid a language confound with the English public benchmarks.
+
+---
+
+## 2 Current repo state (commit `ce44439`, 21 Dec 2026) – what to keep
+
+| Component | Files | Verdict |
+|---|---|---|
+| Deterministic DB-Bahn world (frozen GTFS snapshot, committed) | `sdg_pipeline/db_bahn/seed_worldstate.py`, `tau2_domain/` | **keep**, translate |
+| 13 tools, 5 injection functions, 3 env assertions | `tau2_domain/tools.py` | **keep**, translate, add silent injections |
+| 48 task templates with answer keys (`oracle_calls`, `expected_tools`, `fault`) | `gen_templates_*.py`, `gen_tasks.py`, `gen_tasks_lib.py` | **keep**, translate, add twins, labels and a dev split |
+| Teacher rollout harness (vLLM / API backends, native or prompt-and-parse tools, recovery harvest B2, branch-on-failure) | `rollout.py` | **keep**, new prompt and format |
+| Deterministic outcome verifier (DB hash, asserts, communicate, grounding, refusal) | `evaluation/trajectory_reward.py` | **keep**, extend with check scoring |
+| SFT: LoRA, assistant-only mask, multi-turn collator | `training_pipeline/train_traj.py`, `collator_multiturn.py` | **keep** |
+| GRPO on verl (tool agent loop, task pool, ledger sampling, metrics, preflight) | `training_pipeline/grpo_*.py`, `config/grpo_db_bahn.yaml` | **keep**, new reward, RL-only pool, condition configs |
+| Evaluation: K=8 held-out, pass^k, paired class compare, BFCL v4 and τ²-bench harnesses, open/API model runs | `evaluation/`, `ops/eval_*.sh`, `ops/h100_open_models.sh` | **keep**, retarget to dev/test, add new metrics |
+| SFT mix with ToolACE and AReaL legs, per-template caps from base eval | `data_pipeline/build_sft_mix.py`, `derive_db_caps.py` | **rework**: caps from **dev**; the legs are used identically for all conditions (or dropped, see O9) |
+| Confidence-weighted GRPO loss and its diagnosis | `grpo_conf_loss.py`, `evaluation/conf_diagnosis.py` | **remove** (not part of the research gap) |
+| Reproducibility: seeds, frozen venvs, preflight gates, CI (CPU) | `requirements/`, `tests/`, `.github/workflows/` | **keep** |
+
+`data/` is gitignored. Cloud Claude sessions have no GPU and no data. Everything GPU-bound or data-bound is run by Marius.
+
+**Hardware (changed 21 Dec 2026): the dedicated GB10 server is no longer available.**
+- **Smoke tests:** Marius submits individual scripts to a **cloud GPU cluster**. The GPU type can vary (possibly GB10, possibly another), so jobs must be self-contained.
+- **Full training and final evaluation:** a dedicated **NVIDIA H100** (sm_90), later.
+- **Consequences for the code:**
+  1. The GB10/sm_121 workarounds in the README and in `config/` and `ops/` (FlashInfer sampler off, SDPA instead of FA2, no `remove_padding` → micro-batch 1, sharded merges, the one-model-at-a-time limit, `--gdn-prefill-backend triton`) become a **hardware profile** (`gb10`, `h100`, `generic`) selected per run, instead of hard-coded defaults. H100 can use FA2, `remove_padding` and larger micro-batches; verify each switch with a smoke test.
+  2. Every smoke test is a **single self-contained script** with explicit inputs, outputs, the environment it needs (container image or lock file) and a short result file to report back. It must not rely on docker-compose services or on a long-lived local vLLM server. If a served model is needed, the script starts and stops it.
+  3. `data/` must be reachable from both the cluster and the H100. Scripts take data paths as arguments and download or build what they need; the committed GTFS snapshot keeps world generation reproducible everywhere.
+  4. **Comparability:** all conditions and ablations of the final comparison are trained and evaluated on the **same hardware (the H100)** with the same profile. Smoke-test numbers from the cluster are for debugging only and are never reported as results. GPU hours are logged together with the GPU type.
+
+---
+
+## 3 Gaps to close (from the alignment review)
+
+- **G1:** No explicit plan and no check format. Plans live in free-form `<think>`; `<plan>` exists only in tests and the oracle.
+- **G2:** The training signal is outcome-only (verifier-filtered SFT, binary GRPO reward).
+- **G3:** No twin tasks, so false alarms and over-correction cannot be measured.
+- **G4:** No step labels for deviations; silent deviations are under-represented; runtime faults are scripted and loud.
+- **G5:** Metrics are misnamed or trivial (`n_plan_turns` = tool-call turns, `replan_occurred` ≈ always). No detection, false-alarm, latency, plan-quality, adherence or revision-quality metrics.
+- **G6:** No RL-only condition, no ablations, and the general-data legs are SFT-only, which breaks equal conditions.
+- **G7:** Test-set leakage. The held-out set drives SFT caps, SFT epoch choice, and GRPO validation and checkpoint choice.
+- **G8:** The domain is German.
+- **G9:** Only one model (Qwen3-4B).
+- **G10:** Leftovers: the confidence loss, stale docstrings, the README badge pointing to another repo (JanneckGit/…).
+
+---
+
+## 4 Decisions taken
+
+- **D1:** The custom domain is fully English: tool and argument names, output fields, messages, policy, system prompt, tickets, answer strings, verifier patterns. Proper names (stations, train numbers) stay as they are.
+- **D2:** The harness and test-time-compute settings stay fixed, taken from the literature, and identical for all conditions.
+- **D3:** The output format is identical for all conditions, including C0, A1 and the reference models.
+- **D4:** Introduce a **dev** split. The held-out **test** split is never used for any decision.
+- **D5:** A1 keeps the format and data pool; only filtering and reward change. A2 keeps everything except the self-caused deviations in the check signal.
+- **D6:** Equal conditions ≠ equal compute. Each variant trains to a dev plateau within a cap; GPU hours are logged.
+- **D7:** Labels for self-caused deviations come from the first departure from the reference solution (`oracle_calls` replay). Because several valid paths can exist, a validated LLM judge confirms these labels for evaluation. Training labels use the replay rule only.
+- **D8:** Remove the confidence-weighted loss.
+- **D9:** The code may be restructured freely; it is a first draft.
+
+## 5 Open decisions (proposed defaults – Marius confirms; a session may proceed with the default only if this list marks it ✅)
+
+| ID | Question | Proposed default | Status |
+|---|---|---|---|
+| O1 | Output format | Visible tags outside `<think>`: `<plan>` with numbered steps, each `step | expect: …`; after every observation `<check step="k">ok</check>` or `<check step="k">deviation: <kind> – <reason></check>`; on a deviation `<revise from="k">…</revise>` holding the new remaining steps with expectations. **Fallback:** JSON objects. Base-model format failures are reported as a finding, not "fixed" by changing the format per condition | ✅ |
+| O2 | Silent deviation types | (i) a read tool returns a plausible but wrong value that contradicts information the agent already has (ticket or earlier observation); (ii) a write succeeds but echoes a different entity or field; (iii) a search returns a misleading or truncated result. **Rule:** every injected deviation must be detectable from information available to the agent | ✅ |
+| O3 | Check-reward formula | r = 0.5·outcome + 0.5·check score; check score = balanced accuracy over labelled steps (misses and false alarms weighted equally); 0 if the format is invalid. **Fallback** if detection stays weak: weight misses higher than false alarms (decided on dev only) | ✅ |
+| O4 | Models | primary SLM Qwen3-4B; further SLMs: one other family ≤7B plus one other size; reference: 1–2 large open models plus 1 API frontier model. **Candidate:** Qwen3.5-4B, but only after a GPU smoke test of SFT and GRPO on the GB10 — the existing config deliberately avoided it (multimodal hybrid, linear-attention rollout-kernel risk on sm_121) | ✅ |
+| O5 | Public benchmarks | τ²-bench (airline and retail; telecom or banking unseen) + BFCL v4 multi-turn | ✅ |
+| O6 | Teacher | Qwen3.6-35B-A3B; re-run the bake-off on English tasks with the new format | ✅ |
+| O7 | LLM judge | a large open model; validated on ≥100 manually labelled items; report agreement | ✅ |
+| O8 | Twin coverage | every faulty dev and test task gets a twin; in training, **≥50%, target 75%** of faulty tasks get a twin. Rationale: twins are the contrastive signal (same context, with and without the deviation) for the false-alarm side of the check signal | ✅ |
+| O9 | General data legs (ToolACE, AReaL) | used identically in all conditions **and** tested by ablation A3 (C3 without them); judged on public benchmarks for preservation of general skills | ✅ |
+| O10 | Compute caps and K | **K=4** runs per task for now (time budget); if time remains, extend **all** conditions uniformly to K=6 or 8. Each variant trains to a dev plateau; caps are set after the first smoke tests; GPU hours are logged | ✅ |
+
+---
+
+## 6 Work packages
+
+Rules for all work packages:
+- branch `wp<n>-<slug>` off `thesis-alignment`, one PR each;
+- CPU tests green before the PR (`bash ops/run_tests.sh` or the CI);
+- every PR description lists the **GPU smoke test** Marius has to run, as a self-contained script for the cloud cluster.
+
+**WP0 – Repo setup and English translation (G8, G10)**
+- Add `CLAUDE.md` (draft in the project doc `claude/CLAUDE-implementation.md`) and `docs/implementation-brief.md`. Create the `thesis-alignment` branch.
+- Translate the domain: tools, fields, messages, error and rejection texts (incl. the temporary-error marker), policy, system prompt, all 48 templates, `communicate_info` strings, verifier regexes (e.g. "+N Min"), `build_sft_mix.py` markers.
+- Fix the README badge and remove stale docstrings.
+- Introduce hardware profiles (`gb10`, `h100`, `generic`) for the load-bearing serving and training flags; the default is `generic`.
+- *Acceptance:* `gen_tasks.py` regenerates byte-identical **structure** (same counts per template and split); all tests pass; a grep for German UI strings in the domain finds none (proper names excepted).
+- *GPU smoke:* 20 tasks rolled out with the teacher; yield is reported.
+
+**WP1 – Output format and prompt (G1; O1)**
+- One prompt builder for every condition and model, with the format from O1.
+- A parser that turns a trajectory into a structured trace: plan steps with expectations, per-step check verdicts, revisions.
+- Keep the plan, checks and revisions in context; strip `<think>` as today.
+- *Acceptance:* parser unit tests on hand-written traces (incl. malformed ones); a format-validity metric.
+- *GPU smoke:* teacher and base Qwen3-4B on 30 dev tasks; format validity is reported.
+
+**WP2 – Task generator: twins, labels, silent deviations, dev split (G3, G4, G7; O2, O8)**
+- Make every injection switchable on the same entity, so one call yields the faulty task **and** its twin (separate answer keys).
+- Add silent-deviation injections (O2) in `tools.py` with ground truth.
+- Store per task: `deviation_kind`, the trigger (tool and call index), and the expected detection step, or the rule for computing it from a replay.
+- Splits: train / dev / test (per template, disjoint, with a hard check), and the RL pool drawn from train.
+- *Acceptance:* tests show each twin pair differs only in the injection; every labelled deviation is detectable from the agent's information (an automated check where possible); split disjointness holds.
+- *GPU smoke:* none (CPU only).
+
+**WP3 – Verifier: check scoring and self-caused labels (G2, G4; D7)**
+- Extend `trajectory_reward.py`. Keep the outcome components and add per-step check scoring against the labels: TP, FN, FP, TN, latency.
+- Add the rule that labels self-caused departures by replaying against `oracle_calls`.
+- Separate `outcome_score` from `check_score`. Rename or remove the misleading aux metrics (`n_plan_turns`, `replan_occurred`).
+- *Acceptance:* a scenario test suite extended with check cases (miss, false alarm, late detection, correct revision, unnecessary revision); `verifier_error` semantics kept.
+- *GPU smoke:* none.
+
+**WP4 – Metrics, dedicated tests and judge interface (G5)**
+- New module `evaluation/metrics/`:
+  - detection, false alarms, latency;
+  - revision success, revision quality;
+  - over-correction from paired twins;
+  - plan quality (isolated planning test: plan-only generation compared with `oracle_calls`, judge as fallback);
+  - plan adherence;
+  - failure attribution;
+  - pass^k, efficiency.
+- A judge interface (model-agnostic) plus a validation script that compares against manual labels.
+- Reports per domain, deviation kind and template class; paired comparison with CIs (extend `k8_class_compare.py`).
+- *Acceptance:* unit tests on synthetic traces; one end-to-end report on fixture data.
+- *GPU smoke:* the isolated planning test and the metrics on 50 dev tasks for base Qwen3-4B.
+
+**WP5 – Training data (G2; components 1–3)**
+- Regenerate teacher traces on English train tasks in the new format.
+- Filters:
+  - **C1/C3:** outcome correct **and** all checks correct;
+  - **A1:** outcome only;
+  - **A2:** like C1, but self-caused-deviation traces removed from the check signal.
+  - **A3:** like C1, but without the ToolACE/AReaL legs.
+- Keep the recovery harvest (B2) as a source of self-caused deviations, now with labels.
+- Per-template caps derived from the **dev** eval.
+- *Acceptance:* a manifest per data variant (counts by deviation kind and source, twin share); a deterministic rebuild.
+- *GPU smoke:* full teacher rollout run (Marius).
+
+**WP6 – Training: conditions, reward, ablations (G2, G6, G7; O3, O10)**
+- GRPO reward = O3 for C2, C3 and A2; outcome only for A1.
+- RL-only (C2) gets its own task pool, built from the base model's dev results.
+- One config per condition (C1, C2, C3, A1, A2, A3).
+- Validation and checkpoint selection on **dev**; a dev-plateau early stop with a cap; GPU hours logged to MLflow.
+- Remove the confidence loss.
+- *Acceptance:* config and preflight tests; a reward unit test on fixture episodes.
+- *GPU smoke:* 10-step GRPO smoke per config.
+
+**WP7 – Evaluation runners and models (G9; O4, O5)**
+- One entry point per condition × model × corpus (custom test, τ²-bench incl. the unseen domain, BFCL).
+- Reference models run with the same prompt.
+- Stage-2 scripts for further SLMs.
+- *Acceptance:* dry-run manifests; the test split is touched only by the final-eval entry point, guarded by an explicit flag.
+- *GPU smoke:* one model × one corpus end to end.
+
+**WP8 – Cleanup (continuous)**
+- Dead code, stale docs, legacy German-specific logic. Update the README to reflect the new design.
+
+**Dependencies:** WP0 → WP1, WP2 → WP3 → WP4, WP5 → WP6 → WP7.
+
+---
+
+## 7 Working rules
+
+- **Science before convenience:** never use the test split for a decision; same prompt and format for every condition; log every run (seed, model revision, config hash, GPU hours).
+- **Determinism:** keep the sha256-seeded RNG design; regenerations must be reproducible.
+- **Small PRs, tests first** for verifier and metric logic, which are the measurement instruments of the thesis.
+- **Ask Marius** before anything that changes the research design (see Methodology.tex). If the design seems wrong, raise it instead of silently deviating.
+- **Hand-off:** each PR lists the GPU commands to run and the numbers to report back.
+
+---
+
+## 8 Status log
+
+| Date | WP | PR or branch | Result | GPU smoke result | Next |
+|---|---|---|---|---|---|
+| 2026-12-21 | – | – | Brief v1 written; open decisions O1–O10 pending | – | Marius confirms O1–O10; start WP0 |
+| 2026-12-21 | – | – | O1–O10 confirmed (✅); ablation A3 added; K=4 to start | – | Push Methodology v7 and bib, sync, then start WP0 |
+| 2026-12-21 | – | – | Hardware change: no dedicated GB10; smoke tests on the cloud GPU cluster (self-contained scripts), final runs on an H100; hardware profiles added to WP0 | – | – |
