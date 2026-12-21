@@ -42,6 +42,9 @@ ConnectionPair = namedtuple("ConnectionPair", "key feeder conn station_id arr de
 VehPair = namedtuple("VehPair", "key vehicle_id trip_a trip_b")           # shared vehicle
 NameGroup = namedtuple("NameGroup", "key name emp_ids target_emp_id target_base")  # ambiguous name
 MixPair = namedtuple("MixPair", "key same trip_a trip_b vid_a vid_b")     # same/different vehicle
+TripPair = namedtuple("TripPair", "key trip_a trip_b")
+DepotPair = namedtuple("DepotPair", "key a b")
+Rescue = namedtuple("Rescue", "key feeder station destination")           # feeder -> trains starting at station
 
 # legacy direction tokens of StationGroup keys ("von"/"nach") -> the English search argument
 _DIRECTIONS = (("von", "origin", "origin_station"), ("nach", "destination", "dest_station"))
@@ -240,7 +243,55 @@ class Gen:
                             rep[vids[i]], rep[vids[i + 1]], vids[i], vids[i + 1])
                     for i in range(0, len(vids) - 1, 2)]
             return same + diff[:len(same)]
+        # ------------------------------ WP2 pools (long templates) -------------------------
+        if kind == "trip_pairs":
+            trips = list(self.pool("trips_driver"))
+            order = rng(self.seed, "pool_trip_pairs").sample(range(len(trips)), len(trips))
+            return [TripPair(f"{sid(trips[i].train_number)}+{sid(trips[j].train_number)}", trips[i], trips[j])
+                    for i, j in zip(order, order[1:] + order[:1])]
+        if kind == "lookalike_pairs":
+            # same product, two neighbouring digits swapped, different final stops
+            by = {t.train_number: t for t in self.pool("trips")}
+            out = {}
+            for z, t in sorted(by.items()):
+                p, k = z.split()
+                for a in range(len(k) - 1):
+                    w = f"{p} {k[:a]}{k[a + 1]}{k[a]}{k[a + 2:]}"
+                    if w > z and w in by and self.tools._station_name(by[w].dest_station) != \
+                            self.tools._station_name(t.dest_station):
+                        out[f"{sid(z)}+{sid(w)}"] = TripPair(f"{sid(z)}+{sid(w)}", t, by[w])
+            return [out[k] for k in sorted(out)]
+        if kind == "depot_pairs":
+            depots = sorted({v.home_depot for v in self.master.vehicles.values()})
+            return [DepotPair(f"{sid(a)}+{sid(b)}", a, b) for i, a in enumerate(depots) for b in depots[i + 1:]]
+        if kind == "rescue_triples":
+            return self._rescue_triples()
         raise ValueError(kind)
+
+    def _rescue_triples(self) -> list:
+        """(feeder, transfer station, destination) with at least two trains that start at the station towards
+        the destination after the feeder's planned arrival, the first within an hour."""
+        starts: dict[tuple, list] = {}
+        for t in self.pool("trips"):
+            starts.setdefault((t.origin_station, t.dest_station), []).append(t.dep_time)
+        by_origin: dict[str, list] = {}
+        for (o, d), deps in sorted(starts.items()):
+            by_origin.setdefault(o, []).append((d, sorted(deps)))
+        stops: dict[str, list] = {}
+        for s in self.master.schedule:
+            stops.setdefault(s.trip_id, []).append(s)
+        out = []
+        for f in self.pool("trips"):
+            ss = sorted(stops[f.trip_id], key=lambda s: s.seq)
+            route = {s.station_id for s in ss}
+            for s in ss[1:]:
+                for d, deps in by_origin.get(s.station_id, []):
+                    later = [x for x in deps if x > s.arr]
+                    if d in route or len(later) < 2 or self.tools._hhmm_diff(later[0], s.arr) > 60:
+                        continue
+                    st, de = self.tools._station_name(s.station_id), self.tools._station_name(d)
+                    out.append(Rescue(f"{sid(f.train_number)}+{sid(st)}+{sid(de)}", f, st, de))
+        return out
 
     def _veh_orders(self) -> dict[str, list]:
         m: dict[str, list] = {}
@@ -440,35 +491,3 @@ def _apply(tk: BahnTools, injections: list[dict]) -> BahnTools:
     for c in injections:
         getattr(tk, c["func_name"])(**c["arguments"])
     return tk
-
-
-def _cause_comm(v: dict) -> list[str]:
-    return [v["cause"]] if v["delay_minutes"] > 0 else ["on time"]
-
-
-# ---------------------------------------------------------------------------------------
-# ticket-realism helpers. DEDICATED rng streams ("ticket"/"distraktor") — they never touch a
-# template's own draw stream, so task CONTENT stays byte-stable when a template adds phrasing variants.
-# ---------------------------------------------------------------------------------------
-# Distractor sentences must contain NO entity-pattern tokens (ids, times, train numbers,
-# dates): everything in the ticket lands in the grounding corpus and would weaken the
-# anti-hallucination check.
-DISTRACTORS = [
-    "Unrelated: the coffee machine in the break room is broken again, but we will sort that out internally.",
-    "The rumour mill is reporting all sorts of things about this again, but that does not belong here.",
-    "The handover from the early shift was a bit chaotic today, just so you know.",
-    "Please do not be surprised if the ticket system sent this request twice.",
-]
-
-
-def vary(g: Gen, tname: str, entity: str, variants: list, salt: str = "v"):
-    """Pick one ticket-phrasing variant, seeded on (seed, 'ticket', tname, entity, salt).
-    `tname` is the legacy rng salt of the template; the variant COUNT must stay fixed."""
-    return rng(g.seed, "ticket", tname, str(entity), salt).choice(variants)
-
-
-def maybe_distractor(g: Gen, tname: str, entity: str, p: float = 0.3) -> str:
-    """With prob p, one harmless distractor sentence to append to a ticket (else '')."""
-    r = rng(g.seed, "distraktor", tname, str(entity))
-    roll = r.random()
-    return (" " + r.choice(DISTRACTORS)) if roll < p else ""
