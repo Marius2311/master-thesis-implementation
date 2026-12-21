@@ -71,22 +71,8 @@ _SWAP_TRIES = 12
 # --------------------------------------------------------------------------------------------------
 # replay
 # --------------------------------------------------------------------------------------------------
-def light_copy(master):
-    """A DB copy for replays that duplicates only what tools.py mutates (maintenance orders and delays at
-    row level, the assignment and position lists), sharing the static world (stations, trips, schedule,
-    employees). A full deep copy costs ~0.9 s; this one a few ms. tests/test_deviations.py guards it."""
-    db = master.model_copy()
-    db.maintenance_orders = {k: o.model_copy() for k, o in master.maintenance_orders.items()}
-    db.delays = [d.model_copy() for d in master.delays]
-    db.assignments = list(master.assignments)
-    db.positions = list(master.positions)
-    db._transient = {}
-    db._deviations = []
-    return db
-
-
 def make_env(master, inits: list[dict]) -> BahnTools:
-    tk = BahnTools(light_copy(master))
+    tk = BahnTools(master.replay_copy())
     for a in inits:
         getattr(tk, a["func_name"])(**a["arguments"])
     return tk
@@ -161,7 +147,7 @@ class ValuePools:
     corrupted value is always one that some other entity really has."""
 
     def __init__(self, master, seed: int, n: int = 150):
-        tk = BahnTools(light_copy(master))
+        tk = BahnTools(master.replay_copy())
         self.pools: dict[tuple[str, str], list[str]] = {}
         trains = sorted(t.train_number for t in master.trips.values())
         emps = sorted(master.employees)

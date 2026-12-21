@@ -123,6 +123,21 @@ class BahnDB(DB):
     _deviations: List[dict] = PrivateAttr(default_factory=list)
 
     meta: dict = Field(default_factory=dict)
+
+    def replay_copy(self) -> "BahnDB":
+        """A copy for generation and replay that duplicates only what tools.py mutates — maintenance
+        orders and delays at row level, the assignment and position lists — and shares the static world
+        (stations, lines, trips, vehicles, employees, schedule, shifts). A full deep copy takes ~0.9 s,
+        this one a few ms. Pending injections start empty. Byte-identical pools with either copy are
+        checked by tests/test_wp2_pool.py::test_replay_copy_isolates_every_mutation."""
+        db = self.model_copy()
+        db.maintenance_orders = {k: o.model_copy() for k, o in self.maintenance_orders.items()}
+        db.delays = [d.model_copy() for d in self.delays]
+        db.assignments = list(self.assignments)
+        db.positions = list(self.positions)
+        db._transient = {}
+        db._deviations = []
+        return db
     stations: Dict[str, Station] = Field(default_factory=dict)
     lines: Dict[str, Line] = Field(default_factory=dict)
     trips: Dict[str, Trip] = Field(default_factory=dict)

@@ -80,7 +80,7 @@ class Gen:
 
     def fresh(self) -> BahnTools:
         """Independent DB copy + toolkit (for fact computation / reference replay)."""
-        return BahnTools(self.master.model_copy(deep=True))
+        return BahnTools(self.master.replay_copy())  # copies what tools mutate (data_model.replay_copy)
 
     # eligibility pools (deterministic order)
     def pool(self, kind: str) -> list:

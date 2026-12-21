@@ -173,3 +173,23 @@ def test_candidates_never_corrupt_a_write_echo(master, tasks, wp2):
         if checked >= 20:
             break
     assert checked
+
+
+def test_replay_copy_isolates_every_mutation(master):
+    """replay_copy shares the static world; every mutation the tools and injections can make must stay in
+    the copy and leave the master (and a second copy) untouched."""
+    from sdg_pipeline.db_bahn.tau2_domain.tools import BahnTools
+    before = master.get_hash()
+    a, b = BahnTools(master.replay_copy()), BahnTools(master.replay_copy())
+    trip = sorted(master.trips.values(), key=lambda t: t.trip_id)[0]
+    a.inject_delay(trip.train_number, 45, "signal fault")
+    a.inject_driver_dropout(trip.train_number)
+    a.inject_position_missing(trip.train_number)
+    order = next(o for o in sorted(master.maintenance_orders.values(), key=lambda o: o.order_id)
+                 if o.status != "completed")
+    a.set_maintenance_status(order.order_id, "overdue" if order.status != "overdue" else "planned")
+    a.schedule_maintenance(order.vehicle_id, "inspection", "2026-07-08 08:00")
+    a.inject_transient_fault("get_delay")
+    a.inject_deviation("entity_swap", "get_delay", {}, arg="train_number", value=trip.train_number)
+    assert master.get_hash() == before == b.db.get_hash() != a.db.get_hash()
+    assert not master._transient and not master._deviations and not b.db._deviations

@@ -3,8 +3,8 @@
 # cpu-tests: verifier scenario suite + sampler + backfill in a venv built from requirements/tau2.lock.txt.
 #   The db_bahn fixtures (db.json, tasks.json, answer_keys.json — 35 MB, generated, not in git) are
 #   regenerated from the tracked GTFS snapshot on a cache miss: seed_worldstate takes 0.4 s, gen_tasks
-#   ~40 min on GB10 (it deep-copies the DB per task) — hence the cache keyed on generator + GTFS and the
-#   generous timeout for a first run. The regeneration is byte-reproducible (seed 42, README).
+#   (templates + WP2 deviation labels and twins) well under an hour since it copies only what the tools
+#   mutate (BahnDB.replay_copy) — still cached, keyed on generator + GTFS, with a generous timeout. The regeneration is byte-reproducible (seed 42, README).
 # collator-test: the loss-mask golden test + the GRPO confidence weights, CPU torch + the training image's
 #   transformers pin.
 name: tests
