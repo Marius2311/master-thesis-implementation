@@ -8,7 +8,7 @@ The thesis measures *whether* a model checks its steps and *how well* its verdic
 
 ## 2. The format
 
-**Plan.** Before the first tool call, one numbered step per intended tool call, each with the observation expected if the step succeeds:
+**Plan.** One plan per task, written before the first tool call and in the same message as that call: one numbered step per intended tool call, each with the observation expected if the step succeeds. The plan stays valid for the whole episode; only a detected deviation changes it, through a revision, never through a second plan:
 
 ```
 <plan>
@@ -19,7 +19,18 @@ The thesis measures *whether* a model checks its steps and *how well* its verdic
 
 **Act.** Steps run in order, one tool call per step. Several calls in one turn execute consecutive steps.
 
-**Check.** The turn after tool results opens with exactly one verdict per step executed in the previous turn:
+**"For each" step.** Sometimes the number of calls depends on an earlier result ("update every order you find"). One step then stands for all of these calls and names exactly one tool; its *i*-th call is step *k.i*:
+
+```
+1. list_items(status="open") | expect: the open items
+2. for each item from step 1: update_item(id, status="done") | expect: the item with status done
+```
+
+Calls that are known when planning keep one step each. The parser assigns every call of the named tool to the step until another tool is called or a revision ends it. If the earlier result is empty, the step has no call (behaviour flag `for_each_not_executed` or `plan_not_completed`). Limit: a planned step right after it must use a different tool, otherwise its call is counted as another item.
+
+**Check.** The turn after tool results opens with exactly one verdict per call executed in the previous turn; the calls of a "for each" step are checked one by one (`step="2.1"`, `step="2.2"`). After `ok` the tag holds nothing else.
+
+`ok` means that the expectation is met **and** the rest of the plan can stay as it is. A result that forces a change of the plan is a deviation even if the call succeeded, e.g. a lookup that rules out a later step:
 
 ```
 <check step="2">ok</check>
@@ -45,9 +56,9 @@ The kind is **optional for format validity**: `deviation: <reason>` without a (k
 </revise>
 ```
 
-The revised steps replace step *k* and all later steps; earlier steps stay. *k* may not lie beyond the next pending step. A retry is a `failure` deviation plus a revision from the failed step.
+The revised steps replace step *k* and all later steps; earlier steps stay. *k* may not lie beyond the next pending step. A retry is a `failure` deviation plus a revision from the failed step. Revisions start at whole steps: after a deviation in a "for each" step *k*, the revision starts at *k*+1, ends step *k*, and contains the retry and the items still open.
 
-**Answer.** The last turn holds the checks of the last steps and a short final answer without a tool call.
+**Answer.** The last turn holds the checks of the last steps and a short final answer without a tool call. The answer is plain text outside all tags.
 
 ## 3. Validity rules
 
@@ -55,21 +66,22 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 
 | group | codes |
 |---|---|
-| plan | `missing_plan` (a tool call without a plan), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering` |
+| plan | `missing_plan` (a tool call without a plan), `plan_without_action` (a plan, but no tool call in the whole episode), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering`, `malformed_for_each` (a "for each" step without exactly one tool) |
 | tags | `unclosed_tag` |
 | tool calls | `malformed_tool_call` (a call the model wrote but nobody could parse, so it was never executed) |
 | checks | `malformed_check` (incl. a deviation without a reason), `missing_check`, `check_wrong_step`, `duplicate_check` |
-| revisions | `duplicate_revise`, `revise_without_plan`, `revise_out_of_range` |
+| revisions | `revise_without_deviation` (every check of the turn says `ok`, yet the plan changes: the output contradicts itself), `duplicate_revise`, `malformed_revise` (e.g. `from="2.1"`), `revise_without_plan`, `revise_out_of_range` |
 | trace | `no_assistant_turn` |
 
-A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid.
+A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid. A plan that is never acted on is not: it shows none of the behaviour the format is meant to record.
 
-Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `revise_without_deviation`, `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`.
+Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`.
 
 ## 4. How the verifier uses the format
 
 - `format_valid` and `n_format_errors` are reported for every episode (also as GRPO reward keys). Until WP3/WP6 they do **not** gate the score; from then on, O3 sets the reward to 0 for an invalid format.
 - The `communicate` criterion is graded only on the answer text **outside** the format tags. An expectation in a plan is a guess written before the observation and can never pass for a reported fact.
+- An episode counts as solved only if it **ended with an answer** (component `completed`): its last message is a visible assistant turn without a tool call. Episodes cut off by the context limit, the turn limit, the timeout or the token limit of a turn are never solved, even if the database state is already right.
 - Think blocks are stripped before parsing, so tags inside the reasoning do not count.
 
 ## 5. Prompt and rendering

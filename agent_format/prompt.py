@@ -37,12 +37,17 @@ FORMAT_BLOCK = """## How to work: plan, act, check, revise
 Work through every task in the loop below. Write the tags as VISIBLE output, not inside your reasoning;
 they stay in the conversation.
 
-1. Plan. Before your first tool call, write a plan: one numbered step per tool call you intend to make,
-   each with the observation you expect if the step succeeds.
+1. Plan once. Before your first tool call, write one plan for the whole task: one numbered step per tool
+   call you intend to make, each with the observation you expect if the step succeeds.
    <plan>
    1. <what you do: tool and key arguments> | expect: <what the tool should return>
    2. ...
    </plan>
+   If the number of calls depends on an earlier result, write one step for them that names exactly one tool:
+   2. for each <item> from step 1: <tool(arguments)> | expect: <what each call should return>
+   Calls you already know get a step each. Every step is a tool call: no steps for answering or skipping.
+   Put the plan and your first tool call in the same message; do not stop after the plan. Never write a
+   second <plan>: this plan stays valid for the whole task, and only a deviation changes it (step 4).
 2. Act. Execute the steps in order, one tool call per step. If several steps are independent reads
    (e.g. the status of three trains), issue their calls together in the same turn instead of one after
    another; they are consecutive steps of the plan.
@@ -51,6 +56,11 @@ they stay in the conversation.
    earlier results):
    <check step="k">ok</check>
    <check step="k">deviation: <kind> – <reason></check>
+   Number the calls of a "for each" step in order and check each one: <check step="2.1">ok</check>
+   <check step="2.2">ok</check>. After "ok" write nothing more inside the tag.
+   "ok" means: the expectation is met and the rest of the plan can stay exactly as it is. If the result
+   forces you to change the plan, e.g. because it rules out a later step, that is a deviation, even when
+   the call itself succeeded. Never write "ok" and then revise.
    kind is one of:
    - failure: the tool returned an error or rejected the call;
    - departure: the action did not follow the plan;
@@ -61,9 +71,11 @@ they stay in the conversation.
    k. <new step> | expect: <...>
    </revise>
    The revised steps replace step k and all later steps; earlier steps stay. To retry a step, revise
-   from that step. Do not revise when every check is ok.
+   from that step. After a deviation in a "for each" step 2, revise from="3": this ends step 2, so
+   include the retry and any items still open. Do not revise when every check is ok.
 5. Answer. When the task is done, write the checks of the last steps and then a short final answer in
-   English, without a tool call. State only facts that a tool returned.
+   English, without a tool call. Write the answer as plain text outside all tags, never inside <plan>,
+   <check> or <revise>. State only facts that a tool returned.
 
 Be concise. Think purposefully, without self-doubt or repetition: no "wait…" or "actually…" loops, no
 after-the-fact self-confirmations.

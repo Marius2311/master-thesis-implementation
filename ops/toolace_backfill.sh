@@ -16,7 +16,7 @@
 # Env-Overrides (Defaults in Klammern):
 #   TEACHER (Qwen/Qwen3.6-35B-A3B)  CONCURRENCY (48)  LIMIT  PER_CLASS  CLASSES  SEED (42)
 #   PRESELECT/RAW/OUT  RUN_NAME  MLFLOW_EXPERIMENT (toolace_think_backfill)  NO_MLFLOW (leer)
-#   BACKFILL_TIMEOUT (43200)  VLLM_MAX_MODEL_LEN (20480)  VLLM_GPU_UTIL (0.85)
+#   BACKFILL_TIMEOUT (43200)  VLLM_MAX_MODEL_LEN (32768)  VLLM_GPU_UTIL (0.85)
 set -uo pipefail   # KEIN -e: `compose down` scheitert legitim ohne Container, `timeout` liefert 124
 cd "$(dirname "$0")/.."
 source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
@@ -55,7 +55,7 @@ teardown; sleep 3
 # KEIN --reasoning-parser: der schoebe das Think in ein eigenes Feld, waehrend wir es INLINE aus dem
 # Content parsen (extract_think) — es kaeme sonst leer an und JEDER Record fiele als no_think durch.
 VLLM_MODEL="$TEACHER" VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-0.85}" \
-  VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-20480}" \
+  VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-32768}" \
   VLLM_EXTRA_ARGS="--max-num-seqs $CONCURRENCY $HW_GDN_ARGS ${VLLM_EXTRA:-}" \
   $COMPOSE --profile vllm up -d vllm >>logs/toolace_backfill.log 2>&1
 

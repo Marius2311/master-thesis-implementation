@@ -141,13 +141,12 @@ def test_answer_without_tools_needs_no_plan():
 def test_behavior_flags_are_recorded_but_keep_the_format_valid():
     tr = parse_trace(episode(
         (A(PLAN2, ("get_delay", {})), ["{}"]),
-        (A('<check step="1">ok</check><revise from="2">\n2. get_timetable(x) | expect: y\n</revise>',
-           ("get_timetable", {})), ["{}"]),
+        (A('<check step="1">ok</check>', ("get_timetable", {})), ["{}"]),
         (A('<check step="2">deviation: wrong_state – contradicts the ticket</check>', ("get_delay", {})), ["{}"]),
         A('<check step="3">ok</check> Answer.'),
     ))
     assert tr.format_valid, tr.format_errors
-    assert codes(tr.behavior_flags) == ["revise_without_deviation", "deviation_without_revise", "unplanned_action"]
+    assert codes(tr.behavior_flags) == ["deviation_without_revise", "unplanned_action"]
 
 
 def test_answer_with_steps_left_is_flagged():
@@ -168,9 +167,90 @@ def test_missing_plan():
                                                                                               "check_wrong_step"]
 
 
+def test_ok_followed_by_a_revision_is_a_format_error():
+    """Marius, 21 Dec 2026: if a plan step has to be adapted, that is a deviation and the model must say so. In the
+    WP1 smoke the 27B wrote ok and revised in 5 of 30 episodes, mostly after a lookup ruled out a planned step."""
+    rev = '<revise from="2">\n2. get_timetable(x) | expect: y\n</revise>'
+    first, last = (A(PLAN2, ("get_delay", {})), ["{}"]), A('<check step="2">ok</check> x')
+    assert _errors(first, (A('<check step="1">ok</check>' + rev, ("get_timetable", {})), ["{}"]), last) == [
+        "revise_without_deviation"]
+    for kind in ("wrong_state – ", "failure – ", "departure – ", ""):   # any reported deviation justifies the revision
+        dev = f'<check step="1">deviation: {kind}the driver lacks the qualification, so step 2 is impossible</check>'
+        assert _errors(first, (A(dev + rev, ("get_timetable", {})), ["{}"]), last) == [], kind
+
+
+# ----------------------------------------------------------------------------- "for each" steps
+EACH = """<plan>
+1. search_trains(origin="A") | expect: the delayed trains
+2. for each train from step 1: get_delay(train_number) | expect: minutes and cause
+3. assign_crew(x) | expect: the assignment
+</plan>"""
+OKS = '<check step="2.1">ok</check><check step="2.2">ok</check>'
+FIND = (A(EACH, ("search_trains", {})), ["{}"])
+D = ("get_delay", {})
+
+
+def test_for_each_step_takes_every_call_of_its_tool_with_one_check_each():
+    """Marius, 21 Dec 2026: one step may cover calls whose number is unknown when planning; every call is checked."""
+    tr = parse_trace(episode(FIND, (A('<check step="1">ok</check>', D, D), ["{}", "{}"]),
+                             (A(OKS, ("assign_crew", {})), ["{}"]), A('<check step="3">ok</check> Done.')))
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
+    assert [(a.step, a.item) for a in tr.actions] == [(1, None), (2, 1), (2, 2), (3, None)]
+    assert [(c.step, c.item) for c in tr.checks] == [(1, None), (2, 1), (2, 2), (3, None)]
+    # the same calls one turn at a time
+    tr = parse_trace(episode(FIND, (A('<check step="1">ok</check>', D), ["{}"]), (A('<check step="2.1">ok</check>', D), ["{}"]),
+                             (A('<check step="2.2">ok</check>', ("assign_crew", {})), ["{}"]), A('<check step="3">ok</check> x')))
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
+
+
+def test_for_each_still_needs_a_check_for_every_call():
+    two = (A('<check step="1">ok</check>', D, D), ["{}", "{}"])
+    assert _errors(FIND, two, A('<check step="2">ok</check> x')) == ["check_wrong_step", "missing_check", "missing_check"]
+    assert _errors(FIND, two, A('<check step="2.1">ok</check> x')) == ["missing_check"]
+    assert _errors(FIND, two, A(OKS + '<check step="2.3">ok</check> x')) == ["check_wrong_step"]
+    # item numbers belong to "for each" steps only
+    assert _errors((A(PLAN2, D), ["{}"]), A('<check step="1.1">ok</check> x')) == ["check_wrong_step", "missing_check"]
+
+
+def test_retry_of_one_item_is_a_revision_behind_the_for_each_step():
+    dev = '<check step="2.1">ok</check><check step="2.2">deviation: failure – temporarily unavailable</check>'
+    rev = '<revise from="3">\n3. get_delay(second train) | expect: minutes\n4. assign_crew(x) | expect: y\n</revise>'
+    two = (A('<check step="1">ok</check>', D, D), ["{}", '{"error": "x"}'])
+    tr = parse_trace(episode(FIND, two, (A(dev + rev, D), ["{}"]), (A('<check step="3">ok</check>', ("assign_crew", {})), ["{}"]),
+                             A('<check step="4">ok</check> x')))
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
+    assert "malformed_revise" in _errors(FIND, two, (A(dev + rev.replace('from="3"', 'from="2.2"'), D), ["{}"]))
+
+
+def test_for_each_with_nothing_to_do_is_skipped_and_flagged():
+    tr = parse_trace(episode(FIND, (A('<check step="1">ok</check>', ("assign_crew", {})), ["{}"]), A('<check step="3">ok</check> x')))
+    assert tr.format_valid and codes(tr.behavior_flags) == ["for_each_not_executed"]
+
+
+def test_for_each_names_exactly_one_tool():
+    for action, ok in [("for each order due before 12:00: set_status(id (from step 1), f(x))", True),
+                       ("For every train in step 1: get_delay (train)", True),
+                       ("For each such train: get_train_crew + search_employees(role)", False),   # verbatim pattern, WP1 smoke
+                       ("for each train: get_delay(t), then get_position(t)", False), ("for each train: look it up", False)]:
+        tr = parse_trace(episode((A(f"<plan>\n1. {action} | expect: x\n</plan>", D), ["{}"])))
+        assert ("malformed_for_each" not in codes(tr.format_errors)) is ok, (action, tr.format_errors)
+
+
+def test_text_after_ok_inside_the_check_is_malformed():
+    assert "malformed_check" in _errors((A(PLAN2, D), ["{}"]), A('<check step="1">ok – as planned</check> x'))
+
+
 def test_plan_after_the_first_action():
     errs = _errors((A("", ("get_delay", {})), ["{}"]), A(PLAN2 + " x"))
     assert "missing_plan" in errs and "plan_after_action" in errs
+
+
+def test_a_plan_without_any_action_is_not_format_valid():
+    """WP1 GPU smoke: the 3 "format-valid" base-model episodes had only written a plan and stopped."""
+    assert _errors(A(PLAN2)) == ["plan_without_action"]
+    assert _errors(A(PLAN2 + " The train is on time.")) == ["plan_without_action"]
+    assert _errors(A("Train ICE 9 does not exist.")) == []                    # a direct answer needs no plan
+    assert _errors((A(PLAN2, ("get_delay", {})), ["{}"])) == []              # acted, then cut off
 
 
 def test_step_without_expectation_and_bad_numbering():

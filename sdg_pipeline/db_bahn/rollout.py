@@ -633,8 +633,8 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
         except FatalApiError:  # account-level (key/balance/model): stop the run, never a record
             raise
         except Exception as e:  # HTTP 4xx/5xx, context overflow, transient server error — end this
-            finish = f"teacher_error:{type(e).__name__}: {str(e)[:120]}"  # rollout gracefully (score 0,
-            break                                                        # keep partial trace, don't abort)
+            finish = f"teacher_error:{type(e).__name__}: {str(e)[:120]}"  # rollout gracefully (score 0:
+            break                                       # `completed` is False), keep partial trace, don't abort
         # wave 3: capture the reasoning and store it INLINE (canonical <think> rewrap). The same
         # messages list is the next turn's context, so prior-turn think stays visible to the
         # teacher — matching both the Qwen template's single-query behavior and what the student
@@ -676,7 +676,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
                 content_s = json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False)
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "content": content_s[:MAX_TOOL_CONTENT]})
-    score = score_trajectory(task, messages, key)
+    score = score_trajectory(task, messages, key, cut_off=truncated)
     res = {"messages": messages, "score": score, "finish_reason": finish,
            "truncated": truncated, "degen": degen_stats(messages),
            "roleplay_tail_chars": tail_total, "n_unparsed_calls": n_unparsed,
