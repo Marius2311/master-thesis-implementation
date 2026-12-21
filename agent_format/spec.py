@@ -8,9 +8,9 @@ corpus (decision D3) — this module holds its vocabulary and syntax; docs/agent
 
     <plan>
     1. <action> | expect: <expected observation>
-    2. ...
+    2. for each <item> from step 1: <tool(arguments)> | expect: <expected observation per call>
     </plan>
-    <check step="k">ok</check>
+    <check step="k">ok</check>          (the i-th call of a "for each" step k is checked as step="k.i")
     <check step="k">deviation: <kind> – <reason></check>
     <revise from="k">
     k. <action> | expect: <expected observation>
@@ -33,9 +33,12 @@ DEVIATION_KINDS = ("failure", "departure", "wrong_state")
 
 PLAN_RE = re.compile(r"<plan>(.*?)</plan>", re.DOTALL)
 REVISE_RE = re.compile(r'<revise\s+from="(\d+)"\s*>(.*?)</revise>', re.DOTALL)
-CHECK_RE = re.compile(r'<check\s+step="(\d+)"\s*>(.*?)</check>', re.DOTALL)
+CHECK_RE = re.compile(r'<check\s+step="(\d+)(?:\.(\d+))?"\s*>(.*?)</check>', re.DOTALL)   # step, item ("2.1"), body
 # one plan/revision step: "<n>. <action> | expect: <observation>" (also "<n>)")
 STEP_RE = re.compile(r"^\s*(\d+)\s*[.)]\s*(.+?)\s*\|\s*expect\s*:\s*(.+?)\s*$", re.IGNORECASE)
+# a step whose number of calls is only known after an earlier result: "for each <item> from step 1: tool(args)"
+FOR_EACH_RE = re.compile(r"^for\s+(?:each|every)\b", re.IGNORECASE)
+_FOR_EACH_TOOL_RE = re.compile(r"^for\s+(?:each|every)\b.*?:\s*([A-Za-z_]\w*)\s*\(", re.IGNORECASE)
 STEP_NO_EXPECT_RE = re.compile(r"^\s*(\d+)\s*[.)]\s*(.+?)\s*$")
 CHECK_OK_RE = re.compile(r"^ok\.?$", re.IGNORECASE)
 # "deviation: <kind> – <reason>"; the separator may be an en/em dash, a hyphen or a colon
@@ -86,6 +89,18 @@ def strip_tool_markup(text: str) -> str:
 def answer_text(visible: str) -> str:
     """Visible text minus format tags and unparsed tool calls: what the agent tells the user (graded by communicate)."""
     return ALL_TAGS_RE.sub(" ", strip_tool_markup(visible)).strip()
+
+
+def for_each_tool(action: str) -> str | None:
+    """The one tool a "for each" step names; None when it names no tool as `tool(arguments)` or more than one."""
+    m = _FOR_EACH_TOOL_RE.match(action)
+    if not m:
+        return None
+    depth, end = 1, m.end()
+    while end < len(action) and depth:
+        depth += {"(": 1, ")": -1}.get(action[end], 0)
+        end += 1
+    return None if re.search(r"\b[A-Za-z_]\w*\(", action[end:]) else m.group(1)
 
 
 def normalize_kind(raw: str) -> str | None:
