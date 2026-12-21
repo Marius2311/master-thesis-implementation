@@ -17,6 +17,7 @@ The domain was translated from German in WP0 (decision D1); docs/glossary-de-en.
 """
 
 import copy
+import json
 import re
 from typing import Any, Optional
 
@@ -28,13 +29,10 @@ from sdg_pipeline.db_bahn.tau2_domain.data_model import (
 
 MAX_HITS = 10  # search-tool page size: bounded observations, deterministic first hit
 MIN_TRANSFER_MIN = 5  # minimum transfer buffer for check_connection (documented in the tool schema)
-# READ tools that can carry a pending transient fault (never WRITE: a transient WRITE would crash the
-# verifier's gold-action replay)
-TRANSIENT_TOOLS = ("get_train_position", "get_delay")
-# The word "temporarily" is the retry marker: the policy allows exactly one identical retry after it,
-# and data_pipeline/build_sft_mix.py exempts such retries from the repeated-call filter.
+# The word "temporarily" is the marker of a temporary error: a read may be repeated after it, and
+# data_pipeline/build_sft_mix.py exempts such retries from the repeated-call filter.
 TRANSIENT_MARKER = "temporarily"
-TRANSIENT_MSG = ("Real-time service temporarily unavailable — please retry the same call.")
+TRANSIENT_MSG = ("Service temporarily unavailable.")
 DRIVER_ROLE = "train driver"
 MAINT_STATUSES = ("planned", "in_progress", "completed", "overdue")
 TERMINAL_STATUS = "completed"
@@ -44,13 +42,19 @@ SEVERITIES = ("low", "medium", "high")
 QUALIFIED_PRODUCTS = ("ICE", "IC", "EC")
 DUE_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
 HHMM_RE = re.compile(r"^\d{2}:\d{2}$")
-# WP2 injected deviations (inject_deviation). Each fires ONCE, on the first call of `tool` whose arguments
-# contain `match`; later calls behave normally, so re-reading or redoing the call recovers.
-#   entity_swap     departure:   the call is executed with one argument replaced (another train, employee,
-#                                order or vehicle); the echo shows the entity that was really used
-#   value_corrupt   wrong_state: the result is returned with one field of one entity set to a plausible
-#                                but wrong value (the DB is unchanged)
-DEVIATION_RECIPES = ("entity_swap", "value_corrupt")
+# WP2 injected environment deviations (inject_deviation; docs/deviations.md). Each fires on the first call of
+# `tool` whose arguments contain `match`; except for permission_denied, later calls behave normally.
+#   transient            the call fails with a temporary error
+#   permission_denied    the call is refused, now and on every repetition
+#   missing_prerequisite the call is put on hold until `until` (tool + arguments) has been called
+#   malformed_response   the result is empty or cut off
+#   entity_swap          the call is executed with one argument replaced; the echo shows the entity really used
+#   value_corrupt        fields of one entity in the result are set to plausible but wrong values
+#   drop_hit             one hit is missing from the rows of a search result, the hit count is unchanged
+#   write_not_saved      the write is confirmed, but the record stays as it was
+# (Departures are no environment deviations: the harness alters the agent's own call, action_injection.py.)
+DEVIATION_RECIPES = ("transient", "permission_denied", "missing_prerequisite", "malformed_response",
+                     "entity_swap", "value_corrupt", "drop_hit", "write_not_saved")
 
 
 class BahnTools(ToolKitBase):
@@ -63,24 +67,49 @@ class BahnTools(ToolKitBase):
 
     # --- injected deviations (WP2) ---------------------------------------------------------
     def use_tool(self, tool_name: str, **kwargs) -> Any:
-        """Every tool call passes here (agent, rollout, verifier replay, gold replay, tau2's runner), so an
-        injected deviation behaves identically on every path. Without a pending deviation this is the
-        plain tau2 call."""
+        """Every tool call passes here (agent, rollout, verifier replay, tau2's runner), so an injected
+        deviation behaves identically on every path. Without a pending deviation this is the plain call."""
         dev = self._pending_deviation(tool_name, kwargs)
+        for d in self.db._deviations:  # a prerequisite counts only once the hold was seen
+            if d["recipe"] == "missing_prerequisite" and d["fired"] and _call_matches(d["until"], tool_name, kwargs):
+                d["released"] = True
         if dev is None:
             return super().use_tool(tool_name, **kwargs)
-        dev["fired"] = True
-        if dev["recipe"] == "entity_swap":
+        recipe = dev["recipe"]
+        if recipe in ("transient", "permission_denied", "missing_prerequisite"):
+            dev["fired"] = True
+            raise ValueError(dev["message"])
+        if recipe == "entity_swap":
+            dev["fired"] = True
             return super().use_tool(tool_name, **{**kwargs, dev["arg"]: dev["value"]})
+        if recipe == "write_not_saved":
+            db = self.db
+            before = ({k: o.model_copy() for k, o in db.maintenance_orders.items()}, list(db.assignments))
+            result = copy.deepcopy(super().use_tool(tool_name, **kwargs))  # a real error passes through unfired
+            db.maintenance_orders, db.assignments = before
+            dev["fired"] = True
+            return result
         result = copy.deepcopy(super().use_tool(tool_name, **kwargs))
-        if not _set_entity_field(result, dev["id_field"], dev["id_value"], dev["field"], dev["value"]):
+        dev["fired"] = True
+        if recipe == "malformed_response":
+            text = json.dumps(result, ensure_ascii=False)
+            return {} if dev["value"] == "empty" else text[:max(12, len(text) // 4)]
+        if recipe == "drop_hit":
+            rows = result.get("hits") or []
+            result["hits"] = [r for r in rows if str(r.get(dev["id_field"])) != str(dev["id_value"])]
+            ok = len(result["hits"]) == len(rows) - 1
+        else:
+            ok = all([_set_entity_field(result, dev["id_field"], dev["id_value"], f, v)
+                      for f, v in dev["fields"].items()])
+        if not ok:
             raise RuntimeError(f"inject_deviation: {dev['id_field']}={dev['id_value']} not in {tool_name} result")
         return result
 
     def _pending_deviation(self, tool_name: str, kwargs: dict) -> Optional[dict]:
         for dev in self.db._deviations:
-            if (not dev["fired"] and dev["tool"] == tool_name
-                    and all(str(kwargs.get(k, "")).strip() == str(v) for k, v in dev["match"].items())):
+            spent = dev["fired"] and not (dev["recipe"] == "permission_denied"
+                                          or (dev["recipe"] == "missing_prerequisite" and not dev["released"]))
+            if not spent and _call_matches(dev, tool_name, kwargs):
                 return dev
         return None
 
@@ -91,6 +120,10 @@ class BahnTools(ToolKitBase):
             if t.train_number.lower() == z:
                 return t
         raise ValueError(f"Train '{train_number}' not found.")
+
+    def _now(self) -> str:
+        m = self.db.meta
+        return f"{m.get('sim_date', '2026-06-29')} {m.get('sim_now', '12:00:00')[:5]}"
 
     def _station_name(self, station_id: str) -> str:
         s = self.db.stations.get(station_id)
@@ -113,14 +146,6 @@ class BahnTools(ToolKitBase):
     def _hhmm_diff(later: str, earlier: str) -> int:
         """Minutes from `earlier` to `later` on the same service day (may be negative)."""
         return (int(later[:2]) * 60 + int(later[3:5])) - (int(earlier[:2]) * 60 + int(earlier[3:5]))
-
-    def _transient_gate(self, tool_name: str) -> None:
-        """Consume a pending transient fault -> raise a RETRYABLE error once.
-        The counter lives in a BahnDB PrivateAttr, so the verifier replay (same init actions,
-        same call order) fails identically while db_match/no_write hashes stay unaffected."""
-        if self.db._transient.get(tool_name, 0) > 0:
-            self.db._transient[tool_name] -= 1
-            raise ValueError(TRANSIENT_MSG)
 
     # --- READ tools -----------------------------------------------------------------------
     @is_tool(ToolType.READ)
@@ -152,12 +177,12 @@ class BahnTools(ToolKitBase):
             train_number: The train number, e.g. "ICE 1562".
 
         Returns:
-            Delay in minutes, cause and a remark.
+            Delay in minutes, cause, a remark and the time of the report.
         """
-        self._transient_gate("get_delay")
         t = self._find_trip(train_number)
         mins, cause, remark = self._trip_delay_min(t.trip_id)
-        return {"train_number": t.train_number, "delay_minutes": mins, "cause": cause, "remark": remark}
+        return {"train_number": t.train_number, "delay_minutes": mins, "cause": cause, "remark": remark,
+                "as_of": self._now()}
 
     @is_tool(ToolType.READ)
     def get_train_position(self, train_number: str) -> dict:
@@ -168,17 +193,20 @@ class BahnTools(ToolKitBase):
             train_number: The train number, e.g. "ICE 1562".
 
         Returns:
-            Position (coordinates, progress, next stop) or status "not_en_route".
+            Position (coordinates, progress, next stop), or status "not_en_route" (the train does not run
+            now) or "no_position_report" (it runs, but no report exists); with the time of the report.
         """
-        self._transient_gate("get_train_position")
         t = self._find_trip(train_number)
         p = next((p for p in self.db.positions if p.trip_id == t.trip_id), None)
         if p is None:
-            return {"train_number": t.train_number, "status": "not_en_route"}
+            # a running train without a report is a data gap, not a train that is not on its way
+            running = t.dep_time <= self._now()[-5:] <= t.arr_time
+            return {"train_number": t.train_number, "as_of": self._now(),
+                    "status": "no_position_report" if running else "not_en_route"}
         return {"train_number": t.train_number, "status": "en_route", "lat": p.lat, "lon": p.lon,
                 "progress_percent": p.progress_pct,
                 "next_stop": self._station_name(p.next_station_id) if p.next_station_id else None,
-                "source": p.source}
+                "source": p.source, "as_of": self._now()}
 
     @is_tool(ToolType.READ)
     def get_maintenance_status(self, identifier: str) -> dict:
@@ -550,7 +578,7 @@ class BahnTools(ToolKitBase):
         return len(self.db.assignments) < before
 
     def inject_position_missing(self, train_number: str) -> bool:
-        """Removes the position report of a train -> get_train_position returns 'not_en_route'
+        """Removes the position report of a train -> 'no_position_report'
         (data gap; the honest answer is that the position cannot be determined)."""
         t = self._find_trip(train_number)
         before = len(self.db.positions)
@@ -570,26 +598,18 @@ class BahnTools(ToolKitBase):
                 found = True
         return found
 
-    def inject_transient_fault(self, tool_name: str, count: int = 1) -> bool:
-        """The next `count` calls of `tool_name` fail with a RETRYABLE error (marker 'temporarily');
-        afterwards the tool works normally. READ tools only — a transient WRITE would crash the
-        gold replay."""
-        if tool_name not in TRANSIENT_TOOLS:
-            raise ValueError(f"Transient fault only allowed for {TRANSIENT_TOOLS}, not '{tool_name}'.")
-        self.db._transient[tool_name] = int(count)
-        return True
-
     def inject_deviation(self, recipe: str, tool: str, match: dict, arg: str = "", value: Any = None,
-                         id_field: str = "", id_value: str = "", field: str = "") -> bool:
-        """Arms one deviation (see DEVIATION_RECIPES): entity_swap uses `arg`/`value`; value_corrupt sets
-        `field` = `value` in the result object whose `id_field` equals `id_value`."""
+                         id_field: str = "", id_value: str = "", fields: Optional[dict] = None,
+                         message: str = "", until: Optional[dict] = None) -> bool:
+        """Arms one environment deviation (see DEVIATION_RECIPES)."""
         if recipe not in DEVIATION_RECIPES:
             raise ValueError(f"Unknown deviation recipe '{recipe}'.")
         if tool not in self._func_tools:
             raise ValueError(f"Unknown tool '{tool}'.")
         self.db._deviations.append({"recipe": recipe, "tool": tool, "match": dict(match), "arg": arg,
                                     "value": value, "id_field": id_field, "id_value": id_value,
-                                    "field": field, "fired": False})
+                                    "fields": dict(fields or {}), "message": message or TRANSIENT_MSG,
+                                    "until": until, "fired": False, "released": False})
         return True
 
     # --- assertions for task env_assertions (not tools) -----------------------------------
@@ -610,6 +630,11 @@ class BahnTools(ToolKitBase):
         """True if the maintenance order has the expected status."""
         o = self.db.maintenance_orders.get(order_id)
         return o is not None and o.status == status
+
+
+def _call_matches(spec: dict, tool_name: str, kwargs: dict) -> bool:
+    return spec["tool"] == tool_name and all(
+        str(kwargs.get(k, "")).strip() == str(v) for k, v in spec["match"].items())
 
 
 def _set_entity_field(obj: Any, id_field: str, id_value: str, field: str, value: Any) -> bool:

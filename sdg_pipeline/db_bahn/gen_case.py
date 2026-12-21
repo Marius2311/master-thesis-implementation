@@ -1,0 +1,187 @@
+"""
+sdg_pipeline/db_bahn/gen_case.py
+================================
+Case: the one way a template builds a task (WP2). A template acts out the reference solution on a live copy
+of the world; every call is executed and recorded, so the answer key can only contain what the tools really
+return. From the recorded path the module also derives the difficulty level by explicit rules.
+
+    c = Case(g, inits)                       # world copy with the scenario of the ticket applied
+    d = c.do("get_delay", train_number=z)    # executed, recorded in oracle_calls, result returned
+    c.write("set_maintenance_status", ...)   # a change: also reference action + state assertion
+    c.fail("assign_crew", ...)               # a call the domain rejects: part of the path, labelled later
+    return c.build(ticket, purpose, comm)
+
+Difficulty (docs/deviations.md §6), computed on the path without an injected deviation:
+    points = longest chain of dependent steps + conditions + (constraints - 1) + values to look up
+A step depends on an earlier one if one of its arguments is not in the ticket and was returned by that
+earlier step, or if it reads back a change. Conditions and constraints are properties of the ticket and are
+declared by the template.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from sdg_pipeline.db_bahn.gen_tasks_lib import (
+    Gen, _apply, build_task, env_assert, oc, ref_action)
+from sdg_pipeline.db_bahn.tau2_domain.tools import TERMINAL_STATUS
+
+WRITE_TOOLS = ("schedule_maintenance", "assign_crew", "set_maintenance_status")
+LEVELS = ("easy", "medium", "hard")
+EASY_MAX, MEDIUM_MAX = 3, 7  # points; starting thresholds, frozen with the calibration
+
+
+def leaves(obj: Any):
+    """Every scalar of a result as a string."""
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from leaves(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from leaves(v)
+    elif isinstance(obj, (str, int, float)) and not isinstance(obj, bool):
+        yield str(obj)
+
+
+def difficulty(ticket: str, calls: list[dict], obs: list, conditions: int, constraints: int) -> dict:
+    """Points and level of a task from its reference path and its declared conditions and constraints."""
+    low = ticket.lower()
+    seen = [set(leaves(o)) for o in obs]
+    chain, looked_up = [], set()
+    for j, c in enumerate(calls):
+        deps = set()
+        for v in leaves(c["arguments"]):
+            if v.lower() in low:
+                continue
+            src = [i for i in range(j) if v in seen[i]]
+            if src:
+                looked_up.add(v)
+                deps.add(src[0])
+        if c["name"] not in WRITE_TOOLS:  # reading back a change depends on it
+            deps |= {i for i in range(j) if calls[i]["name"] in WRITE_TOOLS and _reads_back(c, calls[i], obs[i])}
+        chain.append(1 + max((chain[i] for i in deps), default=0))
+    points = max(chain, default=0) + conditions + max(0, constraints - 1) + len(looked_up)
+    level = "easy" if points <= EASY_MAX else "medium" if points <= MEDIUM_MAX else "hard"
+    return {"level": level, "points": points, "chain": max(chain, default=0), "conditions": conditions,
+            "constraints": constraints, "lookups": len(looked_up)}
+
+
+def _reads_back(read: dict, write: dict, result: Any) -> bool:
+    if write["name"] == "assign_crew":
+        return read["name"] == "get_train_crew" and \
+            read["arguments"].get("train_number") == write["arguments"]["train_number"]
+    vid = result.get("vehicle_id") if isinstance(result, dict) else None
+    return read["name"] == "get_maintenance_status" and read["arguments"].get("identifier") == vid
+
+
+class Case:
+    def __init__(self, g: Gen, inits: Optional[list[dict]] = None):
+        self.g, self.inits = g, list(inits or [])
+        self.tk = _apply(g.fresh(), self.inits)
+        self.calls: list[dict] = []
+        self.obs: list[Any] = []
+        self.refs: list[dict] = []
+        self.asserts: list[dict] = []
+        self.rejected = False
+        self.reread: list[int] = []      # 1-based steps that read back a change
+
+    def do(self, _tool: str, **args) -> Any:
+        res = self.tk.use_tool(_tool, **args)
+        self.calls.append(oc(_tool, **args))
+        self.obs.append(res)
+        return res
+
+    def fail(self, _tool: str, **args) -> str:
+        """A call the domain must reject (otherwise the template is wrong)."""
+        try:
+            self.tk.use_tool(_tool, **args)
+        except ValueError as e:
+            self.calls.append(oc(_tool, **args))
+            self.obs.append({"error": str(e)})
+            self.rejected = True
+            return str(e)
+        raise AssertionError(f"{_tool}({args}) was expected to be rejected")
+
+    def write(self, _tool: str, **args) -> Any:
+        res = self.do(_tool, **args)
+        self.refs.append(ref_action(len(self.refs) + 1, _tool, **args))
+        if _tool == "assign_crew":
+            self.asserts.append(env_assert("assert_crew_assigned", train_number=args["train_number"],
+                                           employee_id=args["employee_id"]))
+        elif _tool == "set_maintenance_status":
+            self.asserts.append(env_assert("assert_maintenance_status", order_id=args["order_id"],
+                                           status=args["status"]))
+        else:
+            self.asserts.append(env_assert("assert_maintenance_exists", vehicle_id=args["vehicle_id"],
+                                           maintenance_type=args["maintenance_type"]))
+        return res
+
+    def back(self, _tool: str, **args) -> Any:
+        """Read a changed record again (policy rule 5)."""
+        res = self.do(_tool, **args)
+        self.reread.append(len(self.calls))
+        return res
+
+    # --- frequent steps -----------------------------------------------------------------------
+    def assign(self, z: str, emp_id: str, role: str):
+        self.write("assign_crew", train_number=z, employee_id=emp_id, role=role)
+        self.back("get_train_crew", train_number=z)
+
+    def start(self, *orders: dict):
+        """Set orders (rows with order_id and vehicle_id) to in_progress and read their vehicles back."""
+        for o in orders:
+            self.write("set_maintenance_status", order_id=o["order_id"], status="in_progress")
+        for vid in dict.fromkeys(o["vehicle_id"] for o in orders):
+            self.back("get_maintenance_status", identifier=vid)
+
+    def schedule(self, vid: str, mtype: str, due: str, **kw):
+        self.write("schedule_maintenance", vehicle_id=vid, maintenance_type=mtype, due_at=due, **kw)
+        self.back("get_maintenance_status", identifier=vid)
+
+    def no_change(self, *asserts: dict):
+        self.asserts += list(asserts)
+
+    # --- the task -----------------------------------------------------------------------------
+    def build(self, ticket: str, purpose: str, comm: list[str], conditions: int = 0, constraints: int = 1,
+              optional: tuple = (), decides: tuple = (), forbidden: tuple = (), facts: Optional[dict] = None):
+        """optional: tools of the path another correct solution may skip; decides: result fields the ticket's
+        decisions rest on (a delayed deviation never touches them, deviations.py)."""
+        action = bool(self.refs)
+        comm = list(dict.fromkeys(str(x) for x in comm))
+        task = build_task("", ticket, purpose, self.inits, self.refs, self.asserts, comm,
+                          ["DB", "ENV_ASSERTION", "COMMUNICATE"] if action else ["COMMUNICATE"])
+        back = {self.calls[i - 1]["name"] for i in self.reread}
+        only_back = {t for t in back if all(i in self.reread for i, c in enumerate(self.calls, 1) if c["name"] == t)}
+        expected = [t for t in dict.fromkeys(c["name"] for c in self.calls)
+                    if t not in optional and t not in only_back]
+        key = {"kind": "action" if action else ("refusal" if forbidden else "info"),
+               "expected_tools": expected, "oracle_calls": self.calls, "reread_steps": self.reread,
+               "decides": list(decides), "facts": facts or {},
+               "difficulty": difficulty(ticket, self.calls, self.obs, conditions, constraints)}
+        if forbidden:
+            key["forbidden_tools"] = list(forbidden)
+        return task, key
+
+
+def delay_comm(v: dict) -> list[str]:
+    """What an answer about a delay must contain."""
+    if v["delay_minutes"] <= 0:
+        return ["on time"]
+    return [f"{v['delay_minutes']} min", v["cause"] or "no cause recorded"]
+
+
+def is_open(o: dict) -> bool:
+    return o["status"] in ("planned", "overdue")
+
+
+def closed(o: dict) -> bool:
+    return o["status"] == TERMINAL_STATUS
+
+
+def most_urgent(orders: list[dict]) -> Optional[dict]:
+    """Policy rule 4: highest severity, then earliest due date. None if two orders tie."""
+    rank = {"high": 0, "medium": 1, "low": 2}
+    rows = sorted(orders, key=lambda o: (rank[o["severity"]], o["due_at"]))
+    if not rows or (len(rows) > 1 and (rows[0]["severity"], rows[0]["due_at"]) == (rows[1]["severity"], rows[1]["due_at"])):
+        return None
+    return rows[0]

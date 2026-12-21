@@ -232,10 +232,21 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
     for i, v in enumerate(vehicles):
         r = rng(seed, "maint", v["vehicle_id"])
         for _ in range(r.choice([1, 1, 2, 2, 3])):
-            due = datetime.combine(sim, datetime.min.time()) + timedelta(hours=r.randint(-48, 120))
+            hours = r.randint(-48, 120)
+            mtype, status = r.choice(MAINT_TYPES), r.choice(MAINT_STATUS)
+            # status and due date must agree at the sim clock: only an overdue order may be past due and
+            # still open. Otherwise the world itself would contradict what an agent reads, and a check
+            # could not tell that from an injected deviation (WP2). A completed order may have any date.
+            now_h = now_sec // 3600
+            rd = rng(seed, "maint_due", len(maintenance))
+            if status == "overdue" and hours >= now_h:
+                hours = rd.randint(-48, now_h - 1)
+            elif status in ("planned", "in_progress") and hours <= now_h:
+                hours = rd.randint(now_h + 1, 120)
+            due = datetime.combine(sim, datetime.min.time()) + timedelta(hours=hours)
             maintenance.append({
                 "order_id": f"WO-{2026}-{len(maintenance) + 1000}", "vehicle_id": v["vehicle_id"],
-                "type": r.choice(MAINT_TYPES), "status": r.choice(MAINT_STATUS),
+                "type": mtype, "status": status,
                 "depot": v["home_depot"], "due_at": due.strftime("%Y-%m-%d %H:%M"),
                 "severity": r.choice(["low", "medium", "high"])})
 
@@ -255,10 +266,15 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
     # assignments: 1 train driver + 1-2 conductors per trip (seeded from the employee pool)
     lok = [e["emp_id"] for e in employees if e["role"] == "train driver"] or [e["emp_id"] for e in employees]
     zub = [e["emp_id"] for e in employees if e["role"] == "conductor"] or lok
+    drivers = [e for e in employees if e["role"] == "train driver"]
+    qualified = {q: ids for q in ("ICE", "IC", "EC")
+                 if (ids := [e["emp_id"] for e in drivers if q in e["qualifications"]])}
     assignments = []
     for t in trips:
         r = rng(seed, "assign", t["trip_id"])
-        crew = [(r.choice(lok), "train driver")] + [(r.choice(zub), "conductor") for _ in range(r.randint(1, 2))]
+        # an assigned driver must hold the qualification the policy demands for the product (rule 3)
+        fit = qualified.get(t["product"], lok)
+        crew = [(r.choice(fit), "train driver")] + [(r.choice(zub), "conductor") for _ in range(r.randint(1, 2))]
         for emp, role in crew:
             assignments.append({"assignment_id": f"AS-{len(assignments)}", "trip_id": t["trip_id"],
                                 "emp_id": emp, "role": role})
@@ -287,6 +303,7 @@ def main():
 
     # entity tables -> dict keyed by pk (tau2 DB idiom + O(1) lookup); relational tables -> list
     db = {"meta": {"seed": args.seed, "sim_date": args.sim_date, "sim_now": SIM_NOW,
+                   "n_orders": len(synth["maintenance_orders"]),  # seeded orders; later ids are new (get_hash)
                    "source": "gtfs.de de_fv (CC-BY-4.0); synthetic tables are MOCK",
                    "attribution": "Schedule/station data © gtfs.de / DELFI e.V., CC-BY-4.0"},
           "stations": keyed(real["stations"], "station_id"),
