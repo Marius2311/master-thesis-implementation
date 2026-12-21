@@ -579,6 +579,8 @@ def manipulate(master, task: dict, key: dict, chosen: list[tuple[Cand, dict]], n
             _deny(t, con["deny"])
         labels.append(lab)
     k["oracle_calls"] = path + k["oracle_calls"][n - 1:]
+    for b in k.get("plan_breaks") or []:
+        b["oracle_step"] = _moved_break(b["oracle_step"], key["oracle_calls"], chosen)
     k["deviations"] = labels
     steps = simulate(master, t, k)
     for lab in labels:
@@ -597,6 +599,21 @@ def _moved(step: int, cand: Cand, chosen: list, before: int) -> int:
         if other.start <= step <= other.end and other is not cand:
             return -1       # the witness lies inside the other deviation: rejected by check_labels
     return step + sum(len(con["calls"]) - (o.end - o.start + 1) for o, con in chosen if o.end < step)
+
+
+def _moved_break(step: int, calls: list[dict], chosen: list) -> int:
+    """New index of a result that rules out a planned step: its first reliable occurrence."""
+    shift = 0
+    for cand, con in chosen:
+        if cand.end < step:
+            shift += len(con["calls"]) - (cand.end - cand.start + 1)
+        elif cand.start <= step:        # the read is part of the deviation
+            at = [j for j, c in enumerate(con["calls"]) if c == calls[step - 1]]
+            if not at:                  # skipped_step: it ran early, in place of the skipped call
+                return cand.start + shift
+            # if its first result is wrong at once, only the repeated call tells the truth
+            return cand.start + shift + (at[-1] if step == cand.start and con["detect"] == 0 else at[0])
+    return step + shift
 
 
 def _deny(task: dict, write: dict):
@@ -745,6 +762,12 @@ def check_labels(master, task: dict, key: dict, twin: Optional[tuple[dict, dict]
             p = f"evidence cannot be read: {type(e).__name__} {e}"
         if p:
             probs.append(f"step {i} ({lab['recipe']}): {p}")
+    for b in key.get("plan_breaks") or []:
+        i, rest = b["oracle_step"], [s["intended"] for s in steps[b["oracle_step"]:]]
+        if is_error(steps[i - 1]["obs"]):
+            probs.append(f"step {i}: a rejected call is a failure, not a lookup that rules out a step")
+        if b["planned"] == rest:
+            probs.append(f"step {i}: the plan does not change")
     errors = [n for n, s in enumerate(steps, 1) if is_error(s["obs"]) and n not in known_errors]
     altered = [n for n, s in enumerate(steps, 1) if s["label"] is not None and n not in known_actions]
     if errors:

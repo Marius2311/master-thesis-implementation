@@ -71,6 +71,8 @@ class Gen:
         self.seed = seed
         self.tools = BahnTools(self.master)  # read-only eligibility queries on the master copy
         self._pool_cache: dict[str, list] = {}
+        # trains that depart outside every shift window: their crew is off shift, so crew tasks avoid them
+        self.off_shift = frozenset(off_shift_trains(self.master))
 
     def fresh(self) -> BahnTools:
         """Independent DB copy + toolkit (for fact computation / reference replay)."""
@@ -407,6 +409,13 @@ class Gen:
                        if e.role == role and e.emp_id not in assigned
                        and (qualification is None or qualification in e.qualifications))
         return self.master.employees[r.choice(cands)] if cands else None
+
+
+def off_shift_trains(db: BahnDB) -> list[str]:
+    span = {s.emp_id: (s.start, s.end) for s in db.shifts}
+    trip = db.trips
+    return sorted({trip[a.trip_id].train_number for a in db.assignments
+                   if not span[a.emp_id][0] <= trip[a.trip_id].dep_time <= span[a.emp_id][1]})
 
 
 def inj_call(func_name: str, **arguments) -> dict:

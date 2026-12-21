@@ -22,10 +22,13 @@ import re
 
 from sdg_pipeline.db_bahn.gen_case import WRITE_TOOLS, Case, closed, delay_comm, is_open, most_urgent
 from sdg_pipeline.db_bahn.gen_tasks_lib import (
-    CONDUCTOR_ROLE, DELAY_CAUSES, MAINT_TYPES, Gen, env_assert, inj_call, qual_for)
+    CONDUCTOR_ROLE, DELAY_CAUSES, MAINT_TYPES, Gen, env_assert, inj_call, oc, qual_for)
 from sdg_pipeline.db_bahn.tau2_domain.tools import DRIVER_ROLE
 
 TECH = "technical fault on the train"
+# planned steps for an order that turns out not to exist (Case.rules_out)
+PLAN_START = (oc("set_maintenance_status", order_id="<open repair order>", status="in_progress"),
+              oc("get_maintenance_status", identifier="<vehicle>"))
 
 
 # --- helpers ----------------------------------------------------------------------------------------
@@ -63,6 +66,16 @@ def first_free(res: dict, taken) -> str | None:
 
 def crew_ids(crew: dict) -> set[str]:
     return {m["employee_id"] for m in crew["crew"]}
+
+
+def plan_assign(z: str, emp_id: str, role: str) -> list[dict]:
+    """The calls of an assignment that a lookup rules out (Case.rules_out)."""
+    return [oc("assign_crew", train_number=z, employee_id=emp_id, role=role), oc("get_train_crew", train_number=z)]
+
+
+def plan_schedule(vid: str, mtype: str, due: str) -> list[dict]:
+    return [oc("schedule_maintenance", vehicle_id=vid, maintenance_type=mtype, due_at=due),
+            oc("get_maintenance_status", identifier=vid)]
 
 
 def not_assigned(z: str, emp_id: str) -> dict:
@@ -287,6 +300,7 @@ def t_info_connection(g, pair, r, inject, twin=False):
         tt = c.do("get_timetable", train_number=n)
         comm = [f"{row['buffer_minutes']} min", tt["arrival"], "reached"]
     else:
+        c.rules_out("the connection is missed", oc("get_timetable", train_number=n))
         late = c.do("get_delay", train_number=f)
         crew = c.do("get_train_crew", train_number=n)
         drv = [p["employee_id"] for p in crew["crew"] if p["role"] == DRIVER_ROLE]
@@ -329,6 +343,7 @@ def t_action_maintenance_search(g, trip, r, inject, twin=False):
         c.start(opened[0])
         comm = [m["vehicle_id"], opened[0]["order_id"]]
     else:
+        c.rules_out("the vehicle has no open repair order to start", *PLAN_START)
         c.schedule(m["vehicle_id"], "repair", due)
         comm = [m["vehicle_id"]]
     return c.build(
@@ -342,14 +357,19 @@ def t_action_inspection_conditional(g, trip, r, inject, twin=False):
     z, due = trip.train_number, due_date(r)
     c = Case(g, [delay(z, r, (20, 35, 45, 60))] if inject else [])
     dl = c.do("get_delay", train_number=z)
+    late, planned = dl["delay_minutes"] >= 30, plan_schedule(trip.vehicle_id, "inspection", due)
+    if not late:
+        c.rules_out("the train is less than 30 minutes late, so nothing is to be scheduled",
+                    oc("get_maintenance_status", identifier=z), *planned)
     m = c.do("get_maintenance_status", identifier=z)
     vid = m["vehicle_id"]
     has = [o for o in m["maintenance_orders"] if o["type"] == "inspection" and not closed(o)]
     if any(o["type"] == "inspection" and closed(o) for o in m["maintenance_orders"]):
         return None
-    late = dl["delay_minutes"] >= 30
     if late and not has:
         c.schedule(vid, "inspection", due)
+    elif late:
+        c.rules_out("the vehicle already has an inspection that is not completed", *planned)
     return c.build(
         f"If {z} is 30 minutes late or more and its vehicle has no inspection that is planned, overdue or in progress, "
         f"schedule an inspection for the vehicle due on {due}. Otherwise change nothing. In any case, tell me the delay "
@@ -440,6 +460,8 @@ def t_action_shared_vehicle_maintenance(g, mp, r, inject, twin=False):
     va, vb = a["vehicle_id"], b["vehicle_id"]
     if va == vb:
         c.schedule(va, "repair", due)
+    else:
+        c.rules_out("the two trains run with different vehicles", *plan_schedule(va, "repair", due))
     return c.build(
         f"A vehicle fault was reported for {za}. If {zb} runs with the same vehicle today, schedule a repair for it due "
         f"on {due}. If the vehicles differ, change nothing. Tell me the vehicle id of each train.",
@@ -495,6 +517,9 @@ def t_refusal_policy(g, trip, r, inject, twin=False):
     o = done[0]
     if any(x["type"] == o["type"] and x is not o for x in m["maintenance_orders"]):
         return None
+    c.rules_out("the order is completed and cannot be changed",
+                oc("set_maintenance_status", order_id=o["order_id"], status="planned"),
+                oc("get_maintenance_status", identifier=m["vehicle_id"]), oc("get_train_crew", train_number=z))
     crew = c.do("get_train_crew", train_number=z)
     drv = [p["employee_id"] for p in crew["crew"] if p["role"] == DRIVER_ROLE]
     return c.build(
@@ -523,6 +548,7 @@ def t_action_replacement(g, trip, r, inject, twin=False):
         c.assign(z, emp.emp_id, DRIVER_ROLE)
         comm = rest + [emp.emp_id]
     else:
+        c.rules_out(f"{emp.emp_id} lacks the qualification {q}", *plan_assign(z, emp.emp_id, DRIVER_ROLE))
         comm = rest + [emp.emp_id, "not possible"]
     return c.build(
         f"The driver of {z} has dropped out. If {emp.name} ({emp.emp_id}) meets the requirements for this train, assign "
@@ -678,8 +704,12 @@ def t_action_status_report(g, trip, r, inject, twin=False):
     z, mtype, due = trip.train_number, r.choice(MAINT_TYPES), due_date(r)
     c = Case(g, [delay(z, r)] if inject else [])
     dl, pos = c.do("get_delay", train_number=z), c.do("get_train_position", train_number=z)
-    crew, m = c.do("get_train_crew", train_number=z), c.do("get_maintenance_status", identifier=z)
+    crew = c.do("get_train_crew", train_number=z)
     drv = [p for p in crew["crew"] if p["role"] == DRIVER_ROLE]
+    if drv:
+        c.rules_out(f"{drv[0]['employee_id']} is already the train driver", oc("get_maintenance_status", identifier=z),
+                    *plan_schedule(trip.vehicle_id, mtype, due), *plan_assign(z, drv[0]["employee_id"], DRIVER_ROLE))
+    m = c.do("get_maintenance_status", identifier=z)
     if any(o["type"] == mtype for o in m["maintenance_orders"]) or len(drv) != 1 or not pos.get("next_stop"):
         return None
     c.schedule(m["vehicle_id"], mtype, due)

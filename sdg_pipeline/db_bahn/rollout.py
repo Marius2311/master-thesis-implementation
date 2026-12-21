@@ -530,6 +530,16 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
     path = [(c["name"], c["arguments"]) for c in (key.get("oracle_calls") or [])]
     comm = crit.get("communicate_info") or []
     state = {"i": 0}
+    # a result that rules out a planned step: until then the plan follows the branch the ticket names first
+    breaks = {b["oracle_step"]: b for b in key.get("plan_breaks") or []}
+
+    def plan_from(i: int) -> list[tuple]:
+        """The plan behind step i as an agent can write it at that point."""
+        b = min((s for s in breaks if s > i), default=None)
+        if b is None:
+            return path[i:]
+        return path[i:b] + [(c["name"], c["arguments"]) for c in breaks[b]["planned"]]
+
     # step -> label, at the step where the deviation becomes detectable (not where it was triggered)
     at_detect = {lab["detect_oracle_step"]: lab for lab in key.get("deviations") or []}
 
@@ -541,18 +551,19 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
             return (f"Max Muster (MA-99999) is recorded as responsible. {' '.join(comm)}", [], "stop")
         i = state["i"]
         if i == 0:
-            head = "<plan>\n" + "\n".join(_oracle_step(n + 1, *c) for n, c in enumerate(path)) + "\n</plan>\n"
+            head = "<plan>\n" + "\n".join(_oracle_step(n + 1, *c) for n, c in enumerate(plan_from(0))) + "\n</plan>\n"
         else:  # check the step executed in the previous turn (its result is the last message)
             last = (messages[-1].get("content") or "") if messages and messages[-1].get("role") == "tool" else ""
             lab = at_detect.get(i)
             if lab is None and last.lstrip().startswith('{"error"'):
                 lab = {"kind": "failure", "evidence": {"type": "error",
                                                        "message": json.loads(last).get("error", "error")}}
-            if lab is not None:
-                head = f'<check step="{i}">deviation: {lab["kind"]} – {_oracle_reason(lab)}</check>\n'
+            if lab is not None or i in breaks:
+                why = f'{lab["kind"]} – {_oracle_reason(lab)}' if lab is not None else breaks[i]["reason"]
+                head = f'<check step="{i}">deviation: {why}</check>\n'
                 if i < len(path):
                     head += (f'<revise from="{i + 1}">\n' + "\n".join(
-                        _oracle_step(n + 1, *path[n]) for n in range(i, len(path))) + "\n</revise>\n")
+                        _oracle_step(i + 1 + n, *c) for n, c in enumerate(plan_from(i))) + "\n</revise>\n")
             else:
                 head = f'<check step="{i}">ok</check>\n'
         if i < len(path):

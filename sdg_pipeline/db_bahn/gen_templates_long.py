@@ -9,9 +9,10 @@ ticket rules as gen_templates.py. POOLS names the entity pool of every template 
 from __future__ import annotations
 
 from sdg_pipeline.db_bahn.gen_case import Case, delay_comm, is_open, most_urgent
-from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, inj_call, qual_for
+from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, inj_call, oc, qual_for
 from sdg_pipeline.db_bahn.gen_templates import (
-    TECH, crew_ids, delay, driver_of, dropout, due_date, first_free, not_assigned, random_base, search_driver)
+    PLAN_START, TECH, crew_ids, delay, driver_of, dropout, due_date, first_free, not_assigned, plan_assign,
+    plan_schedule, random_base, search_driver)
 from sdg_pipeline.db_bahn.tau2_domain.tools import DRIVER_ROLE
 
 OTHER_CAUSES = [c for c in DELAY_CAUSES if c != TECH]
@@ -30,9 +31,11 @@ def _drivers(crew: dict) -> list[str]:
     return [p["employee_id"] for p in crew["crew"] if p["role"] == DRIVER_ROLE]
 
 
-def _repair(c: Case, m: dict, due: str) -> tuple[bool, list[str]]:
+def _repair(c: Case, m: dict, due: str, before: tuple = (), after: tuple = (), step: int | None = None
+            ) -> tuple[bool, list[str]]:
     """Start the vehicle's one open repair order, or schedule a repair if it has none. Returns
-    (possible, ids to report); not possible if the choice would not be unique."""
+    (possible, ids to report); not possible if the choice would not be unique. The tickets name the open order
+    first, so having none rules out that step; before/after: planned calls around it, step: where `m` was read."""
     reps = [o for o in m["maintenance_orders"] if o["type"] == "repair" and o["status"] != "completed"]
     if len(reps) > 1 or any(not is_open(o) for o in reps):
         return False, []
@@ -41,6 +44,7 @@ def _repair(c: Case, m: dict, due: str) -> tuple[bool, list[str]]:
         return True, [reps[0]["order_id"]]
     if any(o["type"] == "repair" for o in m["maintenance_orders"]):
         return False, []
+    c.rules_out("the vehicle has no open repair order to start", *before, *PLAN_START, *after, step=step)
     c.schedule(m["vehicle_id"], "repair", due)
     return True, [m["vehicle_id"]]
 
@@ -117,6 +121,7 @@ def t_long_shift_cover(g: Gen, trip, r, inject, twin=False):
     p = c.do("get_employee_details", employee_id=emp.emp_id)
     new = emp.emp_id
     if not on:
+        c.rules_out(f"{emp.emp_id} is not on duty at {tt['departure']}", *plan_assign(z, emp.emp_id, DRIVER_ROLE))
         crew = c.do("get_train_crew", train_number=z)
         res = search_driver(c, trip, p["home_base"], at=tt["departure"])
         new = first_free(res, crew_ids(crew))
@@ -223,6 +228,8 @@ def t_long_depot_priority(g: Gen, pair, r, inject, twin=False):
     has = any(o["type"] == follow for o in m["maintenance_orders"])
     if not has:
         c.schedule(vid, follow, due)
+    else:
+        c.rules_out(f"the vehicle already has an order of type '{follow}'", *plan_schedule(vid, follow, due))
     return c.build(
         f"The depots {pair.a} and {pair.b} share one mobile team, which has time for a single job. Of all orders with status "
         f"'{status}' in the two depots, start the most urgent one (status 'in_progress'). The same vehicle "
@@ -243,7 +250,7 @@ def t_long_rotation_impact(g: Gen, mp, r, inject, twin=False):
     ma = c.do("get_maintenance_status", identifier=za)
     ms = [c.do("get_maintenance_status", identifier=z) for z in cand]
     vid = ma["vehicle_id"]
-    ok, ids = _repair(c, ma, due)
+    ok, ids = _repair(c, ma, due, before=tuple(c.calls[1:3]), step=1)
     if not ok:
         return None
     hit = [z for z, m in zip(cand, ms) if m["vehicle_id"] == vid]
@@ -275,9 +282,15 @@ def t_long_crew_request_mixed(g: Gen, trip, r, inject, twin=False):
     base = random_base(g, r)
     c = Case(g)
     crew = c.do("get_train_crew", train_number=z)
+    driver = oc("assign_crew", train_number=z, employee_id=emp.emp_id, role=DRIVER_ROLE)
+    extra = [oc("search_employees", role=CONDUCTOR_ROLE, home_base=base), *plan_assign(z, "<first free hit>", CONDUCTOR_ROLE)]
+    c.rules_out(f"{there.emp_id} is already on the crew", oc("get_employee_details", employee_id=emp.emp_id), driver,
+                oc("assign_crew", train_number=z, employee_id=there.emp_id, role=CONDUCTOR_ROLE), *extra)
     p = c.do("get_employee_details", employee_id=emp.emp_id)
     if ok:
         c.write("assign_crew", train_number=z, employee_id=emp.emp_id, role=DRIVER_ROLE)
+    else:
+        c.rules_out(f"{emp.emp_id} lacks the qualification {q}", driver, *extra)
     res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
     new = first_free(res, crew_ids(crew))
     if new is None:
@@ -337,7 +350,7 @@ def t_long_repair_or_start(g: Gen, trip, r, inject, twin=False):
     dl = c.do("get_delay", train_number=z)
     m = c.do("get_maintenance_status", identifier=z)
     if fault:
-        ok, ids = _repair(c, m, due)
+        ok, ids = _repair(c, m, due, after=(oc("get_timetable", train_number=z), oc("get_train_crew", train_number=z)))
         if not ok:
             return None
     else:
@@ -396,6 +409,9 @@ def t_long_shift_handover(g: Gen, trip, r, inject, twin=False):
     if end >= tt["arrival"]:
         if r.random() < 0.7:     # most trains end within the shift: keep the branch with the change frequent
             return None
+        c.rules_out(f"the shift lasts until {end}, so no second driver is needed",
+                    oc("search_employees", role=DRIVER_ROLE, home_base=p["home_base"], available_at=tt["arrival"]),
+                    *plan_assign(z, "<first suitable hit>", DRIVER_ROLE))
         comm = [drv[0], end, tt["arrival"], "no second driver"]
     else:
         res = search_driver(c, trip, p["home_base"], at=tt["arrival"])

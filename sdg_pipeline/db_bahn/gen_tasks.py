@@ -29,6 +29,7 @@ Usage (tau2 venv; db.json from seed_worldstate.py first):
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -105,6 +106,17 @@ ATOMIC = {L.t_long_one_driver_two_trains}
 MAX_CALLS = 11      # longer reference paths would not fit the turn limit of the harness with a recovery
 
 
+CREW_TOOLS = ("get_train_crew", "assign_crew", "search_employees", "get_employee_details")
+
+
+def crew_off_shift(task: dict, key: dict, trains: frozenset) -> bool:
+    """Does a task about crew involve one of the trains whose crew cannot be on shift at departure?"""
+    if not any(c["name"] in CREW_TOOLS for c in key["oracle_calls"]):
+        return False
+    used = {v for c in key["oracle_calls"] for v in c["arguments"].values()}
+    return any(z in used or re.search(rf"{re.escape(z)}(?!\d)", task["ticket"]) for z in trains)
+
+
 class Group(NamedTuple):
     gid: str
     template: str
@@ -133,7 +145,8 @@ def template_groups(g: Gen, spec: Spec, limit: int, stats: dict) -> list[Group]:
             r = rng(g.seed, "tpl", name, entity, v)
             return spec.fn(g, item, r, rng(g.seed, "scenario", name, entity, v).random() < spec.inject, twin=twin)
         res = act(False)
-        if res is None or res[0]["ticket"] in seen or len(res[1]["oracle_calls"]) > MAX_CALLS:
+        if res is None or res[0]["ticket"] in seen or len(res[1]["oracle_calls"]) > MAX_CALLS \
+                or crew_off_shift(*res, g.off_shift):
             continue
         twin = None
         if spec.fn in TWIN_TEMPLATES:
