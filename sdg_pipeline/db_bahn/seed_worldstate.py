@@ -263,18 +263,27 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
                        "start": f"{start:02d}:00", "end": f"{min(23, start + 8):02d}:00",
                        "base": employees[-1]["home_base"]})
 
-    # assignments: 1 train driver + 1-2 conductors per trip (seeded from the employee pool)
-    lok = [e["emp_id"] for e in employees if e["role"] == "train driver"] or [e["emp_id"] for e in employees]
-    zub = [e["emp_id"] for e in employees if e["role"] == "conductor"] or lok
-    drivers = [e for e in employees if e["role"] == "train driver"]
+    # assignments: 1 train driver + 1-2 different conductors per trip (seeded from the employee pool).
+    # The world must not contradict the rules by itself (WP2): an assigned driver holds the qualification
+    # the policy demands for the product (rule 3), and the whole crew is on shift when the train departs.
+    # Where nobody suitable is on shift (departures outside every shift window) the crew is drawn as if the
+    # time did not matter; off_shift_trips() counts these trains, nothing is forced.
+    span = {s["emp_id"]: (s["start"], s["end"]) for s in shifts}
+    drivers = [e for e in employees if e["role"] == "train driver"] or employees
+    conductors = [e["emp_id"] for e in employees if e["role"] == "conductor"] or [e["emp_id"] for e in drivers]
     qualified = {q: ids for q in ("ICE", "IC", "EC")
                  if (ids := [e["emp_id"] for e in drivers if q in e["qualifications"]])}
+
+    def on_shift(ids: list[str], dep: str) -> list[str]:
+        return [i for i in ids if span[i][0] <= dep <= span[i][1]] or ids
+
     assignments = []
     for t in trips:
         r = rng(seed, "assign", t["trip_id"])
-        # an assigned driver must hold the qualification the policy demands for the product (rule 3)
-        fit = qualified.get(t["product"], lok)
-        crew = [(r.choice(fit), "train driver")] + [(r.choice(zub), "conductor") for _ in range(r.randint(1, 2))]
+        fit = on_shift(qualified.get(t["product"], [e["emp_id"] for e in drivers]), t["dep_time"])
+        crew = [(r.choice(fit), "train driver")]
+        zub = on_shift(conductors, t["dep_time"])
+        crew += [(emp, "conductor") for emp in r.sample(zub, min(len(zub), r.randint(1, 2)))]
         for emp, role in crew:
             assignments.append({"assignment_id": f"AS-{len(assignments)}", "trip_id": t["trip_id"],
                                 "emp_id": emp, "role": role})
@@ -282,6 +291,14 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
     return {"vehicles": vehicles, "delays": delays, "positions": positions,
             "maintenance_orders": maintenance, "employees": employees, "shifts": shifts,
             "assignments": assignments}
+
+
+def off_shift_trips(trips: list[dict], shifts: list[dict], assignments: list[dict]) -> list[str]:
+    """Trains with at least one crew member who is not on shift at the scheduled departure."""
+    span = {s["emp_id"]: (s["start"], s["end"]) for s in shifts}
+    dep = {t["trip_id"]: t["dep_time"] for t in trips}
+    return sorted({a["trip_id"] for a in assignments
+                   if not span[a["emp_id"]][0] <= dep[a["trip_id"]] <= span[a["emp_id"]][1]})
 
 
 def main():
@@ -323,6 +340,8 @@ def main():
     digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     counts = {k: len(v) for k, v in db.items() if isinstance(v, (list, dict)) and k != "meta"}
+    print(f"trains whose crew cannot be on shift at departure: "
+          f"{len(off_shift_trips(real['trips'], synth['shifts'], synth['assignments']))} of {len(real['trips'])}")
     print(f"wrote {out} ({out.stat().st_size / 1e6:.1f} MB) sha256={digest}")
     for k, v in counts.items():
         print(f"  {k:20s}: {v}")
