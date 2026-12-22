@@ -5,13 +5,14 @@ rollouts) run on a deterministic sample per template, the structural ones on the
 
 import copy
 import json
+import re
 from collections import Counter, defaultdict
 
 import pytest
 
 pytest.importorskip("tau2")
 
-from sdg_pipeline.db_bahn import deviations as dv  # noqa: E402
+from sdg_pipeline.db_bahn import deviations as dv, gen_tasks as gt  # noqa: E402
 
 SPLITS = ("test", "dev", "rl_train", "sft_train")
 
@@ -53,6 +54,14 @@ def _sample(pairs, keys, per_template=3):
     return [pid for tpl in sorted(by_tpl) for pid in by_tpl[tpl][:per_template]]
 
 
+def _per_recipe(pairs, keys, n):
+    by = defaultdict(list)
+    for pid in sorted(pairs):
+        for lab in keys[pairs[pid]["manipulated"]]["deviations"]:
+            by[lab["recipe"]].append(pid)
+    return [pid for r in sorted(by) for pid in by[r][:n]]
+
+
 # --- structure (whole pool) ------------------------------------------------------------------------
 def test_every_labelled_task_has_exactly_one_twin(wp2, pairs):
     for tid, k in wp2.items():
@@ -83,37 +92,129 @@ def test_twins_land_in_the_same_split_and_splits_are_clean(wp2, splits, pairs):
         assert {wp2[t]["template"] for t in splits[name]} == templates, f"template missing in {name}"
 
 
-def test_injected_twins_differ_only_in_the_injection(tasks, wp2, pairs):
-    """An environment-injected pair: identical ticket and criteria; the manipulated task adds exactly one
-    injection, one recovery call on the reference path and, for a swapped write, the stray gold write."""
+def test_injected_twins_share_ticket_and_scenario(tasks, wp2, pairs):
+    """The manipulated task has the ticket and the scenario of its twin plus the injections of its labels. The
+    target differs only where a change falls away: refused, already made, impossible, or for a renamed train."""
     for pid, m in pairs.items():
-        mt, tt = tasks[m["manipulated"]], tasks[m["twin"]]
-        mk, tk = wp2[m["manipulated"]], wp2[m["twin"]]
         if not m["manipulated"].endswith("__dev"):
             continue
-        assert mt["ticket"] == tt["ticket"]
+        mt, tt = tasks[m["manipulated"]], tasks[m["twin"]]
+        mk, tk = wp2[m["manipulated"]], wp2[m["twin"]]
+        assert mt["ticket"] == tt["ticket"], pid
         mi = (mt.get("initial_state") or {}).get("initialization_actions") or []
         ti = (tt.get("initial_state") or {}).get("initialization_actions") or []
-        assert mi[:-1] == ti and mi[-1]["func_name"] in ("inject_deviation", "inject_transient_fault"), pid
-        a = copy.deepcopy(mt["evaluation_criteria"]); b = copy.deepcopy(tt["evaluation_criteria"])
-        stray = [x for x in a.get("actions") or [] if str(x.get("action_id", "")).endswith("_stray")]
-        a["actions"] = [x for x in a.get("actions") or [] if x not in stray] or b.get("actions")
-        assert a == b and len(stray) <= 1, pid
-        assert len(mk["oracle_calls"]) == len(tk["oracle_calls"]) + 1, pid
-        drop = {"deviations", "twin_role", "oracle_calls", "expected_calls", "injected"}
-        assert {f: v for f, v in mk.items() if f not in drop} == {f: v for f, v in tk.items() if f not in drop}, pid
+        assert mi[:len(ti)] == ti, pid
+        assert len(mi) - len(ti) + len(mk.get("action_injections") or []) == len(mk["deviations"]) in (1, 2), pid
+        if not {lab["recipe"] for lab in mk["deviations"]} & set(dv.ALONE):
+            assert mt["evaluation_criteria"] == tt["evaluation_criteria"], pid
+            assert mk["expected_tools"] == tk["expected_tools"], pid
+        assert mk["level"] == tk["level"], pid
 
 
-def test_all_three_kinds_are_represented(wp2):
-    kinds = Counter(lab["kind"] for k in wp2.values() for lab in k["deviations"])
-    assert set(kinds) == {"failure", "departure", "wrong_state"}, kinds
+def test_labels_are_complete(wp2):
+    seen = set()
+    for tid, k in wp2.items():
+        for lab in k["deviations"]:
+            assert lab["recipe"] in dv.RECIPES[lab["kind"]], tid
+            assert lab["position"] in ("early", "middle", "late") and lab["subtlety"] in ("obvious", "subtle"), tid
+            assert lab["held_out"] == (lab["recipe"] in dv.HELD_OUT), tid
+            assert 0 <= lab["delay"] == lab["detect_oracle_step"] - lab["trigger"]["oracle_step"] <= dv.MAX_DELAY, tid
+            assert (lab["source"] == "injected_action") == (lab["kind"] == "departure"), tid
+            seen.add((lab["kind"], lab["recipe"]))
+    assert seen == {(kind, r) for kind, rs in dv.RECIPES.items() for r in rs}, "a recipe never occurs"
+
+
+def test_held_out_recipes_only_in_test(wp2, splits):
+    assert {next(kind for kind, rs in dv.RECIPES.items() if r in rs) for r in dv.HELD_OUT} == set(dv.KINDS)
+    for name in SPLITS:
+        held = {lab["recipe"] for t in splits[name] for lab in wp2[t]["deviations"] if lab["held_out"]}
+        assert held == (set(dv.HELD_OUT) if name == "test" else set()), name
+
+
+def test_quotas_hold_in_every_split(wp2, splits):
+    import yaml
+    cfg = yaml.safe_load(gt.CONFIG.read_text(encoding="utf-8"))
+    assert gt.check_targets(wp2, splits, cfg, cfg["mix"], counts=False) == []
+    man = [k for k in wp2.values() if k["twin_role"] == "manipulated"]
+    two = sum(len([x for x in k["deviations"] if x["recipe"] != "rejected_proposal"]) > 1 for k in man) / len(man)
+    assert 0.05 <= two <= 0.15
+
+
+def test_both_outcomes_of_a_condition_are_frequent(wp2):
+    """If a condition nearly always held, a model could act without checking it."""
+    for name, fact in (("t_action_inspection_conditional", "write"), ("t_action_replacement", "assigned"),
+                       ("t_action_shared_vehicle_maintenance", "same"), ("t_info_connection", "reachable")):
+        vals = [k["facts"][fact] for k in wp2.values() if k["template"] == name and k["twin_role"] != "manipulated"]
+        assert 0.2 <= sum(vals) / len(vals) <= 0.8, (name, vals)
+
+
+def test_no_crew_task_uses_a_train_whose_crew_is_off_shift(tasks, wp2, master):
+    from sdg_pipeline.db_bahn.gen_tasks_lib import off_shift_trains
+    trains = frozenset(off_shift_trains(master))
+    assert trains
+    assert not [t for t in wp2 if wp2[t]["twin_role"] != "manipulated" and gt.crew_off_shift(tasks[t], wp2[t], trains)]
+
+
+# --- no hints in anything the agent reads -----------------------------------------------------------
+HINTS = re.compile(
+    r"deviat|malformed|outdated|out of date|stale|disagree|contradict|inconsisten|corrupt|truncat\w* result|wrong (entity|train|value)|"
+    r"unexpected|be careful|watch out|double.check|not (been )?saved|may (fail|be rejected)|renumber|runs under another|"
+    r"on hold|temporar|try again|retry|other(wise)? (number|report)", re.IGNORECASE)
+TOOL_NAMES = re.compile(r"\b(get|search|list|check|set|assign|schedule)_[a-z_]+\b")
+
+
+def test_tickets_give_no_hint_and_name_no_tool(tasks):
+    for tid, t in tasks.items():
+        assert not HINTS.search(t["ticket"]), (tid, t["ticket"])
+        assert not TOOL_NAMES.search(t["ticket"]), (tid, t["ticket"])
+
+
+def test_policy_and_tool_descriptions_give_no_hint(dom):
+    env = dom.get_environment(solo_mode=True)
+    texts = {"policy": env.get_policy(), **{t.name: json.dumps(t.openai_schema) for t in env.get_tools()}}
+    for name, text in texts.items():
+        assert not HINTS.search(text), (name, HINTS.search(text))
+
+
+# --- the full build stops on a missed target ----------------------------------------------------------
+@pytest.mark.parametrize("profile,stops", [("full", True), ("small", False)])
+def test_only_the_full_build_fails_on_a_missed_target(monkeypatch, tmp_path, profile, stops):
+    monkeypatch.setattr(gt, "build", lambda *a, **k: ([], {}, {}, "report", ["test: 99 pairs with failure, target 100"]))
+    monkeypatch.setattr("sys.argv", ["gen_tasks.py", "--profile", profile, "--out-dir", str(tmp_path)])
+    if stops:
+        with pytest.raises(SystemExit, match="misses its targets"):
+            gt.main()
+        assert not list(tmp_path.iterdir()), "nothing may be written"
+    else:
+        gt.main()
+        assert (tmp_path / "tasks.json").exists()
+
+
+def test_targets_notice_every_kind_of_gap(wp2, splits):
+    import yaml
+    cfg = yaml.safe_load(gt.CONFIG.read_text(encoding="utf-8"))
+    missed = gt.check_targets(wp2, splits, cfg, cfg["mix"])       # the small pool cannot reach the full numbers
+    for part in [f"pairs with {k}, target 100" for k in dv.KINDS] + [f"held-out pairs with {k}" for k in dv.KINDS]:
+        assert any(m.startswith("test") and part in m for m in missed), part
+    leaked = {**splits, "dev": splits["dev"] + splits["test"]}
+    assert "dev: held-out recipes used outside test" in gt.check_targets(wp2, leaked, cfg, cfg["mix"], counts=False)
+
+
+def test_levels_follow_the_points(wp2):
+    from sdg_pipeline.db_bahn.gen_case import EASY_MAX, MEDIUM_MAX
+    for tid, k in wp2.items():
+        d = k["difficulty"]
+        assert d["points"] == d["chain"] + d["conditions"] + max(0, d["constraints"] - 1) + d["lookups"] + d["ruled_out"], tid
+        if k["twin_role"] == "twin" and not k["pair_id"] == tid:
+            continue        # the valid variant of a rejected request takes the level of its pair
+        assert k["level"] == d["level"] == ("easy" if d["points"] <= EASY_MAX else "medium" if d["points"] <= MEDIUM_MAX else "hard")
 
 
 # --- labels (sample, replayed independently) ------------------------------------------------------
-def test_labels_hold_on_replay(master, tasks, wp2, pairs):
+def test_labels_hold_on_replay_of_every_recipe(master, tasks, wp2, pairs):
     """The deviation fires at its trigger, is detectable from the stated evidence at its detect step, and
     the twin path shows none."""
-    for pid in _sample(pairs, wp2):
+    for pid in sorted(set(_sample(pairs, wp2, 2)) | set(_per_recipe(pairs, wp2, 4))):
         m = pairs[pid]
         probs = dv.check_labels(master, tasks[m["manipulated"]], wp2[m["manipulated"]],
                                 twin=(tasks[m["twin"]], wp2[m["twin"]]))
@@ -136,43 +237,79 @@ def test_a_planted_wrong_label_is_caught(master, tasks, wp2, pairs):
 
 
 # --- the oracle solves both twins and its checks follow the labels -------------------------------
-def test_oracle_solves_both_twins_with_checks_at_the_labelled_steps(tasks, wp2, pairs):
+def _run(t, k):
     from agent_format.parser import parse_trace
     from sdg_pipeline.db_bahn.rollout import make_oracle, run_rollout
-    for pid in _sample(pairs, wp2, 2):
+    rec = run_rollout(t, k, make_oracle(t, k), max_turns=20, rollout_timeout_s=120)
+    return rec, parse_trace(rec["messages"])
+
+
+def test_oracle_solves_both_twins_with_checks_at_the_labelled_steps(tasks, wp2, pairs):
+    """The scripted agent plans the branch the ticket names first, so it also reports a plan mismatch at every
+    fork whose other branch applies."""
+    for pid in sorted(set(_sample(pairs, wp2, 1)) | set(_per_recipe(pairs, wp2, 2))):
         for role, tid in sorted(pairs[pid].items()):
             t, k = tasks[tid], wp2[tid]
-            rec = run_rollout(t, k, make_oracle(t, k), max_turns=20, rollout_timeout_s=120)
+            rec, tr = _run(t, k)
             assert rec["score"]["score"] == 1.0, (tid, rec["score"])
-            tr = parse_trace(rec["messages"])
             assert tr.format_valid, (tid, tr.format_errors)
-            dev_steps = sorted(c.step for c in tr.checks if c.verdict == "deviation")
-            assert dev_steps == sorted(lab["detect_oracle_step"] for lab in k["deviations"]), (tid, dev_steps)
-            assert [c.kind for c in tr.checks if c.verdict == "deviation"] == \
-                [lab["kind"] for lab in sorted(k["deviations"], key=lambda x: x["detect_oracle_step"])], tid
+            want = {f["oracle_step"]: "plan_mismatch" for f in k["plan_forks"]}
+            want.update({lab["detect_oracle_step"]: lab["kind"] for lab in k["deviations"]})
+            assert {c.step: c.kind for c in tr.checks if c.verdict == "deviation"} == want, tid
 
 
-def test_no_wrong_state_on_write_results(wp2):
-    """A corrupted write echo has no coherent recovery (redoing the write duplicates it): never generated."""
-    for tid, k in wp2.items():
-        for lab in k["deviations"]:
-            if lab["kind"] == "wrong_state":
-                assert lab["trigger"]["tool"] not in dv.WRITE_TOOLS, tid
+def test_a_plan_that_covers_both_cases_needs_no_revision(dom, tasks, wp2):
+    """The verdict at a fork depends on the plan: with an "if ... otherwise" step the same result is "ok"."""
+    from agent_format.parser import parse_trace
+    from evaluation.trajectory_reward import score_trajectory
+    from tests.db_bahn_helpers import oracle_trace
+    tid = next(i for i, k in sorted(wp2.items()) if k["template"] == "t_action_replacement"
+               and k["twin_role"] != "manipulated" and not k["facts"]["assigned"])
+    t, k = tasks[tid], wp2[tid]
+    msgs = oracle_trace(dom, t, k)
+    turns = [m for m in msgs if m["role"] == "assistant"]
+    turns[0]["content"] = ("<plan>\n1. get_train_crew(...) | expect: the crew without a driver\n"
+                           "2. get_employee_details(...) | expect: role and qualifications\n"
+                           "3. if qualified: assign_crew(...), otherwise: nothing | expect: the assignment\n</plan>")
+    turns[1]["content"] = '<check step="1">ok</check>'
+    msgs.append({"role": "assistant", "content": '<check step="2">ok</check>\n' + "; ".join(t["evaluation_criteria"]["communicate_info"])})
+    tr = parse_trace(msgs)
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
+    assert score_trajectory(t, msgs, k)["score"] == 1.0
 
 
-def test_candidates_never_corrupt_a_write_echo(master, tasks, wp2):
-    pools = dv.ValuePools(master, 42)
-    checked = 0
-    for tid in sorted(wp2):
-        k = wp2[tid]
-        if k["twin_role"] != "twin" or not any(c["name"] in dv.WRITE_TOOLS for c in k["oracle_calls"]):
+def test_a_label_names_the_exact_call_of_a_for_each_step(dom, tasks, wp2):
+    """trigger.match finds the call, the parser says which item it is: 2.2, not only step 2."""
+    from agent_format.parser import parse_trace
+    from sdg_pipeline.db_bahn.action_injection import call_matches
+    from tests.db_bahn_helpers import oracle_trace
+    done = 0
+    for tid, k in sorted(wp2.items()):
+        labs = k["deviations"]
+        if k["template"] != "t_info_delay_search" or len(labs) != 1 or labs[0]["trigger"]["oracle_step"] < 3 \
+                or labs[0]["trigger"]["tool"] != "get_delay" or labs[0]["kind"] == "departure":
             continue
-        for cand in dv.candidates(master, pools, tasks[tid], k)["wrong_state"]:
-            assert cand["lazy_corrupt"][1]["name"] not in dv.WRITE_TOOLS, tid
-        checked += 1
-        if checked >= 20:
-            break
-    assert checked
+        msgs = oracle_trace(dom, tasks[tid], k)
+        next(m for m in msgs if m["role"] == "assistant")["content"] = (
+            "<plan>\n1. search_trains(...) | expect: the late trains\n"
+            "2. for each train from step 1: get_delay(train) | expect: its delay\n</plan>")
+        acts = parse_trace(msgs).actions
+        a = next(a for a in acts if call_matches(labs[0]["trigger"], a.tool, a.arguments))
+        assert (a.step, a.item) == (2, labs[0]["trigger"]["oracle_step"] - 1), tid
+        done += 1
+    if not done:
+        pytest.skip("no such task in this pool")
+
+
+@pytest.mark.parametrize("recipe", ["permission_denied", "already_in_place", "no_candidate"])
+def test_missing_the_deviation_of_a_changed_target_fails(tasks, wp2, pairs, recipe):
+    """Whoever follows the twin's path on a manipulated task whose target changed must not be rewarded."""
+    from sdg_pipeline.db_bahn.rollout import make_oracle, run_rollout
+    pid = _per_recipe(pairs, {i: {**k, "deviations": [x for x in k["deviations"] if x["recipe"] == recipe]}
+                              for i, k in wp2.items()}, 1)[0]
+    man, twin = pairs[pid]["manipulated"], pairs[pid]["twin"]
+    rec = run_rollout(tasks[man], wp2[man], make_oracle(tasks[twin], {**wp2[twin], "plan_forks": []}), 20, 120)
+    assert rec["score"]["score"] == 0.0
 
 
 def test_replay_copy_isolates_every_mutation(master):
@@ -189,7 +326,13 @@ def test_replay_copy_isolates_every_mutation(master):
                  if o.status != "completed")
     a.set_maintenance_status(order.order_id, "overdue" if order.status != "overdue" else "planned")
     a.schedule_maintenance(order.vehicle_id, "inspection", "2026-07-08 08:00")
-    a.inject_transient_fault("get_delay")
+    vid = next(iter(sorted(master.vehicles)))
+    a.inject_existing_order(vid, "repair", "2026-07-09 08:00")
+    a.inject_no_candidate(role="conductor", home_base=sorted(master.employees.values(), key=lambda e: e.emp_id)[0].home_base)
+    trains, bases = [t.train_number for t in master.trips.values()], {i: e.home_base for i, e in master.employees.items()}
+    a.inject_renumbering(trip.train_number, "ICE 99999")
     a.inject_deviation("entity_swap", "get_delay", {}, arg="train_number", value=trip.train_number)
     assert master.get_hash() == before == b.db.get_hash() != a.db.get_hash()
-    assert not master._transient and not master._deviations and not b.db._deviations
+    assert not master._deviations and not b.db._deviations and not master._renumbered and not b.db._renumbered
+    assert trains == [t.train_number for t in master.trips.values()]
+    assert bases == {i: e.home_base for i, e in master.employees.items()}

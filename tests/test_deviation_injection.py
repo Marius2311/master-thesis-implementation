@@ -52,7 +52,7 @@ def test_value_corrupt_changes_the_result_not_the_db(trains):
     clean = get_environment(solo_mode=True)
     true = clean.use_tool("get_timetable", train_number=a)
     env = _env({"recipe": "value_corrupt", "tool": "get_timetable", "match": {"train_number": a},
-                "id_field": "train_number", "id_value": a, "field": "destination", "value": "Nowhere Hbf"})
+                "id_field": "train_number", "id_value": a, "fields": {"destination": "Nowhere Hbf"}})
     assert env.use_tool("get_timetable", train_number=a)["destination"] == "Nowhere Hbf"
     assert env.use_tool("get_timetable", train_number=a)["destination"] == true["destination"]
     assert env.tools.db.get_hash() == clean.tools.db.get_hash()
