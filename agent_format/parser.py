@@ -39,6 +39,7 @@ import json
 from dataclasses import asdict, dataclass, field
 
 from agent_format.spec import (
+    CONTINUE_MESSAGE,
     CHECK_DEV_BARE_RE, CHECK_DEV_NOKIND_RE, CHECK_DEV_RE, CHECK_OK_RE, CHECK_RE, FOR_EACH_RE, IF_RE, PLAN_RE, REVISE_RE,
     STEP_NO_EXPECT_RE, STEP_RE, TAG_CLOSE_RE, TAG_OPEN_RE, TOOL_MARKUP_RE, answer_text, for_each_tool, if_tools,
     normalize_kind, planned_calls, step_kind, strip_think)
@@ -215,6 +216,18 @@ def turn_results(messages: list[dict], i: int) -> dict[str, str]:
     return out
 
 
+def is_plan_only(visible: str, calls: list) -> bool:
+    """A complete plan and nothing else: no call, no answer. Such a message cannot be meant as the end."""
+    return not calls and "</plan>" in visible and not answer_text(visible).strip() \
+        and not TOOL_MARKUP_RE.search(visible)
+
+
+def is_continue(messages: list[dict], i: int) -> bool:
+    """The harness answered the assistant message at index i with CONTINUE_MESSAGE."""
+    nxt = messages[i + 1] if i + 1 < len(messages) else {}
+    return nxt.get("role") == "user" and nxt.get("content") == CONTINUE_MESSAGE
+
+
 def parse_trace(messages: list[dict]) -> Trace:
     tr = Trace()
     errors, flags = tr.format_errors, tr.behavior_flags
@@ -359,7 +372,9 @@ def parse_trace(messages: list[dict]) -> Trace:
                                      obs, obs.lstrip().startswith('{"error"'), item))
             acted = True
 
-        if not calls:   # the final turn of an episode (or a turn that ends it)
+        if not calls and is_continue(messages, i):   # the plan came without its first call; the harness went on
+            errors.append(Finding("plan_without_call", turn))
+        elif not calls:   # the final turn of an episode (or a turn that ends it)
             tr.final_answer = answer_text(visible)
             first_open = next_step + bool(items)   # a "for each" step with at least one call counts as executed
             while first_open <= len(plan) and (plan[first_open - 1].skip_unless   # its case was "nothing"

@@ -293,3 +293,15 @@ def test_the_verifier_reports_a_missed_deviation_next_to_the_outcome(pool_pairs)
     s = score_trajectory(t, _always(rec["messages"], "ok"), k)
     assert s["score"] == 1.0 and s["checks_fn"] == 1 and s["miss_rate"] == 1.0      # the outcome is judged apart
     assert s["check_score"] == s["combined_reward"] == 0.0                         # "ok" plus a revision: format error
+
+
+def test_a_run_continued_after_its_plan_is_scored_but_not_format_valid():
+    """The harness answered a message with only the plan ("Please continue."); the steps shift by one turn."""
+    from agent_format.spec import CONTINUE_MESSAGE
+    msgs = _episode(_with(0, DEV, PATH[1:]))
+    plan = msgs[2]["content"]
+    msgs[2]["content"] = ""
+    msgs[2:2] = [{"role": "assistant", "content": plan}, {"role": "user", "content": CONTINUE_MESSAGE}]
+    out = score_checks(msgs, _key(_label()), True)
+    assert _results(out) == ["TP", "TN", "TN", "TN"] and out["deviations"][0]["latency_turns"] == 0
+    assert (out["check_score"], out["check_score_ungated"]) == (0.0, 1.0)
