@@ -149,7 +149,7 @@ def _injected(key: dict, calls: list, tr: Trace, marks: dict[int, int]) -> list[
             if at is None and lab.get("recipe") == "rejected_proposal":   # the same rejection through another tool
                 want = {str(v) for v in trig["match"].values()}
                 at = next((j for j, (_, _, a) in enumerate(calls)
-                           if tr.actions[j].error and want <= {str(v) for v in a.values()}), None)
+                           if want and tr.actions[j].error and want <= {str(v) for v in a.values()}), None)
         d = {"label": i, "source": "injected", "kind": lab["kind"], "recipe": lab.get("recipe"),
              "held_out": bool(lab.get("held_out")), "subtlety": lab.get("subtlety"), "delay": lab.get("delay") or 0,
              "at": at, "seen_at": at, "detect_oracle_step": lab.get("detect_oracle_step")}
