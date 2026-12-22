@@ -149,3 +149,52 @@ def test_generation_refuses_the_test_split_and_evaluations(tmp_path):
     f.write_text(json.dumps({"task_id": "t", "sample_idx": 0, "generation": {}}) + "\n", encoding="utf-8")
     with pytest.raises(SystemExit, match="not an evaluation"):
         eval_report.load(str(f))
+
+
+# --- a message with only the plan (every rollout, not only the training-data mode) ------------------
+def _plan_first(t, times=1):
+    """The oracle, but its first `times` messages hold only the plan."""
+    def call(messages, tools):
+        n = sum(m["role"] == "assistant" for m in messages)
+        oracle = make_oracle(t.task, t.key)
+        for _ in range(max(0, n - times)):
+            oracle(messages, tools)
+        text, calls, fr = oracle(messages, tools)
+        if n < times:
+            return text.split("<tool_call>")[0], calls, fr
+        return text[text.index("</plan>") + 7:] if n == times else text, calls, fr
+    return call
+
+
+def test_a_run_goes_on_once_after_a_message_with_only_the_plan(tasks, keys, pair):
+    from agent_format.spec import CONTINUE_MESSAGE
+    from evaluation.trajectory_reward import score_trajectory
+    from sdg_pipeline.db_bahn.rollout import run_rollout
+    for tid in pair:
+        t = Teacher(tasks[tid], keys[tid], None)
+        res = run_rollout(tasks[tid], keys[tid], _plan_first(t), 20, 120)
+        assert res["continued_after_plan"] and res["finish_reason"] == "final_answer"
+        assert [m["content"] for m in res["messages"] if m["role"] == "user"][1:] == [CONTINUE_MESSAGE]
+        assert res["score"]["score"] == 1.0 == score_trajectory(tasks[tid], res["messages"], keys[tid])["score"]
+        tr = parse_trace(res["messages"])      # solved, but never training data
+        assert [e.code for e in tr.format_errors] == ["plan_without_call"] and not tr.behavior_flags
+        assert usable(res, keys[tid]) == ["format_invalid"]
+    # a second time it ends
+    res = run_rollout(tasks[tid], keys[tid], _plan_first(t, times=9), 20, 120)
+    assert sum(m["role"] == "assistant" for m in res["messages"]) == 2 and res["score"]["score"] == 0.0
+    assert {"plan_without_call", "plan_without_action"} <= {e.code for e in parse_trace(res["messages"]).format_errors}
+
+
+def test_only_a_bare_plan_continues(tasks, keys, pair):
+    from sdg_pipeline.db_bahn.rollout import run_rollout
+    plan = "<plan>\n1. get_delay(train_number=\"ICE 1\") | expect: the delay\n</plan>"
+    for text in (plan + "\nThe train is on time.", "The train is on time.", plan.replace("</plan>", "")):
+        res = run_rollout(tasks[pair[1]], keys[pair[1]], lambda m, t: (text, [], "stop"), 20, 120)
+        assert "continued_after_plan" not in res and sum(m["role"] == "user" for m in res["messages"]) == 1
+
+
+def test_the_training_data_mode_samples_a_bare_plan_again(tasks, keys, pair):
+    t, res = _solve(tasks, keys, pair[1], lambda turn, n, text:
+                    text.split("<tool_call>")[0] if turn == 0 and n == 1 else text)
+    assert res["generation"]["usable"] and res["generation"]["turns_rejected"] == {"plan_without_action": 1}
+    assert "continued_after_plan" not in res

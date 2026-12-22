@@ -219,13 +219,15 @@ FOREIGN = re.compile(r"[\u0370-\u05ff\u0600-\u06ff\u0e00-\u0e7f\u3040-\u30ff\u34
 
 
 def stops(recs, traces):
-    """Runs that ended with a plan and no tool call, apart from how well the model solves what it does start; and
-    runs with characters of another script in the visible text or in the reasoning."""
+    """Runs in which the model wrote only the plan: how many the harness continued (one neutral message) and solved,
+    and how many never called a tool, apart from how well the model solves what it does start. And runs with characters of another script in the visible text or in the reasoning."""
     plan_only = [any(f.code == "plan_without_action" for f in t.format_errors) for t in traces]
     solved = [r["score"]["score"] == 1.0 for r in recs]
     going = [s for s, p in zip(solved, plan_only) if not p]
     texts = [[extract_think(m.get("content") or "") for m in r["messages"] if m["role"] == "assistant"] for r in recs]
-    return {"stopped_after_plan": sum(plan_only), "without_any_tool_call": sum(not t.actions for t in traces),
+    cont = [bool(r.get("continued_after_plan")) for r in recs]
+    return {"continued_after_plan": sum(cont), "continued_and_solved": sum(c and s for c, s in zip(cont, solved)),
+            "stopped_after_plan": sum(plan_only), "without_any_tool_call": sum(not t.actions for t in traces),
             "solved_if_not_stopped": round(sum(going) / len(going), 3) if going else None,
             "foreign_script_visible": sum(any(FOREIGN.search(v) for _, v in t) for t in texts),
             "foreign_script_reasoning": sum(any(FOREIGN.search(k or "") for k, _ in t) for t in texts)}

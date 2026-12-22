@@ -62,9 +62,9 @@ except ImportError:
 from sdg_pipeline.db_bahn.action_injection import MARK, ActionInjector, intended_calls, strip_marks
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
-from agent_format.parser import turn_results
+from agent_format.parser import is_plan_only, turn_results
 from agent_format.prompt import build_system_prompt
-from agent_format.spec import TOOL_MARKUP_RE
+from agent_format.spec import CONTINUE_MESSAGE, TOOL_MARKUP_RE
 from data_pipeline.common import load_config
 from evaluation.trajectory_reward import score_trajectory
 
@@ -654,6 +654,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     finish = "max_turns"
     truncated = False
     tail_total = n_unparsed = 0
+    continued = False
     for _ in range(max_turns):
         if time.time() - t0 > rollout_timeout_s:
             finish = "timeout"
@@ -703,6 +704,13 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
         if fr == "refusal":  # Claude API safety decline (HTTP 200, stop_reason refusal) — not an answer
             finish = "refusal"
             break
+        # the plan alone, without the first call: go on once, the same for every model. The episode stays
+        # format-invalid (plan_without_call), so it never becomes training data. With a gate the turn was rejected.
+        if not lost and not continued and is_plan_only(clean, calls) \
+                and not any(m.get("tool_calls") for m in messages):
+            continued = True
+            messages.append({"role": "user", "content": CONTINUE_MESSAGE})
+            continue
         if not calls:
             if lost:  # the model wanted to act, nobody could read the call
                 finish = "tool_format_error"
@@ -722,6 +730,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     res = {"messages": messages, "score": score, "finish_reason": finish,
            "truncated": truncated, "degen": degen_stats(messages),
            "roleplay_tail_chars": tail_total, "n_unparsed_calls": n_unparsed,
+           **({"continued_after_plan": True} if continued else {}),
            "wall_s": round(time.time() - t0, 2)}
     if hasattr(teacher_call, "api_calls"):  # API backend: per-call token usage (cost) — absent on every other path
         res["api_calls"] = list(teacher_call.api_calls)
@@ -1220,6 +1229,7 @@ def main():
                "wall_s": res["wall_s"],
                **({"api_calls": res["api_calls"]} if "api_calls" in res else {}),
                **({"usage": res["usage"]} if "usage" in res else {}),
+               **({"continued_after_plan": True} if res.get("continued_after_plan") else {}),
                **({"generation": res["generation"]} if "generation" in res else {}),
                "messages": res["messages"]}
         with lock:
