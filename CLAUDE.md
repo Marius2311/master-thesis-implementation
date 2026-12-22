@@ -13,6 +13,7 @@ It compares SFT, RL and SFT→RL plus two ablations under equal conditions, in a
 ## Layout
 - `sdg_pipeline/db_bahn/`: world seeding, task templates and generation (answer keys, faults, splits), teacher rollout harness.
 - `sdg_pipeline/db_bahn/tau2_domain/`: the τ² domain (tools, injections, assertions, policy).
+- `agent_format/`: the output format of the target behaviour (O1): spec, the one system-prompt builder for every condition and model, the trace parser. Spec: `docs/agent-format.md`.
 - `evaluation/`: the deterministic verifier (`trajectory_reward.py`), the GRPO reward seam, eval reports, benchmark harnesses (`benchmarks/bfcl`, `benchmarks/tau2`).
 - `data_pipeline/`: converting traces into training data and assembling the SFT mix.
 - `training_pipeline/`: SFT (LoRA, multi-turn collator) and GRPO on verl.

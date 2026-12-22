@@ -18,7 +18,7 @@ def test_rescore_replaces_only_stale_scores(dom, tasks, keys, pick, tmp_path):
     task, key = tasks[tid], keys[tid]
     comm = task["evaluation_criteria"]["communicate_info"]
     assert any(" " in c for c in comm), "case needs a communicate item with a space"
-    good_msgs = oracle_trace(dom, task, key) + [{"role": "assistant", "content": "Ergebnis: " + "; ".join(comm) + "."}]
+    good_msgs = oracle_trace(dom, task, key) + [{"role": "assistant", "content": "Result: " + "; ".join(comm) + "."}]
     score = score_trajectory(task, good_msgs, key)
     assert score["score"] == 1.0, f"precondition: the oracle answer passes: {score}"
     typo_msgs = copy(good_msgs)

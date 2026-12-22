@@ -1,9 +1,14 @@
 """
 sdg_pipeline/db_bahn/gen_tasks_lib.py
 =====================================
-Shared infrastructure for the task generator (split out of gen_tasks.py 2026-07-15,
-output verified byte-identical): vocab constants, the Gen eligibility-pool builder and
-the task/answer-key building blocks used by every template in gen_templates_easy/hard.py.
+Shared infrastructure for the task generator: vocab constants, the Gen eligibility-pool builder and
+the task/answer-key building blocks used by every template in gen_templates_easy/hard/wave3.py.
+
+Determinism across the WP0 translation (implementation brief §6, WP0): every random draw, every pool
+ordering and every combo key is derived from the LEGACY (German) strings via
+translation_map.legacy(), and the rng salt literals in the templates are the legacy template names.
+So the English pool holds exactly the same entities, fault rolls and splits as the German pool at
+commit ce44439. These legacy strings are seed material only and are never shown to the agent.
 """
 
 import random
@@ -14,25 +19,36 @@ from typing import Optional
 
 from sdg_pipeline.db_bahn.seed_worldstate import rng
 from sdg_pipeline.db_bahn.tau2_domain.data_model import BahnDB
-from sdg_pipeline.db_bahn.tau2_domain.tools import BahnTools, MAX_TREFFER, QUALI_PRODUKTE
+from sdg_pipeline.db_bahn.tau2_domain.tools import (
+    DRIVER_ROLE, MAX_HITS, QUALIFIED_PRODUCTS, TERMINAL_STATUS, BahnTools)
+from sdg_pipeline.db_bahn.translation_map import legacy
 
 # DELIBERATE SUBSETS of seed_worldstate.py's world vocab (NOT the same lists): these drive what
 # tasks INJECT/TARGET, the seed lists drive what exists in the frozen world. seed's extra entries
-# ("Reinigung" maintenance, passenger-flow delay causes) exist in db.json but are never task goals.
-# Changing any entry changes the generated task pool (seeded RNG) -> golden hashes break.
-DELAY_CAUSES = ["Signalstörung", "Bauarbeiten", "technische Störung am Zug", "Notarzteinsatz"]
-MAINT_TYPES = ["Inspektion", "Reparatur", "Radsatztausch", "Softwareupdate"]
-QUALS = ["ICE", "IC", "EC", "Nacht", "Gefahrgut"]
+# ("cleaning" maintenance, passenger-flow delay causes) exist in db.json but are never task goals.
+# Changing any entry or its ORDER changes the generated task pool (seeded RNG draws by index).
+DELAY_CAUSES = ["signal failure", "construction work", "technical fault on the train", "medical emergency"]
+MAINT_TYPES = ["inspection", "repair", "wheelset replacement", "software update"]
+QUALS = ["ICE", "IC", "EC", "night", "dangerous goods"]
+CONDUCTOR_ROLE = "conductor"
+OPEN_STATUSES = ("planned", "overdue")  # orders that may still be started
 
-MACombo = namedtuple("MACombo", "key rolle qualifikation heimatbasis verfuegbar_um emp_ids")
-WOCombo = namedtuple("WOCombo", "key status depot faellig_vor schweregrad order_ids")  # schweregrad: None = ohne Filter
-# wave-3 pool items (all carry .key for the (template, entity) dedup in gen_tasks.py)
-TripBatch = namedtuple("TripBatch", "key trips")                       # E1/E4: 3 trips per ticket
-StationGroup = namedtuple("StationGroup", "key richtung station zugnummern")  # E3: 3-8 zuege_suchen hits
-AnschlussPair = namedtuple("AnschlussPair", "key zub ans station_id arr dep puffer")  # E10
-VehPair = namedtuple("VehPair", "key vehicle_id trip_a trip_b")        # E7: shared vehicle
-NameGroup = namedtuple("NameGroup", "key name emp_ids target_emp_id target_base")     # E12b: ambiguous name
-MixPair = namedtuple("MixPair", "key same trip_a trip_b vid_a vid_b")  # T3 (wave 3.5): same/diff vehicle
+EmpCombo = namedtuple("EmpCombo", "key role qualification home_base available_at emp_ids")
+OrderCombo = namedtuple("OrderCombo", "key status depot due_before severity order_ids")  # severity: None = no filter
+# pool items (all carry .key for the (template, entity) dedup in gen_tasks.py)
+TripBatch = namedtuple("TripBatch", "key trips")                          # 3 trips per ticket
+StationGroup = namedtuple("StationGroup", "key direction station train_numbers")  # 3-10 search_trains hits
+ConnectionPair = namedtuple("ConnectionPair", "key feeder conn station_id arr dep buffer")
+VehPair = namedtuple("VehPair", "key vehicle_id trip_a trip_b")           # shared vehicle
+NameGroup = namedtuple("NameGroup", "key name emp_ids target_emp_id target_base")  # ambiguous name
+MixPair = namedtuple("MixPair", "key same trip_a trip_b vid_a vid_b")     # same/different vehicle
+
+# legacy direction tokens of StationGroup keys ("von"/"nach") -> the English search argument
+_DIRECTIONS = (("von", "origin", "origin_station"), ("nach", "destination", "dest_station"))
+# order-filter cutoffs covering the real due_at range (sim -48h..+120h = 2026-06-27..07-04)
+_CUTOFFS = ["2026-06-27 12:00", "2026-06-28", "2026-06-28 12:00", "2026-06-29",
+            "2026-06-29 12:00", "2026-06-30", "2026-06-30 12:00", "2026-07-01",
+            "2026-07-01 12:00", "2026-07-02", "2026-07-03", "2026-07-04"]
 
 
 def sid(s: str) -> str:
@@ -43,8 +59,13 @@ def sid(s: str) -> str:
 
 
 def qual_for(trip) -> Optional[str]:
-    """Product qualification required for a Lokführer assignment on this trip (None if ungated)."""
-    return trip.product if trip.product in QUALI_PRODUKTE else None
+    """Product qualification required for a train-driver assignment on this trip (None if ungated)."""
+    return trip.product if trip.product in QUALIFIED_PRODUCTS else None
+
+
+def _order_key(prefix: str, status: str, depot: str, cutoff: str, sev: Optional[str]) -> str:
+    """Legacy combo key (seed material): German status/severity words, 'alle' for no severity."""
+    return f"{prefix}{legacy(status)}|{depot}|{cutoff}|{legacy(sev) if sev else 'alle'}"
 
 
 # ---------------------------------------------------------------------------------------
@@ -77,16 +98,16 @@ class Gen:
         if kind == "trips_orders":
             veh = {o.vehicle_id for o in db.maintenance_orders.values()}
             return [t for t in self.pool("trips") if t.vehicle_id in veh]
-        if kind == "trips_lokf":
-            lokf = {a.trip_id for a in db.assignments if a.role == "Lokführer"}
-            return [t for t in self.pool("trips") if t.trip_id in lokf]
-        if kind == "trips_lokf_no_quali_produkt":
-            # Gefahrgut template: products without a product-qualification gate (search can only
+        if kind == "trips_driver":
+            drv = {a.trip_id for a in db.assignments if a.role == DRIVER_ROLE}
+            return [t for t in self.pool("trips") if t.trip_id in drv]
+        if kind == "trips_driver_ungated_product":
+            # dangerous-goods template: products without a product-qualification gate (search can only
             # filter ONE qualification, so the assignment must not additionally require ICE/IC/EC)
-            return [t for t in self.pool("trips_lokf") if t.product not in QUALI_PRODUKTE]
+            return [t for t in self.pool("trips_driver") if t.product not in QUALIFIED_PRODUCTS]
         if kind == "trips_route_page":
-            # trips findable via zuege_suchen(von, nach, produkt) within one result page, and
-            # uniquely pinned by the ticket's Abfahrt (unique dep_time within the route group)
+            # trips findable via search_trains(origin, destination, product) within one result page,
+            # and uniquely pinned by the ticket's departure (unique dep_time within the route group)
             groups: dict[tuple, list] = {}
             for t in self.pool("trips"):
                 groups.setdefault((t.origin_station, t.dest_station, t.product), []).append(t)
@@ -100,113 +121,111 @@ class Gen:
         if kind == "trips_pos_route":
             pos = {p.trip_id for p in db.positions}
             return [t for t in self.pool("trips_route_page") if t.trip_id in pos]
-        if kind == "trips_komplett":
+        if kind == "trips_full_status":
             pos = {p.trip_id for p in db.positions}
-            open_veh = {o.vehicle_id for o in db.maintenance_orders.values() if o.status != "abgeschlossen"}
-            lokf = {a.trip_id for a in db.assignments if a.role == "Lokführer"}
+            open_veh = {o.vehicle_id for o in db.maintenance_orders.values() if o.status != TERMINAL_STATUS}
+            drv = {a.trip_id for a in db.assignments if a.role == DRIVER_ROLE}
             return [t for t in self.pool("trips")
-                    if t.trip_id in pos and t.vehicle_id in open_veh and t.trip_id in lokf]
-        if kind == "trips_veh_ueberfaellig":
-            # exactly ONE überfällig order among >=2 orders -> "find the one" is a real selection
+                    if t.trip_id in pos and t.vehicle_id in open_veh and t.trip_id in drv]
+        if kind == "trips_veh_overdue":
+            # exactly ONE overdue order among >=2 orders -> "find the one" is a real selection
             ok = {v for v, os_ in self._veh_orders().items()
-                  if sum(o.status == "überfällig" for o in os_) == 1 and len(os_) >= 2}
+                  if sum(o.status == "overdue" for o in os_) == 1 and len(os_) >= 2}
             return self._rep_trip_per_vehicle(ok)
-        if kind == "trips_veh_konflikt":
-            # >=1 abgeschlossen (terminal -> rejection) and exactly ONE geplant/überfällig fallback;
-            # no in_Arbeit orders (they would make "der offene Auftrag" ambiguous / the write vacuous)
+        if kind == "trips_veh_conflict":
+            # >=1 completed (terminal -> rejection) and exactly ONE planned/overdue fallback;
+            # no in_progress orders (they would make "the open order" ambiguous / the write vacuous)
             ok = {v for v, os_ in self._veh_orders().items()
-                  if any(o.status == "abgeschlossen" for o in os_)
-                  and sum(o.status in ("geplant", "überfällig") for o in os_) == 1
-                  and not any(o.status == "in_Arbeit" for o in os_)}
+                  if any(o.status == TERMINAL_STATUS for o in os_)
+                  and sum(o.status in OPEN_STATUSES for o in os_) == 1
+                  and not any(o.status == "in_progress" for o in os_)}
             return self._rep_trip_per_vehicle(ok)
         if kind == "trips_veh_2open":
             ok = {v for v, os_ in self._veh_orders().items()
-                  if sum(o.status in ("geplant", "überfällig") for o in os_) == 2}
+                  if sum(o.status in OPEN_STATUSES for o in os_) == 2}
             return self._rep_trip_per_vehicle(ok)
-        if kind == "ma_filter_combos":
-            return self._ma_combos()
-        if kind == "wartung_filter_combos":
-            return self._wo_combos()
-        if kind == "employees":  # wave-2.5: lookup-by-ID template (A1) draws directly from staff
+        if kind == "emp_filter_combos":
+            return self._emp_combos()
+        if kind == "order_filter_combos":
+            return self._order_combos()
+        if kind == "employees":  # lookup-by-ID template draws directly from staff
             return sorted(self.master.employees.values(), key=lambda e: e.emp_id)
         # ------------------------------ wave-3 pools ---------------------------------------
         if kind == "trips_batch3":
-            # E1/E4: deterministic disjoint 3-trip groups for batch/aggregation tickets
+            # deterministic disjoint 3-trip groups for batch/aggregation tickets
             trips = list(self.pool("trips"))
             order = rng(self.seed, "pool_batch3").sample(range(len(trips)), len(trips))
-            return [TripBatch("+".join(sid(trips[j].zugnummer) for j in order[i:i + 3]),
+            return [TripBatch("+".join(sid(trips[j].train_number) for j in order[i:i + 3]),
                               tuple(trips[j] for j in order[i:i + 3]))
                     for i in range(0, len(order) - 2, 3)]
         if kind == "station_iter_groups":
-            # E3: stations whose full-name von-/nach-filter yields 3-10 zuege_suchen hits.
-            # (window widened 3-8 -> 3-10 after the S5 corridor result: iteration depth is the
-            # hardest base-4B lever at 6% base yield — harvest every eligible station)
+            # stations whose full-name origin/destination filter yields 3-10 search_trains hits.
             # Hit counting mirrors the tool exactly (substring on the STATION NAME); both
-            # directions are separate pool items (richtung "von" | "nach").
+            # directions are separate pool items.
             name_of = {sid_: s.name for sid_, s in self.master.stations.items()}
             out = []
             for st_id in sorted(self.master.stations):
                 lo = name_of[st_id].lower()
-                for richtung, attr in (("von", "origin_station"), ("nach", "dest_station")):
+                for legacy_dir, direction, attr in _DIRECTIONS:
                     hits = [t for t in self.pool("trips")
                             if lo in name_of.get(getattr(t, attr), getattr(t, attr)).lower()]
                     if 3 <= len(hits) <= 10:
-                        hits.sort(key=lambda t: (t.dep_time, t.zugnummer))  # tool result order
-                        out.append(StationGroup(f"{richtung}-{sid(name_of[st_id])}", richtung,
+                        hits.sort(key=lambda t: (t.dep_time, t.train_number))  # tool result order
+                        out.append(StationGroup(f"{legacy_dir}-{sid(name_of[st_id])}", direction,
                                                 name_of[st_id],
-                                                tuple(t.zugnummer for t in hits)))
+                                                tuple(t.train_number for t in hits)))
             return out
-        if kind == "wo_combos_batch":
-            return self._wo_combos_batch()
-        if kind == "ma_refine_combos":
-            # E8: base combos whose BROAD (rolle, qualifikation) search overflows the result page
-            # (>MAX_TREFFER incl. hinweis line) while the refined 4-filter combo lands at 1-3 hits
+        if kind == "order_combos_batch":
+            return self._order_combos_batch()
+        if kind == "emp_refine_combos":
+            # base combos whose BROAD (role, qualification) search overflows the result page
+            # (>MAX_HITS incl. note line) while the refined 4-filter combo lands at 1-3 hits
             broad = Counter()
             for e in self.master.employees.values():
                 for q in e.qualifications:
                     broad[(e.role, q)] += 1
-            return [c for c in self._ma_combos() if broad[(c.rolle, c.qualifikation)] > MAX_TREFFER]
-        if kind == "wo_refine_combos":
-            # E8: combos whose BROAD (status) search overflows the page; refined combo 1-3 hits
+            return [c for c in self._emp_combos() if broad[(c.role, c.qualification)] > MAX_HITS]
+        if kind == "order_refine_combos":
+            # combos whose BROAD (status) search overflows the page; refined combo 1-3 hits
             status_count = Counter(o.status for o in self.master.maintenance_orders.values())
-            return [c for c in self._wo_combos() if status_count[c.status] > MAX_TREFFER]
-        if kind == "anschluss_pairs":
-            return self._anschluss_pairs()
+            return [c for c in self._order_combos() if status_count[c.status] > MAX_HITS]
+        if kind == "connection_pairs":
+            return self._connection_pairs()
         if kind == "trips_same_vehicle":
-            # E7: 276 vehicles serve >=2 trips — the two smallest zugnummern per vehicle
+            # vehicles serving >=2 trips — the two smallest train numbers per vehicle
             by_veh: dict[str, list] = {}
             for t in self.pool("trips"):
                 by_veh.setdefault(t.vehicle_id, []).append(t)
             out = []
             for vid in sorted(by_veh):
-                ts = sorted(by_veh[vid], key=lambda t: t.zugnummer)
+                ts = sorted(by_veh[vid], key=lambda t: t.train_number)
                 if len(ts) >= 2:
                     out.append(VehPair(vid, vid, ts[0], ts[1]))
             return out
-        if kind == "trips_veh_abgeschlossen":
-            # E5c: vehicles with >=1 terminal (abgeschlossen) order -> policy-refusal target
+        if kind == "trips_veh_completed":
+            # vehicles with >=1 terminal (completed) order -> policy-refusal target
             ok = {v for v, os_ in self._veh_orders().items()
-                  if any(o.status == "abgeschlossen" for o in os_)}
+                  if any(o.status == TERMINAL_STATUS for o in os_)}
             return self._rep_trip_per_vehicle(ok)
         if kind == "employees_common_name":
-            # E12: unique names are near-nonexistent (320 name combos for 2140 staff), so the
+            # unique names are near-nonexistent (320 name combos for 2140 staff), so the
             # name-search template is ALWAYS the ambiguous variant (search -> refine by base)
             return self._name_groups()
         # ----------------------------- wave-3.5 pools --------------------------------------
-        if kind == "trips_pos_lokf":
-            # K1: trips with a live position AND an assigned Lokführer (4-facet Lagebericht)
+        if kind == "trips_pos_driver":
+            # trips with a live position AND an assigned train driver (4-facet status report)
             pos = {p.trip_id for p in self.master.positions}
-            lokf = {a.trip_id for a in self.master.assignments if a.role == "Lokführer"}
-            return [t for t in self.pool("trips") if t.trip_id in pos and t.trip_id in lokf]
-        if kind == "wo_batch_konflikt":
-            # K2: (status, depot, faellig_vor[, sev]) combos with EXACTLY 2 open hits, in a depot
-            # that also has >=1 terminal (abgeschlossen) order -> 2 succeed, 1 gets rejected
+            drv = {a.trip_id for a in self.master.assignments if a.role == DRIVER_ROLE}
+            return [t for t in self.pool("trips") if t.trip_id in pos and t.trip_id in drv]
+        if kind == "order_batch_conflict":
+            # (status, depot, due_before[, sev]) combos with EXACTLY 2 open hits, in a depot
+            # that also has >=1 terminal (completed) order -> 2 succeed, 1 gets rejected
             closed_depots = {o.depot for o in self.master.maintenance_orders.values()
-                             if o.status == "abgeschlossen"}
-            return [c for c in self._wo_combos_batch()
+                             if o.status == TERMINAL_STATUS}
+            return [c for c in self._order_combos_batch()
                     if len(c.order_ids) == 2 and c.depot in closed_depots]
         if kind == "veh_pairs_mixed":
-            # T3: same-vehicle pairs (Umlauf) + equally many different-vehicle pairs, so the
+            # same-vehicle pairs + equally many different-vehicle pairs, so the
             # verdict is genuinely open and both branches of the conditional write occur
             same = [MixPair(f"same-{p.key}", True, p.trip_a, p.trip_b,
                             p.vehicle_id, p.vehicle_id)
@@ -214,7 +233,7 @@ class Gen:
             rep: dict[str, object] = {}
             for t in self.pool("trips"):
                 cur = rep.get(t.vehicle_id)
-                if cur is None or t.zugnummer < cur.zugnummer:
+                if cur is None or t.train_number < cur.train_number:
                     rep[t.vehicle_id] = t
             vids = sorted(rep)
             diff = [MixPair(f"diff-{vids[i]}-{vids[i + 1]}", False,
@@ -230,13 +249,13 @@ class Gen:
         return m
 
     def _rep_trip_per_vehicle(self, vehicles: set) -> list:
-        """One representative trip per qualifying vehicle (smallest zugnummer): the (template,
-        zugnummer) dedup then automatically prevents near-duplicate answers for shared vehicles."""
+        """One representative trip per qualifying vehicle (smallest train number): the (template,
+        train number) dedup then automatically prevents near-duplicate answers for shared vehicles."""
         by_veh: dict[str, object] = {}
         for t in self.pool("trips"):
             if t.vehicle_id in vehicles:
                 cur = by_veh.get(t.vehicle_id)
-                if cur is None or t.zugnummer < cur.zugnummer:
+                if cur is None or t.train_number < cur.train_number:
                     by_veh[t.vehicle_id] = t
         return [by_veh[v] for v in sorted(by_veh)]
 
@@ -246,21 +265,20 @@ class Gen:
             shift_of.setdefault(s.emp_id, s)
         return shift_of
 
-    def _ma_combos(self) -> list:
-        """Filter combos (rolle, qualifikation, heimatbasis, verfuegbar_um) with 1-3 matches —
-        the tool decides availability, communicate checks exact emp_ids (info_machbar lesson)."""
+    def _emp_combos(self) -> list:
+        """Filter combos (role, qualification, home_base, available_at) with 1-3 matches —
+        the tool decides availability, communicate checks exact emp_ids."""
         shift_of = self._shift_of()
         emp_by: dict[tuple, list] = {}
         for eid in sorted(self.master.employees):
             e = self.master.employees[eid]
             emp_by.setdefault((e.role, e.home_base), []).append(e)
-        # wave-2.5: 12 times, edge-heavy, all inside real shift coverage 04:00-23:00 (the old
-        # "23:30" was dead — shifts end at min(23, start+8)). Edge times keep the 1-3-hit
-        # window alive now that 20 depots halve the per-bucket employee density.
+        # 12 times, edge-heavy, all inside real shift coverage 04:00-23:00
         times = ["04:15", "04:45", "05:15", "05:45", "06:15", "06:45",
                  "07:30", "20:45", "21:30", "22:15", "22:45", "23:00"]
         combos = []
-        for (rolle, base), emps in sorted(emp_by.items()):
+        # ordered by the LEGACY role name (seed material, see module doc)
+        for (role, base), emps in sorted(emp_by.items(), key=lambda kv: (legacy(kv[0][0]), kv[0][1])):
             for q in QUALS:
                 having_q = [e for e in emps if q in e.qualifications]
                 if not having_q:
@@ -269,61 +287,53 @@ class Gen:
                     hits = tuple(e.emp_id for e in having_q
                                  if (sh := shift_of.get(e.emp_id)) and sh.start <= um <= sh.end)
                     if 1 <= len(hits) <= 3:
-                        combos.append(MACombo(f"{rolle}|{q}|{base}|{um}", rolle, q, base, um, hits))
+                        combos.append(EmpCombo(f"{legacy(role)}|{legacy(q)}|{base}|{um}",
+                                               role, q, base, um, hits))
         return combos
 
-    def _wo_combos(self) -> list:
-        """Filter combos (status, depot, faellig_vor[, schweregrad]) with 1-3 matching orders.
-        wave-2.5: 12 half-daily cutoffs covering the real due_at range (sim -48h..+120h =
-        2026-06-27..07-04; the old 2026-06-25 cutoff was dead, 07-13 duplicated 07-06) plus
-        schweregrad as optional 4th dimension — keeps 1-3-hit windows alive at ~4x orders."""
+    def _order_combos(self) -> list:
+        """Filter combos (status, depot, due_before[, severity]) with 1-3 matching orders:
+        12 half-daily cutoffs plus severity as optional 4th dimension."""
         depots = sorted({o.depot for o in self.master.maintenance_orders.values()})
-        cutoffs = ["2026-06-27 12:00", "2026-06-28", "2026-06-28 12:00", "2026-06-29",
-                   "2026-06-29 12:00", "2026-06-30", "2026-06-30 12:00", "2026-07-01",
-                   "2026-07-01 12:00", "2026-07-02", "2026-07-03", "2026-07-04"]
         combos = []
-        for status in ("geplant", "in_Arbeit", "überfällig"):
+        for status in ("planned", "in_progress", "overdue"):
             for depot in depots:
-                for cutoff in cutoffs:
-                    for sev in (None, "niedrig", "mittel", "hoch"):
+                for cutoff in _CUTOFFS:
+                    for sev in (None, "low", "medium", "high"):
                         hits = tuple(sorted(o.order_id for o in self.master.maintenance_orders.values()
                                             if o.status == status and o.depot == depot
                                             and o.due_at < cutoff
                                             and (sev is None or o.severity == sev)))
                         if 1 <= len(hits) <= 3:
-                            combos.append(WOCombo(f"{status}|{depot}|{cutoff}|{sev or 'alle'}",
-                                                  status, depot, cutoff, sev, hits))
+                            combos.append(OrderCombo(_order_key("", status, depot, cutoff, sev),
+                                                     status, depot, cutoff, sev, hits))
         return combos
 
-    def _wo_combos_batch(self) -> list:
-        """Wave 3 (E2): (status, depot, faellig_vor) combos with 2-3 OPEN orders (geplant/
-        überfällig) — batch-write targets. Only wartung_status_setzen batches safely: it is
-        commutative and mints no ids (wartung_einplanen/crew_zuweisen derive new ids from
-        table length -> order-dependent hashes)."""
+    def _order_combos_batch(self) -> list:
+        """(status, depot, due_before) combos with 2-3 OPEN orders (planned/overdue) — batch-write
+        targets. Only set_maintenance_status batches safely: it is commutative and mints no ids
+        (schedule_maintenance/assign_crew derive new ids from table length -> order-dependent hashes)."""
         depots = sorted({o.depot for o in self.master.maintenance_orders.values()})
-        cutoffs = ["2026-06-27 12:00", "2026-06-28", "2026-06-28 12:00", "2026-06-29",
-                   "2026-06-29 12:00", "2026-06-30", "2026-06-30 12:00", "2026-07-01",
-                   "2026-07-01 12:00", "2026-07-02", "2026-07-03", "2026-07-04"]
         combos = []
-        for status in ("geplant", "überfällig"):
+        for status in OPEN_STATUSES:
             for depot in depots:
-                for cutoff in cutoffs:
-                    for sev in (None, "niedrig", "mittel", "hoch"):
+                for cutoff in _CUTOFFS:
+                    for sev in (None, "low", "medium", "high"):
                         hits = tuple(sorted(o.order_id for o in self.master.maintenance_orders.values()
                                             if o.status == status and o.depot == depot
                                             and o.due_at < cutoff
                                             and (sev is None or o.severity == sev)))
                         if 2 <= len(hits) <= 3:
-                            combos.append(WOCombo(f"batch|{status}|{depot}|{cutoff}|{sev or 'alle'}",
-                                                  status, depot, cutoff, sev, hits))
+                            combos.append(OrderCombo(_order_key("batch|", status, depot, cutoff, sev),
+                                                     status, depot, cutoff, sev, hits))
         return combos
 
-    def _anschluss_pairs(self) -> list:
-        """Wave 3 (E10): one ordered pair (zubringer -> anschluss) per zubringer trip, sharing a
-        station with a PLAN transfer buffer of 8-45 min: >= MIN_UMSTIEG_MIN, so the no-delay case
-        is reachable, yet small enough that an injected zubringer delay flips it. The zubringer
-        must actually ARRIVE there (not its first stop) and the anschluss must still DEPART
-        (not its last stop). Deterministic pick: earliest arrival, then smallest anschluss."""
+    def _connection_pairs(self) -> list:
+        """One ordered pair (feeder -> connection) per feeder trip, sharing a station with a PLAN
+        transfer buffer of 8-45 min: >= MIN_TRANSFER_MIN, so the no-delay case is reachable, yet small
+        enough that an injected feeder delay flips it. The feeder must actually ARRIVE there (not its
+        first stop) and the connection must still DEPART (not its last stop). Deterministic pick:
+        earliest arrival, then smallest connecting train."""
         first_seq: dict[str, int] = {}
         last_seq: dict[str, int] = {}
         by_station: dict[str, list] = {}
@@ -331,7 +341,7 @@ class Gen:
             first_seq[s.trip_id] = min(first_seq.get(s.trip_id, s.seq), s.seq)
             last_seq[s.trip_id] = max(last_seq.get(s.trip_id, s.seq), s.seq)
             by_station.setdefault(s.station_id, []).append(s)
-        best: dict[str, AnschlussPair] = {}
+        best: dict[str, ConnectionPair] = {}
         for st_id in sorted(by_station):
             stops = by_station[st_id]
             for a in stops:
@@ -340,19 +350,19 @@ class Gen:
                 for b in stops:
                     if a.trip_id == b.trip_id or b.seq == last_seq[b.trip_id]:
                         continue
-                    puffer = (int(b.dep[:2]) * 60 + int(b.dep[3:5])) \
+                    buffer = (int(b.dep[:2]) * 60 + int(b.dep[3:5])) \
                         - (int(a.arr[:2]) * 60 + int(a.arr[3:5]))
-                    if not (8 <= puffer <= 45):
+                    if not (8 <= buffer <= 45):
                         continue
-                    zu, an = self.master.trips[a.trip_id], self.master.trips[b.trip_id]
-                    cand = AnschlussPair(sid(zu.zugnummer), zu, an, st_id, a.arr, b.dep, puffer)
+                    fd, cn = self.master.trips[a.trip_id], self.master.trips[b.trip_id]
+                    cand = ConnectionPair(sid(fd.train_number), fd, cn, st_id, a.arr, b.dep, buffer)
                     cur = best.get(cand.key)
-                    if cur is None or (cand.arr, cand.ans.zugnummer) < (cur.arr, cur.ans.zugnummer):
+                    if cur is None or (cand.arr, cand.conn.train_number) < (cur.arr, cur.conn.train_number):
                         best[cand.key] = cand
         return [best[k] for k in sorted(best)]
 
     def _name_groups(self) -> list:
-        """Wave 3 (E12b): names with 3-14 carriers where ONE home_base pins exactly one of them —
+        """Names with 3-14 carriers where ONE home_base pins exactly one of them —
         the ticket names person + base, the agent must search by name and refine."""
         by_name: dict[str, list] = {}
         for eid in sorted(self.master.employees):
@@ -370,15 +380,21 @@ class Gen:
                                      target.emp_id, target.home_base))
         return out
 
-    def spare_mitarbeiter(self, trip_id: str, r: random.Random, rolle: str,
-                          qualifikation: Optional[str] = None):
-        """Rule-conform reference pick: matching role (+ product qualification for Lokführer on
+    def spare_employee(self, trip_id: str, r: random.Random, role: str,
+                       qualification: Optional[str] = None):
+        """Rule-conform reference pick: matching role (+ product qualification for a train driver on
         ICE/IC/EC), not already assigned to the trip. Returns None if no candidate exists."""
         assigned = {a.emp_id for a in self.master.assignments if a.trip_id == trip_id}
         cands = sorted(e.emp_id for e in self.master.employees.values()
-                       if e.role == rolle and e.emp_id not in assigned
-                       and (qualifikation is None or qualifikation in e.qualifications))
+                       if e.role == role and e.emp_id not in assigned
+                       and (qualification is None or qualification in e.qualifications))
         return self.master.employees[r.choice(cands)] if cands else None
+
+
+def tid(legacy_prefix: str, entity_sid: str, idx: int) -> str:
+    """LEGACY task id (prefix__entity__nr). gen_tasks.py sorts and shuffles splits on these ids and
+    renames them to English (translation_map.english_task_id) only when it writes the files."""
+    return f"{legacy_prefix}__{entity_sid}__{idx:03d}"
 
 
 def inj_call(func_name: str, **arguments) -> dict:
@@ -396,8 +412,7 @@ def ref_action(i: int, name: str, **arguments) -> dict:
 
 def oc(_name: str, **arguments) -> dict:
     """One oracle_calls entry: the exact valid-path call (drives rollout.py's dry-run oracle).
-    Positional is _name so tools with a literal `name=` argument (mitarbeiter_suchen, wave 3)
-    don't collide."""
+    Positional is _name so tools with a literal `name=` argument (search_employees) don't collide."""
     return {"name": _name, "arguments": arguments}
 
 
@@ -427,34 +442,33 @@ def _apply(tk: BahnTools, injections: list[dict]) -> BahnTools:
     return tk
 
 
-def _grund_comm(v: dict) -> list[str]:
-    return [v["grund"]] if v["verspaetung_minuten"] > 0 else ["pünktlich"]
+def _cause_comm(v: dict) -> list[str]:
+    return [v["cause"]] if v["delay_minutes"] > 0 else ["on time"]
 
 
 # ---------------------------------------------------------------------------------------
-# wave 3 (A): ticket-realism helpers. DEDICATED rng streams ("ticket"/"distraktor") — they
-# never touch a template's own draw stream, so pre-wave-3 task CONTENT stays byte-stable
-# even when a template adds phrasing variants.
+# ticket-realism helpers. DEDICATED rng streams ("ticket"/"distraktor") — they never touch a
+# template's own draw stream, so task CONTENT stays byte-stable when a template adds phrasing variants.
 # ---------------------------------------------------------------------------------------
 # Distractor sentences must contain NO entity-pattern tokens (ids, times, train numbers,
 # dates): everything in the ticket lands in the grounding corpus and would weaken the
 # anti-hallucination check.
-DISTRAKTOREN = [
-    "Unabhängig davon: die Kaffeemaschine im Pausenraum ist wieder defekt, aber das klären wir intern.",
-    "Der Flurfunk meldet mal wieder alles Mögliche dazu, aber das gehört nicht hierher.",
-    "Die Übergabe von der Frühschicht war heute etwas chaotisch, nur damit du es weißt.",
-    "Bitte nicht wundern, falls das Ticketsystem diese Anfrage doppelt verschickt hat.",
+DISTRACTORS = [
+    "Unrelated: the coffee machine in the break room is broken again, but we will sort that out internally.",
+    "The rumour mill is reporting all sorts of things about this again, but that does not belong here.",
+    "The handover from the early shift was a bit chaotic today, just so you know.",
+    "Please do not be surprised if the ticket system sent this request twice.",
 ]
 
 
 def vary(g: Gen, tname: str, entity: str, variants: list, salt: str = "v"):
-    """Pick one ticket-phrasing variant, seeded on (seed, 'ticket', tname, entity, salt)."""
+    """Pick one ticket-phrasing variant, seeded on (seed, 'ticket', tname, entity, salt).
+    `tname` is the legacy rng salt of the template; the variant COUNT must stay fixed."""
     return rng(g.seed, "ticket", tname, str(entity), salt).choice(variants)
 
 
-def maybe_distraktor(g: Gen, tname: str, entity: str, p: float = 0.3) -> str:
+def maybe_distractor(g: Gen, tname: str, entity: str, p: float = 0.3) -> str:
     """With prob p, one harmless distractor sentence to append to a ticket (else '')."""
     r = rng(g.seed, "distraktor", tname, str(entity))
     roll = r.random()
-    return (" " + r.choice(DISTRAKTOREN)) if roll < p else ""
-
+    return (" " + r.choice(DISTRACTORS)) if roll < p else ""

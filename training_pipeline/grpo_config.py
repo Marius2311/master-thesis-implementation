@@ -14,8 +14,10 @@ configuration it was started with (`resolved_config.json`), so metrics and expor
 a later change of the defaults never re-interprets an old run.
 
 Plain python3 + PyYAML. The mapping below is the single place where our settings meet verl's
-config keys; the load-bearing GB10 flags (load_format=auto, sdpa, Dr.GRPO, tool_agent loop) are
-inherited from the validated SQL-era pilot. Flags for later recipe knobs (scheduler, KL reference,
+config keys; the GPU-specific flags (attention implementation, remove_padding, micro-batches, rollout
+memory share, memory budget) come from the hardware profile (config/hardware/<name>.yaml, selected via
+HW_PROFILE or --hw-profile; default generic) and are stored in the resolved configuration of the run.
+Runs whose resolved configuration predates the profiles re-render with the gb10 profile they ran on. Flags for later recipe knobs (scheduler, KL reference,
 log-prob mismatch, confidence weighting) are rendered only when the knob is set, so an older run's
 resolved config renders exactly the flags it was started with.
 """
@@ -33,6 +35,8 @@ from pathlib import Path
 
 import yaml
 
+from training_pipeline import hw_profile
+
 REPO = Path(__file__).resolve().parents[1]
 CONFIG_DEFAULT = REPO / "config/grpo_db_bahn.yaml"
 # confidence-weighted policy loss: registered by this module (verl imports it via model.external_lib)
@@ -47,7 +51,8 @@ def _deep_merge(base: dict, over: dict) -> dict:
     return out
 
 
-def load_profile(profile: str, config_path: Path = CONFIG_DEFAULT, run: str | None = None) -> dict:
+def load_profile(profile: str, config_path: Path = CONFIG_DEFAULT, run: str | None = None,
+                 hw: str | None = None) -> dict:
     cfg = yaml.safe_load(config_path.read_text())
     if profile not in cfg["profiles"]:
         raise SystemExit(f"unknown profile {profile!r}; have {sorted(cfg['profiles'])}")
@@ -61,7 +66,23 @@ def load_profile(profile: str, config_path: Path = CONFIG_DEFAULT, run: str | No
     resolved["profile"] = profile
     resolved["image"] = cfg["image"]
     resolved["paths"] = copy.deepcopy(cfg["paths"])
+    resolved["hardware"] = hw_profile.load(hw)
     return resolved
+
+
+def hw_of(r: dict) -> dict:
+    """The hardware profile of a resolved configuration; runs from before WP0 ran on the GB10."""
+    return r.get("hardware") or hw_profile.load(hw_profile.LEGACY_PROFILE)
+
+
+def micro_bs(r: dict) -> tuple[int, int]:
+    """(ppo micro-batch, log-prob micro-batch): an explicit train.* value of an old run wins."""
+    t, g = r["train"], hw_of(r)["grpo"]
+    return t.get("micro_bs", g["micro_bs"]), t.get("logprob_micro_bs", g["logprob_micro_bs"])
+
+
+def rollout_gmu(r: dict) -> float:
+    return r["rollout"].get("gpu_memory_utilization", hw_of(r)["grpo"]["rollout_gpu_memory_utilization"])
 
 
 def run_paths(r: dict) -> dict:
@@ -104,11 +125,13 @@ def lr_factor(step: int, warmup: int, total: int | None, min_ratio: float = 0.0,
 
 
 def memory_budget(r: dict) -> dict:
-    m, gmu = r["memory"], r["rollout"]["gpu_memory_utilization"]
-    rollout_gb = gmu * m["total_gb"]
+    m, gmu = r["memory"], rollout_gmu(r)
+    hm = hw_of(r)["grpo"]["memory"]
+    total_gb, limit_gb = m.get("total_gb", hm["total_gb"]), m.get("limit_gb", hm["limit_gb"])
+    rollout_gb = gmu * total_gb
     total = rollout_gb + m["actor_gb"] + m["overhead_gb"]
     return {"rollout_gb": round(rollout_gb, 1), "actor_gb": m["actor_gb"], "overhead_gb": m["overhead_gb"],
-            "total_gb": round(total, 1), "limit_gb": m["limit_gb"], "ok": total <= m["limit_gb"]}
+            "total_gb": round(total, 1), "limit_gb": limit_gb, "ok": total <= limit_gb}
 
 
 def _git(*args: str) -> str | None:
@@ -190,6 +213,8 @@ def load_run(run: str, config_path: Path = CONFIG_DEFAULT) -> dict:
 def render_flags(r: dict) -> list[str]:
     p, rp, t, ro, po, va = r["paths"], run_paths(r), r["train"], r["rollout"], r["pool"], r["val"]
     b = lambda x: "True" if x else "False"  # noqa: E731
+    hw = hw_of(r)["grpo"]
+    mbs, lp_mbs = micro_bs(r)
     flags = [
         # --- algorithm: Dr.GRPO, no reference model ---
         "algorithm.adv_estimator=grpo",
@@ -220,13 +245,13 @@ def render_flags(r: dict) -> list[str]:
         f"actor_rollout_ref.model.lora_rank={t['lora_rank']}",
         f"actor_rollout_ref.model.lora_alpha={t['lora_alpha']}",
         "actor_rollout_ref.model.enable_gradient_checkpointing=True",
-        "actor_rollout_ref.model.use_remove_padding=False",
-        "+actor_rollout_ref.model.override_config.attn_implementation=sdpa",
+        f"actor_rollout_ref.model.use_remove_padding={b(hw['use_remove_padding'])}",
+        f"+actor_rollout_ref.model.override_config.attn_implementation={hw['attn_implementation']}",
         # --- actor ---
         f"actor_rollout_ref.actor.optim.lr={t['lr']}",
         f"actor_rollout_ref.actor.optim.lr_warmup_steps={t.get('warmup_steps', -1)}",   # -1 = none (verl: ratio 0)
         f"actor_rollout_ref.actor.ppo_mini_batch_size={t.get('mini_batch', t['prompts_per_step'])}",
-        f"actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu={t['micro_bs']}",
+        f"actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu={mbs}",
         "actor_rollout_ref.actor.ppo_epochs=1",
         "actor_rollout_ref.actor.entropy_coeff=0",
         f"actor_rollout_ref.actor.use_kl_loss={b(t['kl'])}",
@@ -242,13 +267,13 @@ def render_flags(r: dict) -> list[str]:
         f"actor_rollout_ref.rollout.temperature={ro['temperature']}",
         f"actor_rollout_ref.rollout.top_p={ro['top_p']}",
         f"actor_rollout_ref.rollout.top_k={ro['top_k']}",
-        f"actor_rollout_ref.rollout.gpu_memory_utilization={ro['gpu_memory_utilization']}",
+        f"actor_rollout_ref.rollout.gpu_memory_utilization={rollout_gmu(r)}",
         f"actor_rollout_ref.rollout.max_model_len={ro['prompt_len'] + ro['response_len']}",
         "actor_rollout_ref.rollout.load_format=auto",
         "actor_rollout_ref.rollout.enforce_eager=False",
         f"actor_rollout_ref.rollout.max_num_seqs={ro['max_num_seqs']}",
         f"actor_rollout_ref.rollout.max_num_batched_tokens={ro['max_num_batched_tokens']}",
-        f"actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu={t['logprob_micro_bs']}",
+        f"actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu={lp_mbs}",
         "actor_rollout_ref.rollout.multi_turn.enable=True",
         f"actor_rollout_ref.rollout.multi_turn.tool_config_path={p['tool_config']}",
         f"actor_rollout_ref.rollout.multi_turn.max_assistant_turns={ro['max_assistant_turns']}",
@@ -288,7 +313,7 @@ def render_flags(r: dict) -> list[str]:
         flags += [f"actor_rollout_ref.actor.optim.lr_scheduler_type={t['lr_schedule']}",
                   f"actor_rollout_ref.actor.optim.min_lr_ratio={t.get('min_lr_ratio', 0.0)}"]
     if t["kl"]:   # the KL reference log-probs need their own micro-batch (verl validate_config raises otherwise)
-        flags.append(f"actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu={t['logprob_micro_bs']}")
+        flags.append(f"actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu={lp_mbs}")
     if ro.get("calculate_log_probs"):
         flags.append("actor_rollout_ref.rollout.calculate_log_probs=True")
     if ro.get("logprobs_mode"):
@@ -357,6 +382,8 @@ def main() -> None:
     ap.add_argument("profile", nargs="?", default=None)
     ap.add_argument("--config", type=Path, default=CONFIG_DEFAULT)
     ap.add_argument("--run", default=None, help="run name (required for profiles without run_default)")
+    ap.add_argument("--hw-profile", default=None,
+                    help="hardware profile (config/hardware/<name>.yaml); default $HW_PROFILE, else generic")
     ap.add_argument("--write-resolved", type=Path, default=None, help="write/verify runs/<run>/resolved_config.json")
     ap.add_argument("--expect-sha", default=None, help="with --write-resolved: refuse unless resolved_sha matches")
     ap.add_argument("--print-sha", action="store_true", help="resolved_sha of the profile (whole configuration)")
@@ -377,7 +404,7 @@ def main() -> None:
         return
     if not a.profile:
         ap.error("profile required (or --run-env RUN)")
-    r = load_profile(a.profile, a.config, a.run)
+    r = load_profile(a.profile, a.config, a.run, hw=a.hw_profile)
     if a.write_resolved:
         print(f"resolved_config: {write_resolved(r, a.write_resolved, a.expect_sha)} -> {a.write_resolved}")
     if a.print_sha:

@@ -17,13 +17,13 @@
 #     bash ops/eval_heldout.sh <ep3-merged> ep3_corridor      # ~5 h; danach corridor_from_traces.py
 #
 # Env-Overrides (Defaults in Klammern):
-#   K (8)  SPLIT (heldout_eval)  EVAL_CONC (21)  ROLLOUT_TIMEOUT_S (1800)
+#   K (8)  SPLIT (heldout_eval)  EVAL_CONC (13)  ROLLOUT_TIMEOUT_S (1800)
 #   EVAL_TIMEOUT (5400 * K = 1,5 h je Rollout-Runde, bei K=8 also 12 h)
 # Das HTTP-Lese-Timeout je Zug (rollout.py --request-timeout-s, Default 600 s) wird hier auf das Episoden-Budget
 # ROLLOUT_TIMEOUT_S gesetzt: bei hoher Server-Parallelitaet dauert ein einzelner langer Zug sonst laenger als 600 s
 # und wird als teacher_error (Score 0) gezaehlt — ein Serving-Artefakt, kein Modellfehler (2026-09-07: Teacher 4,4 %,
 # Qwen3.8-27B 30 % der Rollouts). Die Modellgrenzen (Zuege, Token je Zug, Episoden-Budget) bleiben fuer alle gleich.
-#   VLLM_MAX_MODEL_LEN (20480)  VLLM_GPU_UTIL (0.85)  VLLM_EXTRA  TAU2PY
+#   VLLM_MAX_MODEL_LEN (32768)  VLLM_GPU_UTIL (0.85)  VLLM_EXTRA  TAU2PY
 #   MLFLOW_EXPERIMENT (db_bahn_traj_eval)
 #   TEMPERATURE (0.6)  TOP_P (0.95)  TOP_K (20)  MIN_P (0)  PRESENCE_PENALTY (0.0)
 #   RESUME (0)  1 = eine unterbrochene Ausgabe fortsetzen: rollout.py ueberspringt vorhandene (task, sample)-Paare;
@@ -68,6 +68,7 @@
 #               der Sidecar unter info (nicht identity: aendert nur die Planung, nicht die Daten).
 set -uo pipefail   # KEIN -e: `compose down` scheitert legitim ohne Container, und `timeout` liefert 124
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 COMPOSE="docker compose -f docker/docker-compose.yml"
 TAU2PY=${TAU2PY:-$REPO/.venv-tau2/bin/python}
@@ -122,17 +123,17 @@ case "$K" in ''|*[!0-9]*|0) echo "K muss eine positive Ganzzahl sein, ist '$K'";
 KSUF=""; [ "$K" -ne 1 ] && KSUF="_k${K}"
 OUT=${3:-data/generated/eval/db_traces_${SPLIT}_${LABEL}${KSUF}.jsonl}
 EVAL_TIMEOUT=${EVAL_TIMEOUT:-$((5400 * K))}
-# 75 % der von vLLM gemeldeten "Maximum concurrency", gemessen 2026-07-21 bei ctx 20480 / util 0.85:
-#   Qwen3-4B  KV 663.424 Tok -> 32,39x -> 24     Qwen3-8B  KV 594.048 Tok -> 29,01x -> 21
-# 21 = der bindende (kleinere) Fall, deckt damit jedes SLM bis ~10B ab, ohne ans Limit zu gehen.
+# 75 % der von vLLM gemeldeten "Maximum concurrency", KV gemessen 2026-07-21 (util 0.85), umgerechnet auf ctx 32768:
+#   Qwen3-4B  KV 663.424 Tok -> 20,2x -> 15     Qwen3-8B  KV 594.048 Tok -> 18,1x -> 13
+# 13 = der bindende (kleinere) Fall, deckt damit jedes SLM bis ~10B ab, ohne ans Limit zu gehen.
 # Neues Modell? Einmal servieren und `docker logs text2sql_vllm_teacher | grep 'Maximum concurrency'`.
-EVAL_CONC=${EVAL_CONC:-21}
+EVAL_CONC=${EVAL_CONC:-13}
 
 # Sampling — Default ist das Qwen3-STUDENTEN-Rezept (Model-Card Qwen3-4B). Qwen3.5 faehrt nach dem
 # bakeoff_dev-A/B dasselbe Rezept, braucht aber
 # VLLM_EXTRA=--language-model-only. Andere Familien ueberschreiben per Env, z. B. der SDG-Teacher
 # Qwen3.6 mit dem Thinking-Preset seiner Model-Card:
-#   VLLM_EXTRA="--gdn-prefill-backend triton" TEMPERATURE=1.0 PRESENCE_PENALTY=1.5 \
+#   VLLM_EXTRA="$HW_GDN_ARGS" TEMPERATURE=1.0 PRESENCE_PENALTY=1.5 \
 #     bash ops/eval_heldout.sh Qwen/Qwen3.6-35B-A3B teacher_qwen3.6-35b-a3b
 # Wer hier nichts setzt, misst mit dem Qwen3-Rezept — bei einer fremden Familie also potenziell
 # die Fehlkonfiguration statt der Faehigkeit.
@@ -153,7 +154,7 @@ EXPECTED_ROWS=$(( $(python3 -c 'import json,sys;print(len(json.load(open("data/r
 # Sidecar: die Identitaet eines Laufs. "identity" wird beim Resume verglichen, "info" nicht (Parallelitaet ist nur Tempo).
 meta_json() {
   MODEL="$MODEL" LABEL="$LABEL" SPLIT="$SPLIT" K="$K" TEMPERATURE="$TEMPERATURE" TOP_P="$TOP_P" TOP_K="$TOP_K" MIN_P="$MIN_P" \
-  PRESENCE_PENALTY="$PRESENCE_PENALTY" MAXLEN="${VLLM_MAX_MODEL_LEN:-20480}" GPU_UTIL="${VLLM_GPU_UTIL:-0.85}" VLLM_EXTRA="$VLLM_EXTRA" \
+  PRESENCE_PENALTY="$PRESENCE_PENALTY" MAXLEN="${VLLM_MAX_MODEL_LEN:-32768}" GPU_UTIL="${VLLM_GPU_UTIL:-0.85}" VLLM_EXTRA="$VLLM_EXTRA" \
   RTO="${ROLLOUT_TIMEOUT_S:-1800}" EVAL_CONC="$EVAL_CONC" CTK="$CHAT_TEMPLATE_KWARGS" SERVE="$SERVE" API_BASE="$API_BASE" \
   TOOL_MODE="$TOOL_MODE" BACKEND="$BACKEND" EFFORT="$EFFORT" SDK_VERSION="${SDK_VERSION:-}" ORDER="$ORDER" \
   python3 - <<'PY'
@@ -260,7 +261,7 @@ if [ "$BACKEND" = anthropic ]; then
 else
   echo "   sampling: temp=$TEMPERATURE top_p=$TOP_P top_k=$TOP_K min_p=$MIN_P presence=$PRESENCE_PENALTY${CHAT_TEMPLATE_KWARGS:+ template=$CHAT_TEMPLATE_KWARGS}"
   echo "   tools   : $TOOL_MODE"
-  echo "   serving : $SERVE conc=$EVAL_CONC ctx=${VLLM_MAX_MODEL_LEN:-20480} extra='${VLLM_EXTRA:-–}'$([ "$SERVE" = none ] && echo " api=$API_BASE")"
+  echo "   serving : $SERVE conc=$EVAL_CONC ctx=${VLLM_MAX_MODEL_LEN:-32768} extra='${VLLM_EXTRA:-–}'$([ "$SERVE" = none ] && echo " api=$API_BASE")"
 fi
 echo "   limits  : eval_timeout=${EVAL_TIMEOUT}s rollout_timeout=${ROLLOUT_TIMEOUT_S:-1800}s -> $OUT"
 [ "$ORDER" = round ] && echo "   order   : round (Runde fuer Runde — Abbruch laesst vollstaendige Runden ueber alle Tasks)"
@@ -309,16 +310,16 @@ if [ "$SERVE" = compose ]; then
   # NUR Standard-Transformer hier (Base 4B / merged Student) -> kein --gdn-prefill-backend,
   # der gehoert zum hybriden Teacher in ops/gen_traces.sh.
   VLLM_MODEL="$MODEL" VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-0.85}" \
-    VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-20480}" \
+    VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-32768}" \
     VLLM_EXTRA_ARGS="--max-num-seqs $EVAL_CONC $VLLM_EXTRA" \
     $COMPOSE --profile vllm up -d vllm >>logs/eval_heldout.log 2>&1
   VLLM_UP=1
 elif [ "$SERVE" = venv ]; then
   # dieselben Flags und Env wie der vllm-Service in docker/docker-compose.yml, nur lokal gebunden
   # shellcheck disable=SC2086  # VLLM_EXTRA ist bewusst wortgetrennt
-  VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_SAMPLER=0 \
+  VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_SAMPLER="$HW_VLLM_USE_FLASHINFER_SAMPLER" \
     setsid "$VLLM_BIN" serve "$MODEL" --dtype bfloat16 \
-    --max-model-len "${VLLM_MAX_MODEL_LEN:-20480}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
+    --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
     --served-model-name "$MODEL" --max-num-seqs "$EVAL_CONC" $VLLM_EXTRA \
     --host 127.0.0.1 --port "$SERVE_PORT" >"$SERVE_LOG" 2>&1 < /dev/null &
   VLLM_PID=$!

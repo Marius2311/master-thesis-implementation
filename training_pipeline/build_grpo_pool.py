@@ -26,9 +26,10 @@ tool create_kwargs. Nested dicts go in as JSON strings so pyarrow can't trip ove
 task schemas. The ledger path is NOT in the parquet — the dataset injects the run's ledger dir at
 __getitem__ time (one pool, many runs).
 
-System prompt: policy + the "Arbeitsweise" block of sdg_pipeline/db_bahn/rollout.py:SYSTEM_TEMPLATE,
-WITHOUT the tools block — verl's ToolAgentLoop passes the schemas to the chat template, which renders
-its own "# Tools" section. (Known divergence from the eval prompt; the step-0 validation is the gate.)
+System prompt: agent_format.prompt.build_system_prompt(policy, tools, "native") — the ONE prompt of every
+condition and model (D3, O1), in the native tool mode: verl's ToolAgentLoop passes the tool schemas to the
+chat template, which renders its own "# Tools" section. That rendering is the student's canonical prompt
+(docs/agent-format.md); grpo_preflight.py gates that the student evaluation renders the same.
 """
 
 from __future__ import annotations
@@ -63,11 +64,10 @@ def sha256_16(path: Path) -> str:
     return h.hexdigest()[:16]
 
 
-def arbeitsweise_block() -> str:
-    """The eval prompt's working-rules block, without the tools block (the chat template adds one)."""
-    from sdg_pipeline.db_bahn.rollout import SYSTEM_TEMPLATE
-    tail = SYSTEM_TEMPLATE.rsplit("</tools>", 1)[1]   # LAST occurrence: the sentence "within <tools></tools> XML tags" precedes the block
-    return tail.format()  # SYSTEM_TEMPLATE is a format string ({{ }} → { })
+def student_system_prompt(env) -> str:
+    """The student's system prompt (native tool mode: the chat template renders the tools)."""
+    from agent_format.prompt import build_system_prompt
+    return build_system_prompt(env.get_policy(), None, "native")
 
 
 def signal_by_task(traces: Path) -> dict[str, str]:
@@ -133,7 +133,7 @@ def main() -> None:
     from sdg_pipeline.db_bahn.tau2_domain import get_environment
     env = get_environment(solo_mode=True)
     tool_names = [t.name for t in env.get_tools()]
-    sys_prompt = env.get_policy() + arbeitsweise_block()
+    sys_prompt = student_system_prompt(env)
 
     # --- train pool: all tasks of every template with >=1 corridor task ---------------------------
     by_tmpl: dict[str, list[str]] = defaultdict(list)

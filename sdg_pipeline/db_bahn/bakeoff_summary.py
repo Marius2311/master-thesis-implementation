@@ -5,12 +5,13 @@ Aggregate all bake-off trace files (data/generated/sdg/db_traces_bakeoff_dev_*.j
 metrics and print the markdown table; `--write PATH` replaces the "## Results" section of that markdown
 file (created if missing).
 
-Metrics per teacher (the plan's protocol): verified-yield %, German-quality proxy, replan-rate on
-injected tasks, avg turns, tool-call validity, avg wall s/rollout, traces/GPU-h, score =
-yield x german per GPU-hour (normalized). German proxy = fraction of final answers that look German
-(>=2 German function words or umlauts) — the quick sampled read stays manual.
+Metrics per teacher: verified-yield %, English-clean share, replan-rate on injected tasks, avg turns,
+tool-call validity, avg wall s/rollout, traces/GPU-h, score = yield x english-clean per GPU-hour.
+English-clean = fraction of final answers WITHOUT German leakage (fewer than 2 German function words;
+umlauts do not count, proper names keep them). Since WP0 the domain is English, so German in an answer is a language leak (e.g. a teacher
+falling back to German for German station names); the quick sampled read stays manual.
 
-Plain python3 (PYTHONPATH=. — braucht data_pipeline.common), kein tau2 nötig.
+Plain python3 (PYTHONPATH=. — needs data_pipeline.common), no tau2 needed.
 """
 
 import glob
@@ -21,14 +22,15 @@ from pathlib import Path
 
 from data_pipeline.common import final_answer
 
+# German function words that cannot occur in station, depot or employee names ("die" is left out: it is
+# also English). Umlauts are NOT a signal any more: proper names (München, Köln) keep them by design.
 GERMAN_WORDS = re.compile(
-    r"\b(der|die|das|ist|sind|und|für|wurde|wurden|keine|aktuell|Zug|Verspätung|zugeteilt|Minuten|planmäßig)\b",
+    r"\b(der|das|ist|sind|und|für|wurde|wurden|keine|aktuell|Zug|Verspätung|zugeteilt|Minuten|planmäßig)\b",
     re.IGNORECASE)
-UMLAUT = re.compile(r"[äöüÄÖÜß]")
 
 
-def german_score(text: str) -> bool:
-    return len(GERMAN_WORDS.findall(text or "")) >= 2 or bool(UMLAUT.search(text or ""))
+def german_leak(text: str) -> bool:
+    return len(GERMAN_WORDS.findall(text or "")) >= 2
 
 
 def write_table(doc: str, table: str) -> None:
@@ -52,12 +54,12 @@ def main():
             except json.JSONDecodeError:
                 continue
             t = r["teacher"]
-            d = rows.setdefault(t, {"n": 0, "ok": 0, "german": 0, "inj": 0, "replan": 0,
+            d = rows.setdefault(t, {"n": 0, "ok": 0, "english": 0, "inj": 0, "replan": 0,
                                     "turns": 0.0, "tc_valid": 0.0, "wall": 0.0, "err_finish": 0})
             s = r["score"]
             d["n"] += 1
             d["ok"] += s["score"] == 1.0
-            d["german"] += german_score(final_answer(r["messages"]))
+            d["english"] += not german_leak(final_answer(r["messages"]))
             d["turns"] += s["turns_used"]
             d["tc_valid"] += s.get("tool_calls_valid", 0.0)
             d["wall"] += r.get("wall_s", 0.0)
@@ -70,14 +72,14 @@ def main():
         print("no bake-off traces found")
         return
 
-    hdr = ("| Teacher | n | verified-yield | German | replan (inj) | avg turns | tc-valid | "
+    hdr = ("| Teacher | n | verified-yield | English-clean | replan (inj) | avg turns | tc-valid | "
            "s/rollout | traces/GPU-h | score |")
     sep = "|" + "---|" * 10
     lines = [hdr, sep]
     for t, d in sorted(rows.items(), key=lambda kv: -(kv[1]["ok"] / max(1, kv[1]["n"]))):
         n = max(1, d["n"])
         y = d["ok"] / n
-        g = d["german"] / n
+        g = d["english"] / n
         wall = d["wall"] / n
         per_h = 3600.0 / wall * y if wall > 0 else 0.0   # verified traces per GPU-hour
         score = y * g * per_h

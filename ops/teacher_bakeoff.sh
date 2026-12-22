@@ -9,6 +9,7 @@
 # Usage: bash ops/teacher_bakeoff.sh [start_index]
 set -uo pipefail
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 COMPOSE="docker compose -f docker/docker-compose.yml"
 TAU2PY=${TAU2PY:-$REPO/.venv-tau2/bin/python}
@@ -20,13 +21,13 @@ mkdir -p logs data/generated
 # max_len=12288 uniform (2026-07-09) to match the gen/eval window (11-tool prompt ~3.8k tok needs headroom).
 # NOTE if re-run: the largest models (Nemotron-49B, Qwen3-Next-80B, GLM-Air) may need a lower window for memory.
 CANDIDATES=(
-  "q36-35b-a3b|Qwen/Qwen3.6-35B-A3B|--max-num-seqs 4 --gdn-prefill-backend triton|0.85|12288|0|2048"
-  "q36-27b|Qwen/Qwen3.6-27B|--max-num-seqs 4 --gdn-prefill-backend triton|0.85|12288|0|2048"
+  "q36-35b-a3b|Qwen/Qwen3.6-35B-A3B|--max-num-seqs 4 @GDN@|0.85|12288|0|2048"
+  "q36-27b|Qwen/Qwen3.6-27B|--max-num-seqs 4 @GDN@|0.85|12288|0|2048"
   "q3-30b-a3b-think|Qwen/Qwen3-30B-A3B-Thinking-2507|--max-num-seqs 4|0.85|12288|0|3072"
   "magistral-24b|mistralai/Magistral-Small-2509|--max-num-seqs 4 --tokenizer-mode mistral --config-format mistral --load-format mistral|0.85|12288|1|2048"
   "seed-oss-36b|ByteDance-Seed/Seed-OSS-36B-Instruct|--max-num-seqs 4|0.85|12288|0|3072"
   "nemotron-49b-nvfp4|nvidia/Llama-3_3-Nemotron-Super-49B-v1_5-NVFP4|--max-num-seqs 4 --trust-remote-code|0.85|12288|0|2048"
-  "q3-next-80b-fp8|Qwen/Qwen3-Next-80B-A3B-Thinking-FP8|--max-num-seqs 4 --gdn-prefill-backend triton|0.85|12288|0|3072"
+  "q3-next-80b-fp8|Qwen/Qwen3-Next-80B-A3B-Thinking-FP8|--max-num-seqs 4 @GDN@|0.85|12288|0|3072"
   "glm45-air-fp8|zai-org/GLM-4.5-Air-FP8|--max-num-seqs 2|0.90|12288|0|1024"
 )
 
@@ -45,6 +46,7 @@ START=${1:-0}
 for i in "${!CANDIDATES[@]}"; do
   [ "$i" -lt "$START" ] && continue
   IFS='|' read -r SHORT MODEL EXTRA GPU_UTIL MAXLEN OMIT CAND_MAXTOK <<<"${CANDIDATES[$i]}"
+  EXTRA="${EXTRA//@GDN@/$HW_GDN_ARGS}"   # hybrid-GDN kernel flag from the hardware profile
   CAND_MAXTOK=${CAND_MAXTOK:-$MAXTOK}
   TRACE="data/generated/sdg/db_traces_bakeoff_dev_${SHORT}.jsonl"
   LOG="logs/bakeoff_${SHORT}.log"

@@ -1,0 +1,24 @@
+# Hardware profile: generic — the DEFAULT. Conservative settings that run on any recent NVIDIA GPU,
+# for smoke tests on the cloud GPU cluster whose GPU type varies. Slower than a tuned profile, never
+# used for reported results (implementation brief §2: cluster numbers are for debugging only).
+name: generic
+gpu: any NVIDIA GPU (unknown type)
+verified: false
+vllm:
+  flashinfer_sampler: false        # PyTorch-native sampler: portable, avoids arch-specific sampler kernels
+  gdn_prefill_backend: triton      # the Triton kernel runs on every architecture
+sft:
+  attn_implementation: sdpa        # no FlashAttention-2 build assumed
+grpo:
+  attn_implementation: sdpa
+  use_remove_padding: false
+  micro_bs: 1
+  logprob_micro_bs: 1
+  rollout_gpu_memory_utilization: 0.30
+  memory:                         # GRPO preflight budget: gmu*total + actor + overhead < limit (ASSUMES an 80 GB GPU — adjust total_gb/limit_gb to the cluster GPU before a smoke run)
+    total_gb: 80
+    limit_gb: 72
+merge:
+  max_shard_size: 5GB
+serving:
+  max_models_at_once: 1

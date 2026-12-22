@@ -51,9 +51,9 @@ from evaluation.trajectory_reward import compute_score as _score_messages  # noq
 REWARD_KEYS = ("score", "task_solved", "turns_used", "n_tool_calls", "n_tool_errors", "tool_calls_valid",
                "n_plan_turns", "replan_occurred", "self_recovery", "parallel_max_calls_per_turn",
                "efficiency_expected_calls", "efficiency_call_ratio", "efficiency_within_3x",
-               "n_msgs", "adapter_error", "verifier_error")
+               "format_valid", "n_format_errors", "n_msgs", "adapter_error", "verifier_error")
 _INT_KEYS = frozenset({"turns_used", "n_tool_calls", "n_tool_errors", "n_plan_turns",
-                       "parallel_max_calls_per_turn", "efficiency_expected_calls"})
+                       "parallel_max_calls_per_turn", "efficiency_expected_calls", "n_format_errors"})
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 _TOOL_RESP_RE = re.compile(r"<tool_response>\n?(.*?)\n?</tool_response>", re.DOTALL)
@@ -220,7 +220,7 @@ def roundtrip_row(rec: dict, task: dict, key: dict | None) -> list[str]:
 
     problems = []
     text = render_verl_response(rec["messages"])
-    res = score_trajectory(task, hermes_to_messages(text), key)
+    res = score_trajectory(task, hermes_to_messages(text), key, cut_off=bool(rec.get("truncated")))
     ref = rec["score"]
     if res["score"] != ref["score"] or res["components"] != ref["components"]:
         diff = sorted(c for c in set(res["components"]) | set(ref["components"])
@@ -233,7 +233,8 @@ def roundtrip_row(rec: dict, task: dict, key: dict | None) -> list[str]:
         problems.append("keys")
     elif bad := [k for k in REWARD_KEYS if not _typed(k, out[k])]:
         problems.append("types:" + ",".join(bad))
-    if out.get("score") != res["score"]:
+    # the text of an episode does not show that its last turn hit the token limit -> only the harness knows
+    if out.get("score") != res["score"] and not rec.get("truncated"):
         problems.append("seam_score")
     if out.get("adapter_error") != 0.0:
         problems.append("adapter_error")

@@ -1,0 +1,24 @@
+# Hardware profile: NVIDIA GB10 (DGX Spark, sm_121, 128 GB unified memory).
+# These are the flags the pre-WP0 pipeline ran with (hard-coded until WP0); every value is proven on
+# this GPU. Select with HW_PROFILE=gb10 (shell) or --hw-profile gb10 (Python entry points).
+name: gb10
+gpu: NVIDIA GB10 (sm_121, 128 GB unified memory)
+verified: true                     # every switch below passed a GPU smoke test on this hardware
+vllm:
+  flashinfer_sampler: false        # FlashInfer top-k/top-p sampler race on sm_121 (vLLM #43885) -> PyTorch sampler
+  gdn_prefill_backend: triton      # hybrid Gated-DeltaNet teachers (Qwen3.6, Qwen3-Next): default kernel fails on sm_121
+sft:
+  attn_implementation: sdpa        # FlashAttention-2 is not built for sm_121 (train_traj.py fell back to sdpa)
+grpo:
+  attn_implementation: sdpa        # same reason, inside verl
+  use_remove_padding: false        # needs flash-attn varlen kernels
+  micro_bs: 1                      # without remove_padding larger micro-batches only pad -> slower + more memory
+  logprob_micro_bs: 1
+  rollout_gpu_memory_utilization: 0.30   # share of the UNIFIED memory for the colocated rollout vLLM
+  memory:                         # GRPO preflight budget: gmu*total + actor + overhead < limit (unified memory: rollout share + actor + overhead share one pool)
+    total_gb: 128
+    limit_gb: 110
+merge:
+  max_shard_size: 5GB              # single-file safetensors stalled verl's nightly vLLM loader
+serving:
+  max_models_at_once: 1            # unified memory: teacher/student/judge are served one after another

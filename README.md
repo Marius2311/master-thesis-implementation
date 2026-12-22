@@ -6,9 +6,18 @@
 ![Python 3.12+](https://img.shields.io/badge/python-3.12+-3776AB)
 ![built on tau²-bench](https://img.shields.io/badge/built%20on-tau%C2%B2--bench-8A2BE2)
 ![serving vLLM](https://img.shields.io/badge/serving-vLLM-4B8BBE)
-![hardware GB10 DGX Spark](https://img.shields.io/badge/hardware-GB10%20DGX%20Spark-76B900)
+![hardware profiles generic GB10 H100](https://img.shields.io/badge/hardware-generic%20%C2%B7%20GB10%20%C2%B7%20H100-76B900)
 ![training SFT LoRA + GRPO](https://img.shields.io/badge/training-SFT%20LoRA%20%2B%20GRPO-E8710A)
-![tests](https://github.com/JanneckGit/slm-agentic-training-pipeline/actions/workflows/tests.yml/badge.svg)
+![tests](https://github.com/Marius2311/master-thesis-implementation/actions/workflows/tests.yml/badge.svg)
+
+> **Status (Dec 2026): being realigned with the MSc thesis methodology** — *Post-Training Small
+> Language Models for Planning and Self-Reflection in Agentic Tasks*. Work happens on the branch
+> `thesis-alignment`, one work package per branch; the plan, decisions and status log are in
+> [`docs/implementation-brief.md`](docs/implementation-brief.md), the working rules in
+> [`CLAUDE.md`](CLAUDE.md). Since WP0 the `db_bahn` domain is **English** (tools, policy, prompts,
+> tickets; proper names unchanged — see [`docs/glossary-de-en.md`](docs/glossary-de-en.md)) and the
+> GPU-specific flags live in **hardware profiles** (`config/hardware/`). The sections below still
+> describe the pre-alignment pipeline (German domain names, GB10-only) and are rewritten in WP8.
 
 ## What is this?
 
@@ -119,8 +128,8 @@ host.
 
 ```bash
 # clone this repo (full clone — ships the frozen GTFS snapshot + golden hashes)
-git clone https://github.com/JanneckGit/slm-agentic-training-pipeline.git
-cd slm-agentic-training-pipeline
+git clone https://github.com/Marius2311/master-thesis-implementation.git
+cd master-thesis-implementation
 
 # τ²-bench dependency, isolated in its own venv, installed from the frozen lock: tau2 1.0.0 @ 1901a30
 # built from GitHub + every transitive version this pipeline was run with (+ pytest for the tests).
@@ -189,7 +198,7 @@ bash ops/gen_traces.sh          # serve winner -> thinking rollout over sft_trai
                                 #      data/generated/sdg/db_failed-for-SFT_rl-candidates.jsonl
                                 #                       (tasks in no verified trace — diagnostic only; the
                                 #                        Stage-2 pool comes from the corridor measurement)
-                                #   (defaults: ctx 20480, concurrency 48, 72 h cap; ~41 h on GB10)
+                                #   (defaults: ctx 32768, concurrency 48, 72 h cap; ~41 h on GB10)
 ```
 
 `gen_traces.sh` runs 40+ hours — start it detached, with the watchdog next to it:
@@ -453,9 +462,17 @@ config/grpo_db_bahn.yaml         Stage-2 config (profiles default, smoke, smoke_
 data/, archive/                  [gitignored]
 ```
 
-## GB10 / sm_121 load-bearing flags
+## Hardware profiles (and the GB10 / sm_121 load-bearing flags)
 
-Mandatory on this box: FlashInfer sampler off (top-k/top-p race), `--gdn-prefill-backend triton`
+GPU-specific flags are no longer hard-coded: `config/hardware/{generic,gb10,h100}.yaml` hold them,
+`training_pipeline/hw_profile.py` loads them (Python), `ops/lib/hw_profile.sh` exports them as `HW_*`
+variables (every ops script sources it). Select with `HW_PROFILE=gb10|h100|generic` (default
+`generic`, the conservative profile for smoke tests on GPUs of unknown type). The GRPO resolved
+configuration records the profile of each run; runs from before the profiles re-render with `gb10`.
+All conditions of the final comparison run on the H100 with the `h100` profile (implementation brief
+§2). `tests/test_hw_profile.py` fails if one of these flags reappears hard-coded.
+
+What the `gb10` profile encodes, mandatory on that box: FlashInfer sampler off (top-k/top-p race), `--gdn-prefill-backend triton`
 **for the hybrid-GDN teacher only** (never for the dense 4B student), sharded merges
 (`max_shard_size=5GB`), no MIG → one model at a time — **except the τ²-bench dual-serving pair**
 (agent + user sim), which budget-splits the card via preflight auto-sizing and must start
@@ -466,5 +483,7 @@ Qwen3.6), and `--reasoning-parser` is mandatory for τ² but forbidden for BFCL/
 the actor forward on sm_121), `rollout.agent.default_agent_loop=tool_agent` (`multi_turn.enable`
 alone is a no-op), `multi_turn.max_parallel_calls` raised (the default 1 silently drops parallel
 tool calls), user-turn cap = assistant-turn cap (tool results count as user turns) and micro-batch 1
-(no `remove_padding` on sm_121, so larger micro-batches only pad). All applied in
-`config/grpo_db_bahn.yaml` and the `ops/` scripts.
+(no `remove_padding` on sm_121, so larger micro-batches only pad). The hardware-independent ones are
+applied in `config/grpo_db_bahn.yaml` and `training_pipeline/grpo_config.py`; the GPU-specific ones
+(sampler, GDN kernel, attention, remove_padding, micro-batches, rollout memory share, shard size) come
+from the profile.

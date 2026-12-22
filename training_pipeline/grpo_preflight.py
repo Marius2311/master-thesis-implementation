@@ -306,25 +306,27 @@ def main() -> int:
     else:
         gate("roundtrip", None, "skipped")
 
-    # --- prompt parity (informational) ----------------------------------------------------------------
-    try:
+    # --- prompt parity (HARD gate, D3): the GRPO prompt must render exactly like the student evaluation ---------
+    # Both are the native-mode prompt of agent_format.prompt with the tools rendered by the chat template
+    # (docs/agent-format.md). A pool built with a stale or different prompt would train on other instructions
+    # than the evaluation uses.
+    def _parity():
         from transformers import AutoTokenizer
-        from sdg_pipeline.db_bahn.rollout import SYSTEM_TEMPLATE
+        from agent_format.prompt import build_system_prompt
         tok = AutoTokenizer.from_pretrained(str(init))
         envx = get_environment(solo_mode=True)
         schemas = [t.openai_schema for t in envx.get_tools()]
         row = train.iloc[0]
-        verl_prompt = tok.apply_chat_template(list(row["prompt"]), tools=schemas, tokenize=False, add_generation_prompt=True)
-        eval_sys = SYSTEM_TEMPLATE.format(policy=envx.get_policy(),
-                                          tools_block="\n".join(json.dumps(t, ensure_ascii=False) for t in schemas))
+        verl_prompt = tok.apply_chat_template(list(row["prompt"]), tools=schemas, tokenize=False,
+                                              add_generation_prompt=True)
+        eval_sys = build_system_prompt(envx.get_policy(), None, "native")
         eval_prompt = tok.apply_chat_template([{"role": "system", "content": eval_sys}, list(row["prompt"])[1]],
-                                              tokenize=False, add_generation_prompt=True)
+                                              tools=schemas, tokenize=False, add_generation_prompt=True)
         diff = list(difflib.unified_diff(eval_prompt.splitlines(), verl_prompt.splitlines(), lineterm="", n=0))
         changed = sum(1 for d in diff if d[:1] in "+-" and not d.startswith(("+++", "---")))
-        gate("prompt", None, f"verl prompt {len(tok(verl_prompt).input_ids)} tok vs eval prompt "
-                             f"{len(tok(eval_prompt).input_ids)} tok; {changed} differing lines (known divergence)")
-    except Exception as e:
-        gate("prompt", None, f"parity check skipped: {type(e).__name__}: {e}")
+        return changed == 0, (f"identical ({len(tok(verl_prompt).input_ids)} tok)" if changed == 0 else
+                              f"{changed} differing lines — rebuild the pool with build_grpo_pool.py")
+    guarded("prompt", _parity)
 
     # hard gate: every rendered prompt (train + val) must fit data.max_prompt_length with margin
     def _prompt_len():

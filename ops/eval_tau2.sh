@@ -51,6 +51,7 @@
 # =============================================================================
 set -uo pipefail   # KEIN -e: compose down scheitert legitim ohne Container
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 COMPOSE="docker compose -f docker/docker-compose.yml"
 T2BPY=${T2BPY:-$REPO/.venv-tau2bench/bin/python}   # Harness-venv (tau2==1.0.1)

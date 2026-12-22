@@ -29,6 +29,17 @@ import yaml
 REPO = Path(__file__).resolve().parents[3]
 CONFIG_DEFAULT = Path(__file__).with_name("benchmark_config.yaml")
 FINGERPRINT_PIN = Path(__file__).with_name("data_fingerprint.txt")
+
+
+def _expand_hw(extra: str) -> str:
+    """@GDN@ in served-model args -> the hybrid-GDN kernel flag of the hardware profile (WP0)."""
+    if "@GDN@" not in extra:
+        return extra
+    if "HW_GDN_ARGS" not in os.environ:
+        raise SystemExit("HW_GDN_ARGS unset — source ops/lib/hw_profile.sh (ops/eval_tau2.sh does)")
+    return " ".join(extra.replace("@GDN@", os.environ["HW_GDN_ARGS"]).split())
+
+
 FORBIDDEN_KEYS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY")
 OFFLINE_RETRIEVAL = {"no_knowledge", "full_kb", "golden_retrieval", "bm25", "bm25_grep",
                      "grep_only"}
@@ -487,7 +498,7 @@ def main() -> int:
             "max_model_len": cfg["user_sim"]["max_model_len"],
             "max_num_seqs": cfg["user_sim"]["max_num_seqs"],
             "gpu_util": sim_util,
-            "extra_args": cfg["user_sim"].get("extra_args", ""),
+            "extra_args": _expand_hw(cfg["user_sim"].get("extra_args", "")),
             "tool_call_parser": cfg["user_sim"]["tool_call_parser"],
             "reasoning_parser": cfg["user_sim"]["reasoning_parser"],
             "port": USER_PORT,

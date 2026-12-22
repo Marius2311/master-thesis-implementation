@@ -176,12 +176,12 @@ for i in "${!MODELS[@]}"; do
     break
   done
 
-  RUN_ENV=(SERVE=venv MLFLOW=0 SERVE_WAIT_S=3600 VLLM_MAX_MODEL_LEN=20480 VLLM_GPU_UTIL="$UTIL" VLLM_EXTRA="$EXTRA"
+  RUN_ENV=(SERVE=venv MLFLOW=0 SERVE_WAIT_S=3600 VLLM_MAX_MODEL_LEN=32768 VLLM_GPU_UTIL="$UTIL" VLLM_EXTRA="$EXTRA"
            TEMPERATURE="$TEMP" TOP_P="$TOPP" TOP_K="$TOPK" MIN_P="$MINP" PRESENCE_PENALTY="$PRES"
            CHAT_TEMPLATE_KWARGS="$CTK" TOOL_MODE="${TOOLM:-prompt}")
 
   # -- Smoke + Gate (nicht fuer den Eichlauf) --
-  CONC=21
+  CONC=13
   if [ "$LABEL" != "$CALIB_LABEL" ]; then
     if [ "$(rows "$SMOKE_OUT")" -lt "$N_SMOKE" ]; then
       log "$LABEL: Smoke (bakeoff_dev, K=1)"

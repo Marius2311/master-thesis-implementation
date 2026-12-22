@@ -16,6 +16,7 @@
 #     Genau das war der "conc 12 ist langsamer"-Befund aus Smoke S4 (2026-07-19 widerlegt, s. u.).
 set -uo pipefail
 cd "$(dirname "$0")/.."
+source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE, default generic)
 REPO=$(pwd)
 COMPOSE="docker compose -f docker/docker-compose.yml"
 TAU2PY=${TAU2PY:-$REPO/.venv-tau2/bin/python}
@@ -47,15 +48,15 @@ mkdir -p data/generated/legs data/generated/sdg data/final logs
 # host eval/gen writes to the SAME physical store the training container mounts (../mlruns)
 export MLFLOW_TRACKING_URI="file://$REPO/mlruns"
 
-serve() {  # winner's flags, from ops/teacher_bakeoff.sh; wave-3: 20480 ctx (inline <think> grows
+serve() {  # winner's flags, from ops/teacher_bakeoff.sh; 32768 ctx, the same for every model (inline <think> grows
   # the dialog), --max-num-seqs coupled to CONCURRENCY (hybrid-GDN KV is ~20 KB/token -> cheap)
   $COMPOSE --profile vllm down vllm >/dev/null 2>&1; sleep 3
   # GPU_UTIL steuert die Groesse des vLLM-Pools. Dessen Seiten materialisieren sich erst bei Benutzung
   # (~3 GB Host-RAM je +12pp KV-Nutzung), d.h. er ist die Obergrenze fuer CONCURRENCY: wer hoeher als
   # 48 will, muss hier runter, sonst reicht der Host-RAM (119 GB) nicht. KV-Bedarf ist klein — bei
   # conc 48 nur ~6 GB von ~25 GB Pool —, ein kleinerer Pool kostet also praktisch nichts.
-  VLLM_MODEL="$TEACHER" VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-0.85}" VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-20480}" \
-    VLLM_EXTRA_ARGS="--max-num-seqs $CONCURRENCY --gdn-prefill-backend triton" \
+  VLLM_MODEL="$TEACHER" VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-0.85}" VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-32768}" \
+    VLLM_EXTRA_ARGS="--max-num-seqs $CONCURRENCY $HW_GDN_ARGS" \
     $COMPOSE --profile vllm up -d vllm >>logs/gen_traces.log 2>&1
   for _ in $(seq 120); do curl -sf localhost:8000/health >/dev/null 2>&1 && return 0; \
     docker ps --format '{{.Names}}' | grep -q text2sql_vllm_teacher || return 1; sleep 10; done

@@ -5,7 +5,7 @@ Phase 0 of Plan (B): build a DETERMINISTIC, frozen "Deutsche Bahn world-state" f
 real gtfs.de `de_fv` snapshot + sha256-seeded synthetic generators, and write it as a single
 `db.json` (the tau2 `db_bahn` domain loads this into `BahnDB`).
 
-Real tables (from de_fv): stations, lines, trips (+ synthesized Zugnummer), schedule, calendar.
+Real tables (from de_fv): stations, lines, trips (+ synthesized train number), schedule, calendar.
 Synthetic, seeded: delays, positions, vehicles, maintenance_orders, employees, shifts, assignments.
 
 Determinism (Plan P0-4/P1-4): every random draw comes from `rng(*keys)` = a random.Random seeded by
@@ -42,24 +42,24 @@ DEPOTS = ["München-Pasing", "Berlin Rummelsburg", "Frankfurt Griesheim", "Hambu
           "Nürnberg West", "Hannover Leinhausen",
           # wave-2.5 world enlargement: 10 more depots -> smaller per-depot buckets keep the
           # 1-3-hit filter-combo windows alive at ~4x orders. Names pairwise non-substring
-          # (mitarbeiter_suchen/wartung_liste match depot filters as substrings).
+          # (search_employees/list_maintenance_orders match depot filters as substrings).
           "Dresden-Friedrichstadt", "Bremen Sebaldsbrück", "Karlsruhe Rheinbrücke",
           "Mannheim Rangierbahnhof", "Duisburg-Wedau", "Rostock Seehafen", "Erfurt Nord",
           "Saarbrücken Burbach", "Kiel Meimersdorf", "Augsburg Oberhausen"]
 VEHICLE_TYPES = {"ICE": ["ICE 1", "ICE 3", "ICE 4", "ICE 3neo"], "ICE 42": ["ICE 4"],
                  "IC": ["IC 2", "IC 1"], "EC": ["EC"], "ECE": ["ICE 3neo"],
                  "RJ": ["railjet"], "EN": ["Nightjet"]}
-ROLES = ["Lokführer", "Zugbegleiter", "Disponent", "Techniker"]
+ROLES = ["train driver", "conductor", "dispatcher", "technician"]
 FIRST = ["Anna", "Ben", "Clara", "David", "Eva", "Felix", "Greta", "Hans", "Ines", "Jonas",
          "Katrin", "Lars", "Mia", "Noah", "Olga", "Paul", "Rita", "Sven", "Tina", "Uwe"]
 LAST = ["Müller", "Schmidt", "Schneider", "Fischer", "Weber", "Meyer", "Wagner", "Becker",
         "Hoffmann", "Schäfer", "Koch", "Bauer", "Richter", "Klein", "Wolf", "Schröder"]
 # WORLD vocab (what exists in db.json). gen_tasks.py deliberately uses SUBSETS of these for what
 # tasks inject/target — the lists are related but NOT interchangeable (see comment there).
-MAINT_TYPES = ["Inspektion", "Reparatur", "Reinigung", "Radsatztausch", "Softwareupdate"]
-MAINT_STATUS = ["geplant", "in_Arbeit", "abgeschlossen", "überfällig"]
-DELAY_CAUSES = ["Bauarbeiten", "Signalstörung", "Verspätung eines vorausfahrenden Zuges",
-                "Warten auf Anschlussreisende", "technische Störung am Zug", "Notarzteinsatz"]
+MAINT_TYPES = ["inspection", "repair", "cleaning", "wheelset replacement", "software update"]
+MAINT_STATUS = ["planned", "in_progress", "completed", "overdue"]
+DELAY_CAUSES = ["construction work", "signal failure", "delay of a preceding train",
+                "waiting for connecting passengers", "technical fault on the train", "medical emergency"]
 
 
 def rng(*keys) -> random.Random:
@@ -141,7 +141,7 @@ def build_real(gtfs: Path, seed: int, sim: date) -> dict:
                          "headsign": r.get("stop_headsign", "")})
     schedule.sort(key=lambda x: (x["trip_id"], x["seq"]))
 
-    # synthesize a deterministic Zugnummer + origin/dest/headsign per trip
+    # synthesize a deterministic train number + origin/dest/headsign per trip
     by_trip = {}
     for s in schedule:
         by_trip.setdefault(s["trip_id"], []).append(s)
@@ -155,7 +155,7 @@ def build_real(gtfs: Path, seed: int, sim: date) -> dict:
             num = base + r.randint(0, 899)
         used_numbers.add((prod, num))
         trips[tid].update({
-            "zugnummer": f"{prod} {num}", "product": prod,
+            "train_number": f"{prod} {num}", "product": prod,
             "origin_station": stops[0]["station_id"], "dest_station": stops[-1]["station_id"],
             "headsign": stops[-1].get("headsign") or stations.get(stops[-1]["station_id"], {}).get("name", ""),
             "dep_time": stops[0]["dep"], "arr_time": stops[-1]["arr"],
@@ -172,7 +172,7 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
     # vehicles: minted per trip into the product-family pool, then assigned from the pool
     # (wave-2.5: mint prob 0.5 -> 1.0 = one minted vehicle per trip; assignment still draws
     # from the whole pool, so ~half stay trip-less "reserve fleet" -> more order-pattern
-    # vehicles for the maintenance templates + realistic depot stock for wartung_liste)
+    # vehicles for the maintenance templates + realistic depot stock for list_maintenance_orders)
     vehicles, veh_pool = [], {}
     for t in trips:
         prod = t["product"]
@@ -197,7 +197,7 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
             jitter = 0 if head == 0 else r.randint(-60, 120)
             d = max(0, head + jitter)
             delays.append({"trip_id": tid, "seq": s["seq"], "delay_sec": d,
-                           "cause": cause, "remark": (f"+{d // 60} Min: {cause}" if d else "pünktlich")})
+                           "cause": cause, "remark": (f"+{d // 60} min: {cause}" if d else "on time")})
 
     # positions: only trips en route at SIM_NOW; interpolate along stop sequence (no shapes.txt)
     def to_sec(hhmm):
@@ -237,7 +237,7 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
                 "order_id": f"WO-{2026}-{len(maintenance) + 1000}", "vehicle_id": v["vehicle_id"],
                 "type": r.choice(MAINT_TYPES), "status": r.choice(MAINT_STATUS),
                 "depot": v["home_depot"], "due_at": due.strftime("%Y-%m-%d %H:%M"),
-                "severity": r.choice(["niedrig", "mittel", "hoch"])})
+                "severity": r.choice(["low", "medium", "high"])})
 
     # employees + shifts
     employees, shifts = [], []
@@ -246,19 +246,19 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
         r = rng(seed, "emp", i)
         employees.append({"emp_id": f"MA-{4000 + i}", "name": f"{r.choice(FIRST)} {r.choice(LAST)}",
                           "role": r.choice(ROLES), "home_base": r.choice(DEPOTS),
-                          "qualifications": r.sample(["ICE", "IC", "EC", "Nacht", "Gefahrgut"], k=r.randint(1, 3))})
+                          "qualifications": r.sample(["ICE", "IC", "EC", "night", "dangerous goods"], k=r.randint(1, 3))})
         start = 4 + r.randint(0, 14)
         shifts.append({"shift_id": f"SH-{i}", "emp_id": f"MA-{4000 + i}",
                        "start": f"{start:02d}:00", "end": f"{min(23, start + 8):02d}:00",
                        "base": employees[-1]["home_base"]})
 
-    # assignments: 1 Lokführer + 1-2 Zugbegleiter per trip (seeded from the employee pool)
-    lok = [e["emp_id"] for e in employees if e["role"] == "Lokführer"] or [e["emp_id"] for e in employees]
-    zub = [e["emp_id"] for e in employees if e["role"] == "Zugbegleiter"] or lok
+    # assignments: 1 train driver + 1-2 conductors per trip (seeded from the employee pool)
+    lok = [e["emp_id"] for e in employees if e["role"] == "train driver"] or [e["emp_id"] for e in employees]
+    zub = [e["emp_id"] for e in employees if e["role"] == "conductor"] or lok
     assignments = []
     for t in trips:
         r = rng(seed, "assign", t["trip_id"])
-        crew = [(r.choice(lok), "Lokführer")] + [(r.choice(zub), "Zugbegleiter") for _ in range(r.randint(1, 2))]
+        crew = [(r.choice(lok), "train driver")] + [(r.choice(zub), "conductor") for _ in range(r.randint(1, 2))]
         for emp, role in crew:
             assignments.append({"assignment_id": f"AS-{len(assignments)}", "trip_id": t["trip_id"],
                                 "emp_id": emp, "role": role})

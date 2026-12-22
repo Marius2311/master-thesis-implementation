@@ -143,7 +143,7 @@ def _selftest() -> None:
     assert abs(task_weight(smooth_p(0.875, kask, 0.5)) - 0.092) < 0.002
     assert abs(task_weight(smooth_p(1.0, kask, 0.5)) - 0.038) < 0.002
     assert task_weight(smooth_p(1.0, 0.994, 0.5)) == EPS_DEFAULT          # 159/160-template sibling -> floor
-    assert abs(task_weight(smooth_p(1.0, 0.981, 0.5)) - 0.0094) < 0.001    # wartung_depot sibling ~ 2x floor
+    assert abs(task_weight(smooth_p(1.0, 0.981, 0.5)) - 0.0094) < 0.001    # maintenance_depot sibling ~ 2x floor
     assert abs(task_weight(smooth_p(1.0, 0.787, 0.5)) - 0.095) < 0.002    # refusal_nicht_machbar sibling
     # the default mix (0.7) leans on the task's own rate: siblings lighter, corridor tasks heavier
     assert MIX_DEFAULT == 0.7

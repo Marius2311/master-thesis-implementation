@@ -12,48 +12,48 @@ REPO = Path(__file__).resolve().parents[1]
 EVAL = REPO / "data/generated/eval"
 
 
-def _rec(answer, think="", ankunft="15:20", delay=31, template="t_info_ankunft_prognose", grounded=False, score=0.0):
-    tool = json.dumps({"zug": "ICE 7", "ankunft": ankunft, "verspaetung_minuten": delay})
+def _rec(answer, think="", arrival="15:20", delay=31, template="t_info_arrival_forecast", grounded=False, score=0.0):
+    tool = json.dumps({"train": "ICE 7", "arrival": arrival, "delay_minutes": delay})
     return {"template": template, "score": {"score": score, "components": {"grounding": grounded}},
-            "messages": [{"role": "user", "content": "Wann kommt ICE 7 an?"},
+            "messages": [{"role": "user", "content": "When does ICE 7 arrive?"},
                          {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
-                                                                              "function": {"name": "zug", "arguments": "{}"}}]},
+                                                                              "function": {"name": "train", "arguments": "{}"}}]},
                          {"role": "tool", "tool_call_id": "c1", "content": tool},
                          {"role": "assistant", "content": f"<think>\n{think}\n</think>\n\n{answer}"}]}
 
 
 def test_wrong_time_found_and_correct_derived():
-    assert wrong_time(_rec("ICE 7 kommt um 16:51 an.")) == ("16:51", {"15:51"})
+    assert wrong_time(_rec("ICE 7 arrives at 16:51.")) == ("16:51", {"15:51"})
 
 
 @pytest.mark.parametrize("rec", [
-    _rec("ICE 7 kommt um 15:51 an."),                          # correct sum -> verifier artefact, not wrong
-    _rec("ICE 7 kommt um 16:51 an.", grounded=True),           # grounding passed
-    _rec("ICE 7 kommt um 16:51 an.", score=1.0),               # accepted
-    _rec("ICE 7 kommt um 16:51 an.", template="t_info_standort"),
+    _rec("ICE 7 arrives at 15:51."),                          # correct sum -> verifier artefact, not wrong
+    _rec("ICE 7 arrives at 16:51.", grounded=True),           # grounding passed
+    _rec("ICE 7 arrives at 16:51.", score=1.0),               # accepted
+    _rec("ICE 7 arrives at 16:51.", template="t_info_position"),
 ])
 def test_wrong_time_ignores_other_cases(rec):
     assert wrong_time(rec) is None
 
 
 @pytest.mark.parametrize("answer", [
-    "ICE 7 kommt planmäßig um 09:11 an, mit 5 Minuten Verspätung um 09:16.",
-    "ICE 7 kommt um 33:11 (09:11 am nächsten Tag) an, +5 Minuten: 09:16.",
+    "ICE 7 is scheduled to arrive at 09:11, with a 5 minute delay at 09:16.",
+    "ICE 7 arrives at 33:11 (09:11 the next day), +5 minutes: 09:16.",
 ])
 def test_wrap_of_an_observed_time_is_an_artefact_not_an_error(answer):
     # GTFS writes times after midnight as 33:11; 09:11 is right, only the verifier's corpus lacks the wrap
-    rec = _rec(answer, ankunft="33:11", delay=5)
+    rec = _rec(answer, arrival="33:11", delay=5)
     assert time_verdict(rec) == {"kind": "artefact", "written": "09:11"}
     assert wrong_time(rec) is None
 
 
-@pytest.mark.parametrize("answer", ["ICE 7 kommt um 10:16 an.", "ICE 7 kommt um 09:11 an, also 10:16."])
+@pytest.mark.parametrize("answer", ["ICE 7 arrives at 10:16.", "ICE 7 arrives at 09:11, so 10:16."])
 def test_wrong_sum_after_midnight_is_still_an_error(answer):
-    assert wrong_time(_rec(answer, ankunft="33:11", delay=5)) == ("10:16", {"09:16"})
+    assert wrong_time(_rec(answer, arrival="33:11", delay=5)) == ("10:16", {"09:16"})
 
 
 def test_is_truncated():
-    assert not is_truncated(_rec("ICE 7 kommt um 15:51 an."))
+    assert not is_truncated(_rec("ICE 7 arrives at 15:51."))
     assert is_truncated({**_rec(""), "truncated": True})
     runaway = _rec("")
     runaway["messages"][-1]["content"] = "<think>\nerst 15:20, dann plus 31, also"
@@ -76,15 +76,15 @@ def test_first_diff(a, b, i):
 
 TEXT = ("<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nQ<|im_end|>\n"
         "<|im_start|>assistant\n<think>\nplan\n</think>\n\nich frage nach\n<tool_call>\n{\"name\": \"zug\"}\n</tool_call><|im_end|>\n"
-        "<|im_start|>user\n<tool_response>\n{\"ankunft\": \"15:20\"}\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n15:20 + 31 = 16:51\n</think>\n\nAnkunft 16:51.<|im_end|>\n")
+        "<|im_start|>user\n<tool_response>\n{\"arrival\": \"15:20\"}\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n15:20 + 31 = 16:51\n</think>\n\nArrival 16:51.<|im_end|>\n")
 
 
 def test_assistant_segments_cover_every_assistant_char():
     spans = assistant_segments(TEXT)
     assert [(seg, t) for _, _, seg, t in spans] == [("think", 0), ("text", 0), ("tool_call", 0), ("end", 0),
                                                      ("think", 1), ("answer", 1), ("end", 1)]
-    assert TEXT[spans[5][0]:spans[5][1]] == "\n\nAnkunft 16:51."
+    assert TEXT[spans[5][0]:spans[5][1]] == "\n\nArrival 16:51."
     for s, e, seg, _ in spans:
         if seg == "think":
             assert TEXT[s:e].startswith("<think>") and TEXT[s:e].endswith("</think>")
