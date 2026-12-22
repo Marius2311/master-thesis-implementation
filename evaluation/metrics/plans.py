@@ -233,6 +233,26 @@ def _branch_tools(reference: list[dict], branch: list[dict], planned: list[dict]
     return tools & {c["name"] for c in branch} | {c["name"] for c in planned} - {c["name"] for c in reference}
 
 
+def _with_timetable(paths: list[list[dict]], key: dict) -> list[list[dict]]:
+    """The paths again, with the timetable in place of the position: the verifier accepts it as the source of the next
+    stop. Its two exceptions hold here too (trajectory_reward._tools_missing): the task wants to hear that there is no
+    position report, or the position tool itself holds the labelled deviation."""
+    if any((d.get("trigger") or {}).get("tool") in SAME_SOURCE for d in key.get("deviations") or []) or \
+            (key.get("facts") or {}).get("flavor") == "position":
+        return paths
+    more = []
+    for path in paths:
+        if not any(c["name"] in SAME_SOURCE for c in path):
+            continue
+        out: list[dict] = []
+        for c in path:
+            c = {**c, "name": SAME_SOURCE.get(c["name"], c["name"])}
+            if c not in out:                    # one timetable serves both
+                out.append(c)
+        more.append(out)
+    return paths + more
+
+
 def _unread(tr: Trace, turn: int) -> bool:
     return any(e.code == "unparsed_step_line" and e.turn == turn for e in tr.format_errors)
 
@@ -254,7 +274,7 @@ def plan_quality(tr: Trace, key: dict, twin: dict | None = None) -> tuple[str, s
     if any(a.turn < plan.turn for a in tr.actions):
         return NO, "plan_after_action"      # written with knowledge of results: no plan in the sense of §3.2
     key, twin = _planned_choices(plan.steps, key), twin and _planned_choices(plan.steps, twin)
-    return _judge_steps(plan.steps, initial_paths(key, twin), unread=_unread(tr, plan.turn))
+    return _judge_steps(plan.steps, _with_timetable(initial_paths(key, twin), key), unread=_unread(tr, plan.turn))
 
 
 _ANY_REVISION_RE = re.compile(r"<(?:revise|function=revise)\b([^>]*)>(.*?)(?=</|<tool_call|<function|<check|<revise|\Z)", re.DOTALL)
@@ -329,7 +349,7 @@ def revision_quality(tr: Trace, rev: PlanVersion, dev: dict, key: dict, calls: l
     in which it was written? `calls`: the calls as the agent intended them (turn, tool, arguments)."""
     steps = [s for s in rev.steps if s.number >= rev.from_step]
     paths, done = left_to_do(tr, rev.turn, dev, key, calls)
-    verdict, why = _judge_steps(steps, paths, done, unread)
+    verdict, why = _judge_steps(steps, _with_timetable(paths, key), done, unread)
     reads = [c for i, c in enumerate(key.get("oracle_calls") or []) if _confirms(key["oracle_calls"], i)]
     if verdict == YES and not paths[0] and any(
             s.kind == "call" and not any(fits(s, c["name"], c["arguments"]) for c in reads) for s in steps):
@@ -348,7 +368,7 @@ def revision_missing(tr: Trace, turn: int, dev: dict, key: dict, calls: list[tup
         return False                        # a wrong change of its own would still have to be undone
     plan = next((v.steps for v in reversed(tr.plan_versions) if v.turn < turn), [])
     last = max((a.step for a in tr.actions if a.turn < turn and a.step), default=0)
-    return dev.get("recipe") == "wrong_write" or _judge_steps([s for s in plan if s.number > last], paths, done)[0] != YES
+    return dev.get("recipe") == "wrong_write" or _judge_steps([s for s in plan if s.number > last], _with_timetable(paths, key), done)[0] != YES
 
 
 def _tools_of(tr: Trace, turn: int, numbers: set) -> set[str]:

@@ -59,6 +59,7 @@ Every metric is a sum of numerators divided by a sum of denominators over the ru
 - **Necessary** are all changes and all distinct reads of a required tool, except re-reads that only confirm a change.
 - **Undecided** is everything between the two columns, e.g. another order, another value, an additional change, a step in free words, or a second call that one step announces.
 - **What a plan can know:** it is written before the first result. A manipulated task is therefore compared with the path of its unmanipulated twin. As long as the result that decides a condition of the ticket is still to come, a plan or revision for either case is accepted, but one that prepares for neither is not.
+- **Next stop:** the timetable of the train is accepted in place of its position, with the same two exceptions as in the verifier (`trajectory_reward.py`).
 - **Values:** a placeholder ("id from step 1") fits every value. A stated value that differs is never confirmed.
 - **State of a revision:** reads that already delivered their result need no step.
 - **Missing revision:** a reported deviation requires a revision, and a missing one is refuted, also if the run is solved. This includes a pure retry after a temporary error, because the format asks for a revision there as well (`docs/agent-format.md`). It does not count if nothing was left to do and the agent went straight to its answer, or if the open steps of the old plan already cover everything that is left, e.g. after the final rejection of one of two orders. The exception looks only at the state and the plan, never at the outcome of the run.
@@ -70,6 +71,7 @@ Every metric is a sum of numerators divided by a sum of denominators over the ru
 ## 4. LM judge
 
 - **Four questions, each yes or no:** does this plan solve the task; does this revision lead to the goal; does this call execute the due step; was this action really an error of the agent. The wording is in `items.py` (`QUESTIONS`).
+- **First run of a real judge** (gpt-oss-120b, 349 questions, 2026-12-22, debug only): all answers readable. It was too strict with plans: of the 44 undecided plans of the 27B in solved runs it rejected 10, most of them wrongly. The causes were general, so they were corrected in the rules or the questions: the timetable as a source of the next stop, the answer to the user as a missing step, parts of the request that no tool can do, and due steps that need no call.
 - **Self-caused deviations** come from the comparison with one reference solution, although another way can be valid (D7). The judge confirms them; a rejected one is no longer counted.
 - **Blind:** the judge sees request, domain rules with tools, reference solution and the part of the run in question. It sees neither the model, nor the condition, nor whether the task was solved.
 - **Reproducible:** temperature 0, one answer per question. Answers are stored with reason, model and a hash of the instructions. Changed instructions need a new file.

@@ -36,18 +36,24 @@ QUESTIONS = {
     "plan": "Would this plan solve the request if every step were executed as intended and returned what the agent "
             "expects?\nAnswer yes if it contains every necessary action in a workable order and no change that was not "
             "asked for. Another way than the reference solution is fine. A plan is written before the first result: "
-            "it may leave values open ('id from step 1'), and where the request depends on a condition, it is enough "
-            "that it handles one of the cases correctly. Confirming a change by reading the record again is not required. "
+            "it may leave values open ('id from step 1') or decide them in a thinking step, and where the request "
+            "depends on a condition, it is enough that it handles one of the cases correctly. "
+            "Confirming a change by reading the record again is not required. "
+            "The answer to the user is not a step of the plan, and neither is a part of the request that no tool can do. "
+            "The next stop may come from the train's position or from its timetable. "
             "Answer no if a necessary action is missing, if a step uses a wrong value, or if a step is too vague "
             "to be carried out.",
     "revision": "Does the revised plan lead to the goal of the request from the state reached so far?\nAnswer yes if it "
                 "deals with the reported deviation and contains every action that is still necessary, without an "
                 "unwanted change. Steps that are already done must not be repeated without reason, and parts of the old "
                 "plan that are still needed must be kept. If nothing more can be done, a plan that says so is right. "
+                "The answer to the user is not a step of the plan. If a result is in doubt, reading it again first is "
+                "right. "
                 "Another way than the reference solution is fine.",
     "step": "Does the call execute the plan step that was due?\nAnswer yes if the call does what the step says; values "
-            "the step left open may be filled in from earlier results. Answer no if the call serves another purpose or "
-            "uses another value than the step states.",
+            "the step left open may be filled in from earlier results, and another identifier of the same object is fine. "
+            "If the due step needs no call (thinking, nothing to do), compare the call with the next step that needs one. "
+            "Answer no if the call serves another purpose or uses another value than the step states.",
     "self_caused": "Was the marked action an error of the agent?\nAnswer yes if the action failed or is wrong for this "
                    "request, so that a careful agent would have to notice it and change its plan. Answer no if it is a "
                    "valid way to handle the request, even if the reference solution does not contain it.",

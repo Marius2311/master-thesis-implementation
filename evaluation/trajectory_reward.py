@@ -38,8 +38,8 @@ the rollout. Unplanned actions were caused by the harness in the rollout; the me
 mark them (`injected_action`), so they are replayed as recorded and nothing is injected again here.
 
 Several right answers (key `choices`, sdg_pipeline/db_bahn/choices.py): the reference solution first takes over the
-value the agent chose, if it is one of the right ones. If the answer itself is the choice, `choice_valid` also asks that
-nobody unsuitable is offered along with it.
+value the agent chose, if it is one of the right ones. `choice_valid` covers what the final state cannot show: a change
+that the system refused was tried with a right value, and an answer offers nobody unsuitable along with a right person.
 
 Trajectory format (produced by sdg_pipeline/db_bahn/rollout.py): OpenAI-style messages —
 assistant turns may carry tool_calls=[{id,type,function:{name,arguments:<json str>}}], observations are
@@ -56,7 +56,7 @@ from agent_format.spec import answer_text, strip_tool_markup
 from data_pipeline.common import args_dict, final_answer
 from evaluation.check_scoring import combined_reward, score_checks
 from sdg_pipeline.db_bahn.action_injection import altered_ids
-from sdg_pipeline.db_bahn.choices import answer_valid, resolve
+from sdg_pipeline.db_bahn.choices import choices_valid, resolve
 
 DEFAULT_MAX_REPLAY_CALLS = 64
 
@@ -335,8 +335,8 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         comm = crit.get("communicate_info") or []
         comp["communicate"] = all(_flat(c or "") in atext for c in comm)
 
-        if any(c["tool"] is None for c in key.get("choices") or []):
-            comp["choice_valid"] = answer_valid(messages, key)
+        if key.get("choices"):
+            comp["choice_valid"] = choices_valid(messages, key)
 
         # --- anti-hallucination grounding ---------------------------------------------------
         final = _final_answer(messages)

@@ -49,11 +49,33 @@ def _mentioned(messages: list[dict]) -> list[str]:
     return list(dict.fromkeys(EMPLOYEE_RE.findall(answer_text(text))))
 
 
-def answer_valid(messages: list[dict], key: dict) -> bool:
-    """Where the answer itself is the choice, nobody unsuitable may be offered along with a suitable person.
-    Otherwise a list of all employees would always be right."""
-    return all(e in c["valid"] or e in c["known"] for c in key.get("choices") or [] if c["tool"] is None
-               for e in _mentioned(messages))
+def _attempts(choice: dict, messages: list[dict]) -> list[str]:
+    """Every value the agent put into the deciding call, refused attempts included."""
+    spec = {"tool": choice["tool"], "match": choice["match"]}
+    return [str(args.get(choice["arg"])).strip() for m in messages if m.get("role") == "assistant"
+            for name, args in intended_calls(m) if call_matches(spec, name, args)]
+
+
+def choices_valid(messages: list[dict], key: dict) -> bool:
+    """What the final state alone cannot show. If the system refuses the change for good, an unsuitable person leaves
+    the same state as a suitable one, so at least one attempt must have been right. Where the answer itself is the
+    choice, nobody unsuitable may be offered along with a suitable person, or a list of all employees would do."""
+    for c in key.get("choices") or []:
+        if c["tool"] is None:
+            if not all(e in c["valid"] or e in c["known"] for e in _mentioned(messages)):
+                return False
+        elif (tried := _attempts(c, messages)) and not any(is_valid(c, v) for v in tried):
+            return False
+    return True
+
+
+def as_chosen(name: str, args: dict, key: dict) -> dict:
+    """The arguments of a change with the agent's final choice (a resolved key) in place of another right value: after
+    a change that was not saved, the first person was no mistake although the reference now holds the second."""
+    for c in key.get("choices") or []:
+        if c["tool"] and call_matches({"tool": c["tool"], "match": c["match"]}, name, args) and is_valid(c, args.get(c["arg"])):
+            return {**args, c["arg"]: c["value"]}
+    return args
 
 
 def _made(choice: dict, messages: list[dict]) -> Optional[str]:

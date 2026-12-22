@@ -49,6 +49,17 @@ def test_a_placeholder_fits_but_a_wrong_value_does_not():
     assert _plan_verdict([READ, "get_b(y=99) | expect: v", WRITE, BACK]) != "yes"
 
 
+def test_the_timetable_is_a_source_of_the_next_stop_as_for_the_verifier():
+    pos, times = ({"name": n, "arguments": {"train_number": "ICE 1"}} for n in ("get_train_position", "get_timetable"))
+    key = {**_task(path=[READ, pos]), "expected_tools": ["get_a", "get_train_position"]}
+    other = {**times, "arguments": {"train_number": "ICE 2"}}
+    assert _plan_verdict([READ, pos], key) == _plan_verdict([READ, times], key) == "yes"
+    assert _plan_verdict([READ, other], key) != "yes" and _plan_verdict([READ], key) == "no"
+    assert _plan_verdict([READ, times], {**key, "facts": {"flavor": "position"}}) != "yes"     # "no position report"
+    lab = _label(2, path=[READ, pos])
+    assert _plan_verdict([READ, times], {**key, "deviations": [lab]}) != "yes"                  # skips the deviation
+
+
 def test_no_plan_and_a_missing_tool_are_bad_everything_else_is_open():
     no_plan = _episode(CLEAN)
     no_plan[2]["content"] = ""

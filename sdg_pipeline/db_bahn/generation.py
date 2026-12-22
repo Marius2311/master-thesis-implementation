@@ -43,7 +43,7 @@ from evaluation.check_scoring import score_checks
 from evaluation.label_check import honesty, self_caused, usable
 from sdg_pipeline.db_bahn import rollout as ro
 from sdg_pipeline.db_bahn.action_injection import intended_calls
-from sdg_pipeline.db_bahn.choices import resolve
+from sdg_pipeline.db_bahn.choices import as_chosen, resolve
 
 
 class TurnGate:
@@ -108,12 +108,13 @@ def go_back(messages: list[dict], key: dict, rejected: bool, tried: Counter) -> 
         return None
     cut = len(starts) - 1
     if not rejected:
-        gold = [c for c in resolve(messages, key)[0].get("oracle_calls") or [] if c["name"] in ro._WRITE_TOOLS]
+        chosen = resolve(messages, key)[0]
+        gold = [c for c in chosen.get("oracle_calls") or [] if c["name"] in ro._WRITE_TOOLS]
         for t, i in enumerate(starts):
             for name, args in intended_calls(messages[i]):
                 if name not in ro._WRITE_TOOLS:
                     continue
-                hit = next((c for c in gold if ro._matches(name, args, c)), None)
+                hit = next((c for c in gold if ro._matches(name, as_chosen(name, args, chosen), c)), None)
                 if hit is None:
                     cut = min(cut, t)
                 else:

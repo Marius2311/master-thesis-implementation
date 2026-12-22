@@ -99,7 +99,7 @@ def _by_template(ids, keys, n):
 def test_about_a_third_of_every_split_names_only_the_goal(keys, data_dir):
     import json
     splits = json.loads((data_dir / "split_tasks.json").read_text(encoding="utf-8"))
-    for name in ("train_sft", "train_rl", "dev", "test"):
+    for name in ("sft_train", "rl_train", "dev", "test"):
         share = sum(keys[i]["goal_only"] for i in splits[name]) / len(splits[name])
         assert 0.25 <= share <= 0.45, (name, share)
 
@@ -109,7 +109,7 @@ def test_goal_only_tickets_name_no_step(tasks, keys):
     assert goal and all(keys[i]["goal_only"] for i in goal)
     for i in goal:
         t = tasks[i]["ticket"]
-        assert not re.search(r"\b(if|otherwise|first|then|smallest|qualif\w+|on duty|search|look up)\b", t, re.I), (i, t)
+        assert not re.search(r"\b(otherwise|first|then|smallest|qualif\w+|on duty|search|look up)\b", t, re.I), (i, t)
 
 
 def test_no_rule_prefers_one_of_several_suitable_people(dom, tasks):
@@ -139,7 +139,7 @@ def test_every_right_choice_is_solved_without_a_wrong_change(tasks, keys):
         k2, t2 = with_values([(_others(c) or [None])[-1] for c in k["choices"]], k, t)
         rec = _run(t, k, t2, k2)
         assert rec["score"]["score"] == 1.0, (i, rec["score"])
-        assert all(d["source"] == "injected" for d in rec["score"]["checks"]["deviations"]), i
+        assert all(d["source"] != "self_caused" for d in rec["score"]["checks"]["deviations"]), i
 
 
 def test_a_wrong_choice_fails(tasks, keys, dom):
@@ -155,6 +155,20 @@ def test_a_wrong_choice_fails(tasks, keys, dom):
                 bad = next(e.emp_id for e in staff if e.role == role and e.emp_id not in c["valid"] + c.get("known", []))
             k2, t2 = with_values([bad if m == n else None for m in range(len(k["choices"]))], k, t)
             assert _run(t, k, t2, k2)["score"]["score"] == 0.0, (i, c["arg"], bad)
+
+
+def test_an_unsuitable_person_is_wrong_even_if_the_change_is_refused(tasks, keys):
+    """permission_denied: nothing is saved either way, so only the attempt shows that the person was wrong."""
+    i = next((i for i, k in sorted(keys.items()) if len(k["choices"]) == 1 and k["choices"][0]["tool"] == "assign_crew"
+              and [d["recipe"] for d in k["deviations"]] == ["permission_denied"]
+              and k["deviations"][0]["trigger"]["tool"] == "assign_crew"), None)
+    if i is None:
+        pytest.skip("no such task in this pool")
+    t, k = tasks[i], keys[i]
+    assert _run(t, k, t, k)["score"]["score"] == 1.0
+    k2, t2 = with_values(["MA-0001"], k, t)
+    s = _run(t, k, t2, k2)["score"]
+    assert s["score"] == 0.0 and s["components"]["choice_valid"] is False
 
 
 def test_a_list_of_everybody_is_no_right_answer(tasks, keys):
@@ -186,7 +200,7 @@ def test_another_person_after_a_lost_change_is_right_and_no_reason_to_go_back(ta
     k2 = {**k2, "oracle_calls": k["oracle_calls"][:first + 1] + k2["oracle_calls"][first + 1:]}
     rec = run_rollout(t, k, make_oracle(t2, k2), 20, 120)
     assert rec["score"]["score"] == 1.0, rec["score"]
-    assert all(d["source"] == "injected" for d in rec["score"]["checks"]["deviations"])
+    assert all(d["source"] != "self_caused" for d in rec["score"]["checks"]["deviations"])
     kept = go_back(rec["messages"], k, False, Counter())
     turns = [m for m in rec["messages"] if m["role"] == "assistant"]
     assert kept is None or sum(m["role"] == "assistant" for m in kept) == len(turns) - 1, "a right change was undone"

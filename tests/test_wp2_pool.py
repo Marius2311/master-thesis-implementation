@@ -214,12 +214,15 @@ def test_targets_notice_every_kind_of_gap(wp2, splits):
 
 
 def test_every_split_has_the_same_mix_of_templates(wp2, splits):
-    """No difficulty levels: a split is a fair sample because every template is about equally frequent."""
+    """No difficulty levels: a split is a fair sample because every template is about equally frequent. The goal-only
+    templates come twice as often as the others, so that they make up about a third."""
     for name in SPLITS:
         n = Counter(wp2[t]["template"] for t in splits[name] if wp2[t]["twin_role"] != "twin")
         always_paired = {s.__name__ for s in gt.TWIN_TEMPLATES}
-        rest = [v for k, v in n.items() if k not in always_paired]
-        assert max(rest) - min(rest) <= 1, (name, n)
+        rest = [v for k, v in n.items() if k not in always_paired and not k.startswith("t_goal")]
+        goal = [v for k, v in n.items() if k.startswith("t_goal")]
+        assert max(rest) - min(rest) <= 1 and max(goal) - min(goal) <= 1, (name, n)
+        assert 2 * min(rest) - 1 <= min(goal) and max(goal) <= 2 * max(rest) + 1, (name, n)
         assert all("level" not in wp2[t] for t in splits[name])
 
 
