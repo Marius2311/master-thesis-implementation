@@ -17,7 +17,7 @@ KEYS = {
     "a__dev": _key("t1", "manipulated", "a", [("failure", "transient")]),
     "b": _key("t1"),
     "c": _key("t2", "twin", "c"),
-    "c__dev": _key("t2", "manipulated", "c", [("departure", "skipped_step"), ("wrong_state", "tools_disagree")]),
+    "c__dev": _key("t2", "manipulated", "c", [("unplanned_action", "skipped_step"), ("wrong_state", "tools_disagree")]),
     "x": _key("t2"),        # a test task
 }
 DEV = {"a", "a__dev", "b", "c", "c__dev"}
@@ -37,7 +37,7 @@ def test_every_breakdown_counts_the_right_tasks():
     s = cal.summarise([_rec("a", 1), _rec("a__dev", 0), _rec("b", 0), _rec("c", 1), _rec("c__dev", 1)], KEYS, DEV)
     assert (s["overall"]["n"], s["overall"]["success"]) == (5, 0.6)
     assert s["per_template"]["t1"] == {**s["per_template"]["t1"], "n": 3, "success": 0.333}
-    assert {k: v["success"] for k, v in s["per_kind"].items()} == {"failure": 0.0, "departure": 1.0, "wrong_state": 1.0}
+    assert {k: v["success"] for k, v in s["per_kind"].items()} == {"failure": 0.0, "unplanned_action": 1.0, "wrong_state": 1.0}
     assert s["clean_vs_manipulated"]["manipulated"]["n"] == 2 and s["clean_vs_manipulated"]["clean"]["n"] == 3
     assert s["pairs_solved"] == {"only_clean": 1, "both": 1}
     assert s["failed_components"] == {"db": 2}

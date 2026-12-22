@@ -61,7 +61,7 @@ The prompt and every demonstration always name the kind, one of:
 | kind | meaning |
 |---|---|
 | `failure` | the tool returned an error or rejected the call |
-| `departure` | the action did not follow the plan |
+| `unplanned_action` | the executed action is not the planned one |
 | `wrong_state` | the call looked successful, but the result is wrong or contradicts what is known |
 | `plan_mismatch` | the result is correct, but the plan covers no case for it and has to change |
 
@@ -95,7 +95,7 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 
 A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid. A plan that is never acted on is not: it shows none of the behaviour the format is meant to record.
 
-Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`, `think_without_result`.
+Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `call_beyond_plan`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`, `think_without_result`.
 
 ## 4. How the verifier uses the format
 

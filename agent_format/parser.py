@@ -361,7 +361,7 @@ def parse_trace(messages: list[dict]) -> Trace:
                     next_step, items = _pass_internal(plan, next_step + 1, 0, turn, errors)
                 step = next_step
                 if step > len(plan):
-                    flags.append(Finding("unplanned_action", turn, f"step {step} beyond plan ({len(plan)})"))
+                    flags.append(Finding("call_beyond_plan", turn, f"step {step} beyond plan ({len(plan)})"))
                 if step <= len(plan) and plan[step - 1].each_tool:
                     items += 1
                     item = items

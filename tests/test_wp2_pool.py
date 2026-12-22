@@ -118,7 +118,7 @@ def test_labels_are_complete(wp2):
             assert lab["position"] in ("early", "middle", "late") and lab["subtlety"] in ("obvious", "subtle"), tid
             assert lab["held_out"] == (lab["recipe"] in dv.HELD_OUT), tid
             assert 0 <= lab["delay"] == lab["detect_oracle_step"] - lab["trigger"]["oracle_step"] <= dv.MAX_DELAY, tid
-            assert (lab["source"] == "injected_action") == (lab["kind"] == "departure"), tid
+            assert (lab["source"] == "injected_action") == (lab["kind"] == "unplanned_action"), tid
             seen.add((lab["kind"], lab["recipe"]))
     assert seen == {(kind, r) for kind, rs in dv.RECIPES.items() for r in rs}, "a recipe never occurs"
 

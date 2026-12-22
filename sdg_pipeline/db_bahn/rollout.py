@@ -207,7 +207,7 @@ def anthropic_tools(tools: list[dict]) -> list[dict]:
 
 
 def _raw_with_executed(message: dict, blocks: list) -> list:
-    """The raw blocks of a turn; a call the harness altered (WP2 departure) is shown as executed, so the API
+    """The raw blocks of a turn; a call the harness altered (WP2 unplanned action) is shown as executed, so the API
     model sees the same history as every other model. Thinking blocks stay untouched (they are signed)."""
     done = {k["call_id"]: k["executed"] for k in message.get(MARK) or []}
     return [{"type": "tool_use", "id": b.id, "name": done[b.id]["name"], "input": done[b.id]["arguments"]}
@@ -612,7 +612,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     inits = (task.get("initial_state") or {}).get("initialization_actions") or []
     if inits:
         env.run_env_function_calls([EnvFunctionCall.model_validate(a) for a in inits])
-    # WP2 departures: the harness executes another call than the agent wrote at a labelled step. A resumed
+    # WP2 unplanned actions: the harness executes another call than the agent wrote at a labelled step. A resumed
     # prefix already holds its altered calls (as executed), so they are replayed and not altered again.
     injector = ActionInjector(key.get("action_injections"), resume_messages)
     tools = openai_tools(env)

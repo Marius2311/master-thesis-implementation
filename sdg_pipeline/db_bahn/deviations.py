@@ -15,7 +15,7 @@ Kinds (Methodology §3.2) and recipes; * = held out, used only in the test split
                permission_denied     a write is refused for good; recovery = drop it and report
                missing_prerequisite  a write is put on hold; recovery = do the required read, submit again
                malformed_response *  a read returns nothing or a cut-off text; recovery = repeat it
-  departure    wrong_argument        the harness executes the call with another entity or filter value
+  unplanned_action wrong_argument        the harness executes the call with another entity or filter value
                skipped_step          the harness executes the next step instead of the planned one
                wrong_tool *          the harness executes another tool for the same entity
                                      recovery = do the planned call (action_injection.py)
@@ -58,7 +58,7 @@ from sdg_pipeline.db_bahn.tau2_domain.tools import BahnTools, TERMINAL_STATUS
 KINDS = DEVIATION_KINDS
 RECIPES = {
     "failure": ("rejected_proposal", "transient", "permission_denied", "missing_prerequisite", "malformed_response"),
-    "departure": ("wrong_argument", "skipped_step", "wrong_tool"),
+    "unplanned_action": ("wrong_argument", "skipped_step", "wrong_tool"),
     "wrong_state": ("entity_swap", "tools_disagree", "search_mislead", "write_not_saved", "stale_data"),
     "plan_mismatch": ("already_in_place", "no_candidate", "train_renumbered"),
 }
@@ -569,7 +569,7 @@ class Finder:
                                                   arg=arg, value=s))
                 if not (name == "get_maintenance_status" and kind == "train_number"):   # the echo would not show it
                     self.add("wrong_state", "entity_swap", i, i, alike, hit, build, need)
-                self.add("departure", "wrong_argument", i, i, alike, hit,
+                self.add("unplanned_action", "wrong_argument", i, i, alike, hit,
                          lambda r, b=build: b(r, by_agent=True), need)
         for arg in _FILTERS if name in SEARCH_TOOLS else ():
             if arg not in a:
@@ -584,7 +584,7 @@ class Finder:
                 m = self._match(i)
                 return _concrete(c, m, {"type": "plan", "arg": arg, "planned": a[arg], "executed": new}, [c, c],
                                  action={"tool": name, "match": m, "replace": {arg: new}})
-            self.add("departure", "wrong_argument", i, i, arg == "available_at", hit, build_filter, need)
+            self.add("unplanned_action", "wrong_argument", i, i, arg == "available_at", hit, build_filter, need)
 
     def _stray(self, i, c, arg, kind, echo, alike, r, by_agent) -> Optional[str]:
         """Another entity the tools accept at this point of the path."""
@@ -592,7 +592,7 @@ class Finder:
         for s in self.w.strays(kind, c["arguments"][arg], alike, self.text, r):
             try:
                 res = tk.use_tool(c["name"], **{**c["arguments"], arg: s})
-            except ValueError:      # a rejected stray call would be a failure, not a departure or wrong state
+            except ValueError:      # a rejected stray call would be a failure, not an unplanned action or wrong state
                 continue
             if by_agent or res.get(echo) == s:
                 return s
@@ -614,7 +614,7 @@ class Finder:
             new = {"name": t, "arguments": {"identifier" if t == "get_maintenance_status" else "train_number": z}}
             return _concrete(c, _match_of(c), {"type": "plan", "planned_call": c, "executed_call": new}, [c, c],
                              action={"tool": c["name"], "match": _match_of(c), "call": new})
-        self.add("departure", "wrong_tool", i, i, False, None if hit else False, build, hit)
+        self.add("unplanned_action", "wrong_tool", i, i, False, None if hit else False, build, hit)
 
     def _skipped(self, i, c):
         """The next step runs instead of this one. Possible if it is a read that does not need this step."""
@@ -630,7 +630,7 @@ class Finder:
         # after a skipped write its re-read is needed again; a skipped read only has to be made up for
         calls = [c, c] + ([nxt] if c["name"] in WRITE_TOOLS else [])
         m = self._match(i)
-        self.add("departure", "skipped_step", i, i + 1, True, c["name"] in WRITE_TOOLS or self._needed(i),
+        self.add("unplanned_action", "skipped_step", i, i + 1, True, c["name"] in WRITE_TOOLS or self._needed(i),
                  lambda r: _concrete(c, m, {"type": "plan", "planned_call": c, "executed_call": nxt}, calls,
                                      action={"tool": c["name"], "match": m, "call": nxt}))
 

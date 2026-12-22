@@ -34,7 +34,7 @@ Aux: turns_used, n_tool_calls, n_tool_errors, tool_calls_valid, n_tool_turns (as
 plan_revised (the agent wrote a <revise>), components dict.
 
 Injected deviations (WP2): environment deviations are initialization actions and behave in this replay as in
-the rollout. Departures were caused by the harness in the rollout; the messages hold the EXECUTED calls and
+the rollout. Unplanned actions were caused by the harness in the rollout; the messages hold the EXECUTED calls and
 mark them (`injected_action`), so they are replayed as recorded and nothing is injected again here.
 
 Trajectory format (produced by sdg_pipeline/db_bahn/rollout.py): OpenAI-style messages —
