@@ -153,6 +153,10 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
             # extra template switches per model family (e.g. preserve_thinking), merged over the thinking flag
             payload["chat_template_kwargs"] = {"enable_thinking": cfg["enable_thinking"],
                                                **(cfg.get("chat_template_kwargs") or {})}
+        if cfg.get("keep_special_tokens"):
+            # models whose </think> and <tool_call> are special tokens (Qwen4): the server would drop them from the
+            # raw text, and every call would look like a plain answer
+            payload.update(skip_special_tokens=False, spaces_between_special_tokens=False)
         r = client.post(url, json=payload, headers=headers)
         if r.status_code >= 400:  # include the body — vLLM puts the actual reason there
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
@@ -162,6 +166,8 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
         choice = data["choices"][0]
         msg = choice["message"]
         content = msg.get("content") or ""
+        if cfg.get("keep_special_tokens"):
+            content = re.sub(r"(?:<\|(?:im_end|endoftext)\|>\s*)+$", "", content)
         # a server-side reasoning parser returns the thinking in its own field (vLLM >= 0.30 `reasoning`, older
         # `reasoning_content`) -> rewrap it inline so extract_think sees it like any other model's <think>.
         # Without a reasoning parser (all prompt-mode runs) the field is absent and nothing changes.
@@ -939,6 +945,9 @@ def main():
                          "model's own template renders the tools, the raw text comes back and is parsed here (JSON and "
                          "Qwen XML), so malformed calls are counted instead of dropped. Serve WITHOUT "
                          "--tool-call-parser/--reasoning-parser then; recorded as gen_params.tool_parser=client")
+    ap.add_argument("--keep-special-tokens", action="store_true",
+                    help="with --tool-parser client: ask vLLM for the text including special tokens. Needed for models "
+                         "whose </think> and <tool_call> are special tokens (Qwen4); recorded in gen_params")
     ap.add_argument("--backend", choices=("openai", "anthropic"), default="openai",
                     help="openai = OpenAI-compatible endpoint (vLLM, default); anthropic = Claude API via the "
                          "`anthropic` SDK (implies --native-tools, no sampling flags, needs --effort + ANTHROPIC_API_KEY; "
@@ -1103,6 +1112,8 @@ def main():
             teacher_cfg["native_tools"] = True
         if args.tool_parser == "client":
             teacher_cfg["tool_parser"] = "client"
+        if args.keep_special_tokens:
+            teacher_cfg["keep_special_tokens"] = True
     lock = threading.Lock()
     stats = {"n": 0, "verified": 0, "replan": 0, "turns": 0.0,
              "branched": 0, "emergent_rec": 0, "scripted_rec": 0,
@@ -1200,6 +1211,7 @@ def main():
                                                    "presence_penalty", "enable_thinking",
                                                    "legacy_stop", "max_tokens")},
                 # only when set -> records of runs without extra switches stay byte-identical
+                **({"keep_special_tokens": True} if teacher_cfg.get("keep_special_tokens") else {}),
                 **({"chat_template_kwargs": teacher_cfg["chat_template_kwargs"]}
                    if teacher_cfg.get("chat_template_kwargs") else {}),
                 **({"tool_mode": "native"} if teacher_cfg.get("native_tools") else {}),

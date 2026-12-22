@@ -38,6 +38,8 @@
 #   SPLIT         bakeoff_dev or dev (dev exists in WP2 pools)          (default: bakeoff_dev); test is refused
 #   GENERATE      1 = training-data mode, see above                     (default: 0)
 #   CONCURRENCY   parallel rollouts and server slots                    (default: 8)
+#   VLLM_EXTRA_ARGS / ROLLOUT_EXTRA_ARGS   more flags for vllm serve / rollout.py, e.g. for one model family
+#                 (ops/smoke/qwen4_teacher.sh); they apply to every model of the run
 #   HW_PROFILE    hardware profile, config/hardware/*.yaml              (default: generic)
 #   VLLM_BIN      an existing vllm executable; else a venv is built with pip install "$VLLM_SPEC"
 #   VLLM_SPEC     pip spec for that venv                                (default: vllm==0.33.0, checked on the H100)
@@ -135,11 +137,11 @@ for MODEL in $MODELS; do
   fi
   say "[3/5] serving $MODEL (profile $HW_PROFILE: sampler=$HW_VLLM_USE_FLASHINFER_SAMPLER gdn='$HW_GDN_ARGS')"
   T_START=$(date +%s)
-  # shellcheck disable=SC2086  # HW_GDN_ARGS is deliberately word-split
+  # shellcheck disable=SC2086  # HW_GDN_ARGS and VLLM_EXTRA_ARGS are deliberately word-split
   VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_SAMPLER="$HW_VLLM_USE_FLASHINFER_SAMPLER" \
     setsid "$VLLM_BIN" serve "$MODEL" --dtype bfloat16 --served-model-name "$MODEL" \
     --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
-    --max-num-seqs "$CONCURRENCY" $HW_GDN_ARGS --host 127.0.0.1 --port "$PORT" >"$WORK/vllm_$S.log" 2>&1 < /dev/null 9>&- &
+    --max-num-seqs "$CONCURRENCY" $HW_GDN_ARGS ${VLLM_EXTRA_ARGS:-} --host 127.0.0.1 --port "$PORT" >"$WORK/vllm_$S.log" 2>&1 < /dev/null 9>&- &
   VLLM_PID=$!
   for _ in $(seq 360); do   # up to 60 min: first start downloads the weights
     curl -sf "localhost:$PORT/health" >/dev/null 2>&1 && break
@@ -153,8 +155,8 @@ for MODEL in $MODELS; do
   # identical settings for every model (D3); without GENERATE a single sample per task and no re-sampling
   say "[4/5] rolling out $N_TASKS stratified $SPLIT tasks with $MODEL"
   rm -f "$WORK/traces_$S.jsonl"
-  # shellcheck disable=SC2086  # GEN_ARGS is empty or one flag
-  PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py $GEN_ARGS \
+  # shellcheck disable=SC2086  # GEN_ARGS and ROLLOUT_EXTRA_ARGS are flags
+  PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py $GEN_ARGS ${ROLLOUT_EXTRA_ARGS:-} \
     --config config/pipeline_config.yaml --split "$SPLIT" --n-tasks "$N_TASKS" --stratify --k 1 \
     --model "$MODEL" --teacher-name "wp1-smoke-$S" --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" \
     --max-regen 0 --max-turns 20 --max-tokens-per-turn 3072 --concurrency "$CONCURRENCY" \
@@ -169,11 +171,12 @@ GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
 VLLM_VERSION=$("$VLLM_BIN" --version 2>/dev/null | tail -1)
 PYTHONPATH="$REPO" WORK="$WORK" GPU="$GPU" VLLM_VERSION="$VLLM_VERSION" MODELS="$MODELS" \
 CPU_CHECKS_RC="$CPU_CHECKS_RC" N_TASKS="$N_TASKS" SPLIT="$SPLIT" GENERATE="$GENERATE" CONCURRENCY="$CONCURRENCY" "$TAU2PY" - <<'PY'
-import json, os, subprocess
+import json, os, re, subprocess
 from collections import Counter
 from agent_format.parser import format_validity, parse_trace
 from agent_format.prompt import prompt_sha
 from evaluation.label_check import pair_yield
+from sdg_pipeline.db_bahn.rollout import extract_think
 e = os.environ
 W = e["WORK"]
 
@@ -212,6 +215,22 @@ def cost(recs, usable, seconds):
             "completion_tokens_per_usable_trace": round(tokens / usable) if usable else None}
 
 
+FOREIGN = re.compile(r"[\u0370-\u05ff\u0600-\u06ff\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+
+
+def stops(recs, traces):
+    """Runs that ended with a plan and no tool call, apart from how well the model solves what it does start; and
+    runs with characters of another script in the visible text or in the reasoning."""
+    plan_only = [any(f.code == "plan_without_action" for f in t.format_errors) for t in traces]
+    solved = [r["score"]["score"] == 1.0 for r in recs]
+    going = [s for s, p in zip(solved, plan_only) if not p]
+    texts = [[extract_think(m.get("content") or "") for m in r["messages"] if m["role"] == "assistant"] for r in recs]
+    return {"stopped_after_plan": sum(plan_only), "without_any_tool_call": sum(not t.actions for t in traces),
+            "solved_if_not_stopped": round(sum(going) / len(going), 3) if going else None,
+            "foreign_script_visible": sum(any(FOREIGN.search(v) for _, v in t) for t in texts),
+            "foreign_script_reasoning": sum(any(FOREIGN.search(k or "") for k, _ in t) for t in texts)}
+
+
 def search(recs):
     """GENERATE=1: the effort of the search, and what it could not repair."""
     g = [r["generation"] for r in recs if "generation" in r]
@@ -246,6 +265,8 @@ def summary(recs):
         "yield_among_format_valid": round(sum(r["score"]["score"] == 1.0 and t.format_valid
                                               for r, t in zip(recs, traces)) / max(1, fv["format_valid"]), 3),
         "usable_traces": sum(r["score"]["score"] == 1.0 and t.format_valid for r, t in zip(recs, traces)),
+        **stops(recs, traces),
+        "gen_params": recs[0].get("gen_params"),
         "by_group": by_group(recs, traces),
         "failed_components": dict(Counter(k for r in recs if r["score"]["score"] != 1.0
                                           for k, v in (r["score"].get("components") or {}).items() if v is False)),

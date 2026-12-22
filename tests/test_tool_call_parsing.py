@@ -68,3 +68,26 @@ def test_xml_arguments_are_converted_by_schema():
     text = "<function=s>\n<parameter=n>\n30\n</parameter>\n<parameter=t>\n42\n</parameter>\n</function>"
     calls = coerce_xml_args(parse_tool_calls(text, [])[1], tools)
     assert json.loads(calls[0]["function"]["arguments"]) == {"n": 30, "t": "42"}
+
+
+def test_special_tokens_are_kept_for_models_that_need_them(monkeypatch):
+    """Qwen4: </think> and <tool_call> are special tokens, so vLLM would drop them from the raw text."""
+    import httpx
+    from sdg_pipeline.db_bahn.rollout import extract_think, make_teacher_call, parse_tool_calls, resolve_teacher
+    raw = ("I need the delay.</think><plan>\n1. get_delay(...) | expect: minutes\n</plan>\n<tool_call>\n<function=get_delay>\n"
+           "<parameter=train_number>\nICE 1\n</parameter>\n</function>\n</tool_call><|im_end|>")
+    sent = []
+
+    def post(self, url, json=None, headers=None):
+        sent.append(json)
+        return httpx.Response(200, json={"choices": [{"message": {"content": raw}, "finish_reason": "stop"}]})
+    monkeypatch.setattr(httpx.Client, "post", post)
+    cfg = {**resolve_teacher({}, "http://x/v1", "m"), "native_tools": True, "tool_parser": "client"}
+    content, _, _ = make_teacher_call({**cfg, "keep_special_tokens": True})([{"role": "user", "content": "x"}], [])
+    assert sent[0]["skip_special_tokens"] is False and sent[0]["spaces_between_special_tokens"] is False
+    think, visible = extract_think(content)
+    clean, calls, _ = parse_tool_calls(visible, [])
+    assert think == "I need the delay." and "im_end" not in content and clean.startswith("<plan>")
+    assert calls[0]["function"]["name"] == "get_delay" and "ICE 1" in calls[0]["function"]["arguments"]
+    make_teacher_call(cfg)([{"role": "user", "content": "x"}], [])
+    assert "skip_special_tokens" not in sent[1]          # other models: request unchanged
