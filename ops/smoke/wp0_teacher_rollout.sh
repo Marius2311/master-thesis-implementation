@@ -23,7 +23,7 @@
 #   VLLM_BIN      an existing vllm executable; else a venv is built with pip install "$VLLM_SPEC"
 #   VLLM_SPEC     pip spec for that venv                        (default: vllm==0.33.0, checked on the H100)
 #   CUDA_HOME     CUDA toolkit; its bin/ is put on PATH          (default: /usr/local/cuda)
-#   VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT                   (defaults: 0.85 / 20480 / 8000)
+#   VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT                   (defaults: 0.85 / 32768 / 8000)
 # Needs: python3.12 (for the tau2 venv), an NVIDIA GPU, network access to PyPI, GitHub and Hugging Face.
 #
 # Tool calls: the model's own chat template renders the tools and rollout.py parses the raw text, so the
@@ -103,7 +103,7 @@ say "[3/5] serving $MODEL (profile $HW_PROFILE: sampler=$HW_VLLM_USE_FLASHINFER_
 # shellcheck disable=SC2086  # HW_GDN_ARGS is deliberately word-split
 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_SAMPLER="$HW_VLLM_USE_FLASHINFER_SAMPLER" \
   setsid "$VLLM_BIN" serve "$MODEL" --dtype bfloat16 --served-model-name "$MODEL" \
-  --max-model-len "${VLLM_MAX_MODEL_LEN:-20480}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
+  --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
   --max-num-seqs 8 $HW_GDN_ARGS --host 127.0.0.1 --port "$PORT" >"$WORK/vllm.log" 2>&1 < /dev/null &
 VLLM_PID=$!
 for _ in $(seq 360); do   # up to 60 min: first start downloads the weights

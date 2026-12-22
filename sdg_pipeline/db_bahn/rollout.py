@@ -154,7 +154,10 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
         r = client.post(url, json=payload, headers=headers)
         if r.status_code >= 400:  # include the body — vLLM puts the actual reason there
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
-        choice = r.json()["choices"][0]
+        data = r.json()
+        usage = data.get("usage") or {}
+        call.usage.append((usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0))
+        choice = data["choices"][0]
         msg = choice["message"]
         content = msg.get("content") or ""
         # a server-side reasoning parser returns the thinking in its own field (vLLM >= 0.30 `reasoning`, older
@@ -165,6 +168,7 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
             content = f"<think>\n{reasoning}\n</think>\n\n{content}"
         return content, msg.get("tool_calls") or [], choice.get("finish_reason", "")
 
+    call.usage = []   # (prompt, completion) tokens per request; one closure serves one rollout
     return call
 
 
@@ -584,8 +588,8 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
         except FatalApiError:  # account-level (key/balance/model): stop the run, never a record
             raise
         except Exception as e:  # HTTP 4xx/5xx, context overflow, transient server error — end this
-            finish = f"teacher_error:{type(e).__name__}: {str(e)[:120]}"  # rollout gracefully (score 0,
-            break                                                        # keep partial trace, don't abort)
+            finish = f"teacher_error:{type(e).__name__}: {str(e)[:120]}"  # rollout gracefully (score 0:
+            break                                       # `completed` is False), keep partial trace, don't abort
         # wave 3: capture the reasoning and store it INLINE (canonical <think> rewrap). The same
         # messages list is the next turn's context, so prior-turn think stays visible to the
         # teacher — matching both the Qwen template's single-query behavior and what the student
@@ -625,13 +629,17 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
                 content_s = json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False)
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "content": content_s[:MAX_TOOL_CONTENT]})
-    score = score_trajectory(task, messages, key)
+    score = score_trajectory(task, messages, key, cut_off=truncated)
     res = {"messages": messages, "score": score, "finish_reason": finish,
            "truncated": truncated, "degen": degen_stats(messages),
            "roleplay_tail_chars": tail_total, "n_unparsed_calls": n_unparsed,
            "wall_s": round(time.time() - t0, 2)}
     if hasattr(teacher_call, "api_calls"):  # API backend: per-call token usage (cost) — absent on every other path
         res["api_calls"] = list(teacher_call.api_calls)
+    if getattr(teacher_call, "usage", None):   # vLLM: tokens of this rollout, for the cost per usable trace
+        res["usage"] = {"requests": len(teacher_call.usage),
+                        "prompt_tokens": sum(p for p, _ in teacher_call.usage),
+                        "completion_tokens": sum(c for _, c in teacher_call.usage)}
     return res
 
 
@@ -1109,6 +1117,7 @@ def main():
                "score": sc, "finish_reason": res["finish_reason"],
                "wall_s": res["wall_s"],
                **({"api_calls": res["api_calls"]} if "api_calls" in res else {}),
+               **({"usage": res["usage"]} if "usage" in res else {}),
                "messages": res["messages"]}
         with lock:
             if brake and str(rec["finish_reason"]).startswith(("teacher_error", "error")):

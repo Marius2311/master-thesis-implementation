@@ -61,12 +61,16 @@ def test_format_block_names_every_deviation_kind_and_tag():
 def test_the_example_in_the_prompt_is_valid_format():
     """The worked example must parse cleanly, or the prompt would teach an invalid format."""
     ex = FORMAT_BLOCK.split("Example with placeholder tools", 1)[1]
-    turns = re.split(r"\n\s*turn \d+:\s*", "\n" + ex)[1:]
+    heads = re.findall(r"^\[message \d.*\]$", ex, flags=re.M)
+    turns = re.split(r"^\[message \d.*\]$", ex.split("\n\nThink before each step")[0], flags=re.M)[1:]
     assert len(turns) == 5
     calls = ["find_item", "update_item", "unlock_item", "update_item", None]
     msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
-    for i, (body, call) in enumerate(zip(turns, calls)):
-        body = body.split("+ call")[0]
+    for i, (body, head, call) in enumerate(zip(turns, heads, calls)):
+        # the call is named in the heading only: in the WP1 smoke a model copied "+ call X" from the message
+        # text instead of calling the tool
+        assert (f"real tool call of {call}]" in head) if call else ("without a tool call" in head)
+        assert "tool call" not in body and "+ call" not in body
         body = "\n".join(line.strip() for line in body.splitlines())
         m = {"role": "assistant", "content": body}
         if call:
@@ -89,6 +93,19 @@ def test_format_block_carries_the_generic_behaviour_rules_removed_from_the_polic
     assert "<plan>" in FORMAT_BLOCK and "<revise" in FORMAT_BLOCK                 # planning, replanning
     assert "concise" in low and "wait" in low and "actually" in low               # conciseness
     assert "independent" in low and "same turn" in low and "together" in low      # bundling, as an instruction
+
+
+def test_format_block_asks_for_one_plan_not_a_plan_per_step():
+    """Marius, 21 Dec 2026: one plan before the first action, a check after every observation, a change of the
+    plan only after a deviation. The wording must not invite a new plan at every step."""
+    text = " ".join(FORMAT_BLOCK.split())
+    assert "write one plan for the whole task" in text and "Never write a second <plan>" in text
+    assert "plan and your first tool call in the same message" in text
+    assert "Do not revise when every check is ok" in text
+    assert "names exactly one tool" in text and '<check step="2.1">' in text     # "for each" steps, checked per call
+    assert "rest of the plan can stay exactly as it is" in text and 'Never write "ok" and then revise' in text
+    assert "cover the cases in one step" in text and 'Following a case that your plan covers is "ok"' in text
+    assert "outside all tags" in text                                             # the final answer
 
 
 def test_policy_keeps_every_domain_rule_and_no_generic_behaviour_rule():

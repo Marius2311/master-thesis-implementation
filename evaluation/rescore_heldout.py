@@ -55,7 +55,8 @@ def _rescore(line: str) -> tuple[str, bool, bool, list[str]] | None:
     r = json.loads(line)
     old = r.get("score") or {}
     acc_before = accepted(r)
-    new = score_trajectory(_TASKS[r["task_id"]], r["messages"], _KEYS.get(r["task_id"]))
+    new = score_trajectory(_TASKS[r["task_id"]], r["messages"], _KEYS.get(r["task_id"]),
+                           cut_off=bool(r.get("truncated")))
     if json.dumps(new, sort_keys=True) == json.dumps(old, sort_keys=True):
         return line, acc_before, acc_before, []
     a, b = old.get("components") or {}, new.get("components") or {}
