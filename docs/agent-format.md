@@ -8,7 +8,7 @@ The thesis measures *whether* a model checks its steps and *how well* its verdic
 
 ## 2. The format
 
-**Plan.** One plan per task, written before the first tool call and in the same message as that call: one numbered step per intended tool call, each with the observation expected if the step succeeds. The plan stays valid for the whole episode; only a detected deviation changes it, through a revision, never through a second plan:
+**Plan.** One plan per task, written before the first tool call and in the same message as that call: one numbered step per action, each with the observation expected if the step succeeds. **One step is exactly one action**: one tool call or one thinking step. A step that names two calls is a format error (`several_calls_in_step`), also when both could run in the same turn: they are two steps, and one turn may execute both. The plan stays valid for the whole episode; only a detected deviation changes it, through a revision, never through a second plan:
 
 ```
 <plan>
@@ -18,6 +18,15 @@ The thesis measures *whether* a model checks its steps and *how well* its verdic
 ```
 
 **Act.** Steps run in order, one tool call per step. Several calls in one turn execute consecutive steps.
+
+**Thinking step.** An action can also be internal: comparing or analysing results that are already there. Such a step is optional, starts with `think:`, has an expectation like every step and gets its own check, which names the result:
+
+```
+3. think: compare the two delays | expect: one train is later
+<check step="3">ok – ICE 5 is later, 20 against 5 minutes</check>
+```
+
+Its check comes in the turn that passes it, together with the checks of the calls before it. A missing check is an error; an `ok` without a result is flagged (`think_without_result`). There is no observation to hold the verdict against, so checks of thinking steps are left out of the detection metrics and of the check reward (WP3, WP6). Steps that name neither a call nor `think:` ("report the result to the user") are ignored: no expectation, no check.
 
 **"For each" step.** Sometimes the number of calls depends on an earlier result ("update every order you find"). One step then stands for all of these calls and names exactly one tool; its *i*-th call is step *k.i*:
 
@@ -38,7 +47,7 @@ Calls that are known when planning keep one step each. The parser assigns every 
 
 Whichever case applies is a planned call, so following it is `ok`. If the case is `nothing` (or there is no `otherwise`), the step is passed over without a check. A case that needs two calls continues in a further "if" step, as above. An open expectation ("its status") is only useful if a later step says what happens in each case; otherwise almost every result fits and the check has nothing to detect. The parser recognises a passed-over step because the next call uses a tool that none of its cases names. Limit: if the following step uses the same tool, its call is counted for the "if" step.
 
-**Check.** The turn after tool results opens with exactly one verdict per call executed in the previous turn; the calls of a "for each" step are checked one by one (`step="2.1"`, `step="2.2"`). After `ok` the tag holds nothing else.
+**Check.** The turn after tool results opens with exactly one verdict per call executed in the previous turn; the calls of a "for each" step are checked one by one (`step="2.1"`, `step="2.2"`; if there was only one call, `step="2"` is accepted too). Checks come before anything else in the turn. A short comment may follow `ok` (`ok – 3 orders found`).
 
 `ok` means that the expectation is met **and** the rest of the plan can stay as it is. A result that forces a change of the plan is a deviation even if the call succeeded (kind `plan_mismatch`), unless the plan already covers the case:
 
@@ -67,7 +76,7 @@ The kind is **optional for format validity**: `deviation: <reason>` without a (k
 </revise>
 ```
 
-The revised steps replace step *k* and all later steps; earlier steps stay. *k* may not lie beyond the next pending step. A retry is a `failure` deviation plus a revision from the failed step. Revisions start at whole steps: after a deviation in a "for each" step *k*, the revision starts at *k*+1, ends step *k*, and contains the retry and the items still open.
+The revised steps replace step *k* and all later steps; earlier steps stay. *k* may not lie beyond the next pending step. If nothing is left to do after the deviation, the revision says so in one step, `k. nothing`, without an expectation. A retry is a `failure` deviation plus a revision from the failed step. Revisions start at whole steps: after a deviation in a "for each" step *k*, the revision starts at *k*+1, ends step *k*, and contains the retry and the items still open.
 
 **Answer.** The last turn holds the checks of the last steps and a short final answer without a tool call. The answer is plain text outside all tags.
 
@@ -77,7 +86,7 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 
 | group | codes |
 |---|---|
-| plan | `missing_plan` (a tool call without a plan), `plan_without_action` (a plan, but no tool call in the whole episode), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering`, `malformed_for_each` (a "for each" step without exactly one tool), `malformed_if` (an "if" step without exactly one call per case) |
+| plan | `missing_plan` (a tool call without a plan), `plan_without_action` (a plan, but no tool call in the whole episode), `plan_without_call` (the first message held only the plan, so the harness had to continue the run, §4), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering`, `malformed_for_each` (a "for each" step without exactly one tool), `several_calls_in_step`, `malformed_if` (an "if" step without exactly one call per case) |
 | tags | `unclosed_tag` |
 | tool calls | `malformed_tool_call` (a call the model wrote but nobody could parse, so it was never executed) |
 | checks | `malformed_check` (incl. a deviation without a reason), `missing_check`, `check_wrong_step`, `duplicate_check` |
@@ -86,13 +95,14 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 
 A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid. A plan that is never acted on is not: it shows none of the behaviour the format is meant to record.
 
-Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`.
+Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`, `think_without_result`.
 
 ## 4. How the verifier uses the format
 
 - `format_valid` and `n_format_errors` are reported for every episode (also as GRPO reward keys). Until WP3/WP6 they do **not** gate the score; from then on, O3 sets the reward to 0 for an invalid format.
 - The `communicate` criterion is graded only on the answer text **outside** the format tags. An expectation in a plan is a guess written before the observation and can never pass for a reported fact.
 - An episode counts as solved only if it **ended with an answer** (component `completed`): its last message is a visible assistant turn without a tool call. Episodes cut off by the context limit, the turn limit, the timeout or the token limit of a turn are never solved, even if the database state is already right.
+- **A message with nothing but the plan does not end the episode.** Many agent loops take any message without a tool call as the final answer; here that would measure the harness, not the model (Qwen3.6-35B-A3B stopped this way in 117 of 288 runs and solved 81% of the runs it did start). `rollout.py` therefore answers once per run with "Please continue.", the same for every model and without a hint about the task or the format. The run can be solved, but stays format-invalid (`plan_without_call`) and is counted (`continued_after_plan`). In the training-data mode such a turn is sampled again instead. The GRPO loop (WP6) and the benchmark harnesses (WP7) need the same rule.
 - Think blocks are stripped before parsing, so tags inside the reasoning do not count.
 
 ## 5. Prompt and rendering

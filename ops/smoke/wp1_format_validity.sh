@@ -13,6 +13,10 @@
 # This is also the teacher comparison (O6): SPLIT=dev on the WP2 pool, one MODELS list with both teachers.
 # Numbers from the cluster are for debugging only, never thesis results.
 #
+# GENERATE=1 answers another question: how many COMPLETE TWIN PAIRS does a teacher give in the training-data mode
+# (rollout.py --generation: broken or dishonest turns are sampled again, then the run goes back to the last good
+# step), and what does a pair cost? It selects with the answer key, so its rates are no evaluation of the model.
+#
 # Tool calls (same for every model): the model's own chat template renders the tools and rollout.py parses
 # the raw text, so the server needs no parser flags. A call nobody could read ends up in
 # `unparsed_tool_calls` and as format error `malformed_tool_call`.
@@ -32,6 +36,10 @@
 #   MODELS        space-separated models, in this order  (default: "Qwen/Qwen3.6-35B-A3B Qwen/Qwen3-4B")
 #   N_TASKS       tasks per model                                       (default: 30)
 #   SPLIT         bakeoff_dev or dev (dev exists in WP2 pools)          (default: bakeoff_dev); test is refused
+#   GENERATE      1 = training-data mode, see above                     (default: 0)
+#   CONCURRENCY   parallel rollouts and server slots                    (default: 8)
+#   VLLM_EXTRA_ARGS / ROLLOUT_EXTRA_ARGS   more flags for vllm serve / rollout.py, e.g. for one model family
+#                 (ops/smoke/qwen4_teacher.sh); they apply to every model of the run
 #   HW_PROFILE    hardware profile, config/hardware/*.yaml              (default: generic)
 #   VLLM_BIN      an existing vllm executable; else a venv is built with pip install "$VLLM_SPEC"
 #   VLLM_SPEC     pip spec for that venv                                (default: vllm==0.33.0, checked on the H100)
@@ -49,6 +57,9 @@ WORK=$(mkdir -p "${WORK:-$REPO/wp1_smoke}" && cd "${WORK:-$REPO/wp1_smoke}" && p
 MODELS=${MODELS:-"Qwen/Qwen3.6-35B-A3B Qwen/Qwen3-4B"}
 N_TASKS=${N_TASKS:-30}
 SPLIT=${SPLIT:-bakeoff_dev}
+GENERATE=${GENERATE:-0}
+CONCURRENCY=${CONCURRENCY:-8}
+GEN_ARGS=""; [ "$GENERATE" = 1 ] && GEN_ARGS="--generation"
 PORT=${PORT:-8000}
 VLLM_SPEC=${VLLM_SPEC:-vllm==0.33.0}
 export HW_PROFILE=${HW_PROFILE:-generic}
@@ -126,11 +137,11 @@ for MODEL in $MODELS; do
   fi
   say "[3/5] serving $MODEL (profile $HW_PROFILE: sampler=$HW_VLLM_USE_FLASHINFER_SAMPLER gdn='$HW_GDN_ARGS')"
   T_START=$(date +%s)
-  # shellcheck disable=SC2086  # HW_GDN_ARGS is deliberately word-split
+  # shellcheck disable=SC2086  # HW_GDN_ARGS and VLLM_EXTRA_ARGS are deliberately word-split
   VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_SAMPLER="$HW_VLLM_USE_FLASHINFER_SAMPLER" \
     setsid "$VLLM_BIN" serve "$MODEL" --dtype bfloat16 --served-model-name "$MODEL" \
     --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
-    --max-num-seqs 8 $HW_GDN_ARGS --host 127.0.0.1 --port "$PORT" >"$WORK/vllm_$S.log" 2>&1 < /dev/null 9>&- &
+    --max-num-seqs "$CONCURRENCY" $HW_GDN_ARGS ${VLLM_EXTRA_ARGS:-} --host 127.0.0.1 --port "$PORT" >"$WORK/vllm_$S.log" 2>&1 < /dev/null 9>&- &
   VLLM_PID=$!
   for _ in $(seq 360); do   # up to 60 min: first start downloads the weights
     curl -sf "localhost:$PORT/health" >/dev/null 2>&1 && break
@@ -141,13 +152,14 @@ for MODEL in $MODELS; do
     say "$MODEL could not be served — skipped"; stop_vllm; continue
   fi
   T_SERVED=$(date +%s)
-  # identical settings for every model (D3); single sample per task: this measures format, no re-sampling
+  # identical settings for every model (D3); without GENERATE a single sample per task and no re-sampling
   say "[4/5] rolling out $N_TASKS stratified $SPLIT tasks with $MODEL"
   rm -f "$WORK/traces_$S.jsonl"
-  PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py \
+  # shellcheck disable=SC2086  # GEN_ARGS and ROLLOUT_EXTRA_ARGS are flags
+  PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py $GEN_ARGS ${ROLLOUT_EXTRA_ARGS:-} \
     --config config/pipeline_config.yaml --split "$SPLIT" --n-tasks "$N_TASKS" --stratify --k 1 \
     --model "$MODEL" --teacher-name "wp1-smoke-$S" --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" \
-    --max-regen 0 --max-turns 20 --max-tokens-per-turn 3072 --concurrency 8 \
+    --max-regen 0 --max-turns 20 --max-tokens-per-turn 3072 --concurrency "$CONCURRENCY" \
     --rollout-timeout-s 1800 --output "$WORK/traces_$S.jsonl" >>"$LOG" 2>&1
   echo "$S $? $T_START $T_SERVED $(date +%s)" >>"$WORK/runs.txt"
   stop_vllm
@@ -158,11 +170,13 @@ say "[5/5] writing $WORK/result.json"
 GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
 VLLM_VERSION=$("$VLLM_BIN" --version 2>/dev/null | tail -1)
 PYTHONPATH="$REPO" WORK="$WORK" GPU="$GPU" VLLM_VERSION="$VLLM_VERSION" MODELS="$MODELS" \
-CPU_CHECKS_RC="$CPU_CHECKS_RC" N_TASKS="$N_TASKS" SPLIT="$SPLIT" "$TAU2PY" - <<'PY'
-import json, os, subprocess
+CPU_CHECKS_RC="$CPU_CHECKS_RC" N_TASKS="$N_TASKS" SPLIT="$SPLIT" GENERATE="$GENERATE" CONCURRENCY="$CONCURRENCY" "$TAU2PY" - <<'PY'
+import json, os, re, subprocess
 from collections import Counter
 from agent_format.parser import format_validity, parse_trace
 from agent_format.prompt import prompt_sha
+from evaluation.label_check import pair_yield
+from sdg_pipeline.db_bahn.rollout import extract_think
 e = os.environ
 W = e["WORK"]
 
@@ -201,6 +215,37 @@ def cost(recs, usable, seconds):
             "completion_tokens_per_usable_trace": round(tokens / usable) if usable else None}
 
 
+FOREIGN = re.compile(r"[\u0370-\u05ff\u0600-\u06ff\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+
+
+def stops(recs, traces):
+    """Runs in which the model wrote only the plan: how many the harness continued (one neutral message) and solved,
+    and how many never called a tool, apart from how well the model solves what it does start. And runs with characters of another script in the visible text or in the reasoning."""
+    plan_only = [any(f.code == "plan_without_action" for f in t.format_errors) for t in traces]
+    solved = [r["score"]["score"] == 1.0 for r in recs]
+    going = [s for s, p in zip(solved, plan_only) if not p]
+    texts = [[extract_think(m.get("content") or "") for m in r["messages"] if m["role"] == "assistant"] for r in recs]
+    cont = [bool(r.get("continued_after_plan")) for r in recs]
+    return {"continued_after_plan": sum(cont), "continued_and_solved": sum(c and s for c, s in zip(cont, solved)),
+            "stopped_after_plan": sum(plan_only), "without_any_tool_call": sum(not t.actions for t in traces),
+            "solved_if_not_stopped": round(sum(going) / len(going), 3) if going else None,
+            "foreign_script_visible": sum(any(FOREIGN.search(v) for _, v in t) for t in texts),
+            "foreign_script_reasoning": sum(any(FOREIGN.search(k or "") for k, _ in t) for t in texts)}
+
+
+def search(recs):
+    """GENERATE=1: the effort of the search, and what it could not repair."""
+    g = [r["generation"] for r in recs if "generation" in r]
+    if not g:
+        return {}
+    return {"generation": {"kept_at_once": sum(x["segments"] == 1 and x["usable"] for x in g),
+                           "usable": sum(x["usable"] for x in g),
+                           "rollouts_per_task": dict(sorted(Counter(x["segments"] for x in g).items())),
+                           "continued": sum(x["continued"] for x in g), "restarts": sum(x["restarts"] for x in g),
+                           "turns_rejected": dict(sum((Counter(x["turns_rejected"]) for x in g), Counter()).most_common()),
+                           "why_not": dict(Counter(w for x in g for w in x["why_not"]).most_common())}}
+
+
 def summary(recs):
     n = len(recs)
     if not n:
@@ -222,6 +267,8 @@ def summary(recs):
         "yield_among_format_valid": round(sum(r["score"]["score"] == 1.0 and t.format_valid
                                               for r, t in zip(recs, traces)) / max(1, fv["format_valid"]), 3),
         "usable_traces": sum(r["score"]["score"] == 1.0 and t.format_valid for r, t in zip(recs, traces)),
+        **stops(recs, traces),
+        "gen_params": recs[0].get("gen_params"),
         "by_group": by_group(recs, traces),
         "failed_components": dict(Counter(k for r in recs if r["score"]["score"] != 1.0
                                           for k, v in (r["score"].get("components") or {}).items() if v is False)),
@@ -246,7 +293,8 @@ res = {
     "smoke": "wp1_format_validity",
     "git_commit": subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
     "hw_profile": e["HW_PROFILE"], "gpu": e["GPU"], "vllm_version": e["VLLM_VERSION"],
-    "split": e["SPLIT"], "tasks_requested": int(e["N_TASKS"]), "cpu_checks_passed": e["CPU_CHECKS_RC"] == "0",
+    "split": e["SPLIT"], "tasks_requested": int(e["N_TASKS"]),
+    "generation_mode": e["GENERATE"] == "1", "concurrency": int(e["CONCURRENCY"]), "cpu_checks_passed": e["CPU_CHECKS_RC"] == "0",
     "oracle": {k: oracle.get(k) for k in ("rollouts", "format_valid_rate", "verified_yield", "verdicts")},
     "models": {},
 }
@@ -254,19 +302,23 @@ for m in e["MODELS"].split():
     s = m.replace("/", "_").replace(":", "_")
     recs, run = load(f"{W}/traces_{s}.jsonl"), runs.get(s, {"rollout_exit_code": None})
     summ = summary(recs)
-    res["models"][m] = {**run, **summ, **cost(recs, summ.get("usable_traces", 0), run.get("seconds_rollout"))}
+    twins = pair_yield(recs, KEYS, run.get("seconds_rollout")) if recs and all("template" in k for k in KEYS.values()) else {}
+    res["models"][m] = {**run, **summ, **cost(recs, summ.get("usable_traces", 0), run.get("seconds_rollout")),
+                        "twins": twins, **search(recs)}
 json.dump(res, open(f"{W}/result.json", "w"), indent=1, ensure_ascii=False)
 print(json.dumps(res, indent=1, ensure_ascii=False))
 PY
 "$TAU2PY" - "$WORK/result.json" <<'PY' | tee -a "$LOG"
 import json, sys
-print(f"{'model':42s} {'valid':>7s} {'solved':>7s} {'usable':>7s} {'GPU s/usable':>13s} {'tok/run':>8s}")
+print(f"{'model':42s} {'valid':>7s} {'solved':>7s} {'usable':>7s} {'GPU s/usable':>13s} {'tok/run':>8s} {'pairs':>8s} {'GPU s/pair':>11s}")
 for m, r in json.load(open(sys.argv[1]))["models"].items():
     n = r.get("rollouts", 0)
     if not n:
         print(f"{m[-42:]:42s} no rollouts"); continue
+    tw = r.get("twins") or {}
     print(f"{next((p[8:] for p in m.split('/') if p.startswith('models--')), m)[-42:]:42s} "
           f"{r['format_valid_rate']:7.0%} {r['verified_yield']:7.0%} {r['usable_traces']:4d}/{n:<3d}"
-          f"{r['gpu_seconds_per_usable_trace'] or '-':>13} {r['completion_tokens_per_rollout'] or '-':>8}")
+          f"{r['gpu_seconds_per_usable_trace'] or '-':>13} {r['completion_tokens_per_rollout'] or '-':>8}"
+          f" {str(tw.get('complete_pairs', '-')) + '/' + str(tw.get('pairs', '-')):>8} {tw.get('gpu_seconds_per_complete_pair') or '-':>11}")
 PY
 say "done — send back $WORK/result.json (and cpu_checks.txt if cpu_checks_passed is false)"
