@@ -1,11 +1,11 @@
 """
 evaluation/calibration.py
 =========================
-Difficulty calibration of the custom domain on DEV (WP2; docs/deviations.md §7).
+Is the custom domain neither too easy nor too hard? Checked on DEV (WP2; docs/deviations.md §7).
 
-Before any training the task mix is frozen. This module picks the dev sample and turns the rollouts of the
+Before any training the task pool is frozen. This module picks the dev sample and turns the rollouts of the
 base model and of one large model into the numbers that decision needs: success and format validity per
-template, level and deviation kind, clean against manipulated tasks, and the success on both twins of a pair.
+template and deviation kind, clean against manipulated tasks, and the success on both twins of a pair.
 It refuses every task outside dev: the test split is never used for a decision (D4).
 
 Usage (ops/smoke/wp2_calibration.sh does all of it):
@@ -24,9 +24,8 @@ from typing import Iterable, Optional
 
 from agent_format.parser import parse_trace
 
-LEVELS = ("easy", "medium", "hard")
 BASE_RANGE = (0.20, 0.50)     # target for the untrained base model over all tasks
-LARGE_HARD_MIN = 0.50         # "solves most hard tasks"
+LARGE_MIN = 0.50              # the large model solves most tasks
 
 
 def load_pool(data: Path) -> tuple[dict, set]:
@@ -76,14 +75,11 @@ def summarise(records: list[dict], keys: dict, dev: set) -> dict:
         if len(p) == 2:
             clean, manipulated = (sum(p[x]) / len(p[x]) >= 0.5 for x in ("twin", "manipulated"))
             outcome[{(1, 1): "both", (1, 0): "only_clean", (0, 1): "only_manipulated", (0, 0): "neither"}[clean, manipulated]] += 1
-    level = by(lambda k: [k["level"]])
     return {
         "overall": rates(rows),
-        "per_level": {lv: level[lv] for lv in LEVELS if lv in level},
         "clean_vs_manipulated": by(lambda k: ["manipulated" if k["twin_role"] == "manipulated" else "clean"]),
         "per_kind": by(lambda k: {lab["kind"] for lab in k["deviations"]}),
         "per_recipe": by(lambda k: {lab["recipe"] for lab in k["deviations"]}),
-        "level_x_manipulated": by(lambda k: [f"{k['level']}/{'manipulated' if k['twin_role'] == 'manipulated' else 'clean'}"]),
         "per_template": by(lambda k: [k["template"]]),
         "pairs_solved": dict(outcome),
         "format_errors": dict(Counter(e for r in rows for e in r["errors"]).most_common()),
@@ -97,15 +93,11 @@ def summarise(records: list[dict], keys: dict, dev: set) -> dict:
 def verdict(base: Optional[dict], large: Optional[dict]) -> dict:
     """The targets of the calibration. None: that model was not run. Templates the large model never solves
     are listed because a broken task looks the same as a hard one."""
-    out: dict = {"base_in_range": None, "base_solves_some_hard": None, "base_harder_levels_lower": None,
-                 "large_solves_most_hard": None, "templates_large_never_solves": None}
+    out: dict = {"base_in_range": None, "large_solves_most": None, "templates_large_never_solves": None}
     if base and base["overall"]["n"]:
-        s = [base["per_level"][lv]["success"] for lv in LEVELS if lv in base["per_level"]]
         out["base_in_range"] = BASE_RANGE[0] <= base["overall"]["success"] <= BASE_RANGE[1]
-        out["base_solves_some_hard"] = base["per_level"].get("hard", {}).get("success", 0) > 0
-        out["base_harder_levels_lower"] = s == sorted(s, reverse=True) and s[0] > s[-1]
     if large and large["overall"]["n"]:
-        out["large_solves_most_hard"] = large["per_level"].get("hard", {}).get("success", 0) > LARGE_HARD_MIN
+        out["large_solves_most"] = large["overall"]["success"] > LARGE_MIN
         out["templates_large_never_solves"] = [t for t, r in large["per_template"].items() if r["success"] == 0]
     return out
 
@@ -141,7 +133,7 @@ def main() -> None:
            "models": models}
     args.out.write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
     print(json.dumps({**{k: v for k, v in res.items() if k != "models"},
-                      "models": {m: {k: r[k] for k in ("overall", "per_level", "clean_vs_manipulated", "per_kind")}
+                      "models": {m: {k: r[k] for k in ("overall", "clean_vs_manipulated", "per_kind")}
                                  for m, r in models.items()}}, indent=1, ensure_ascii=False))
 
 

@@ -71,6 +71,7 @@ class Gen:
         self.seed = seed
         self.tools = BahnTools(self.master)  # read-only eligibility queries on the master copy
         self._pool_cache: dict[str, list] = {}
+        self.trial: Optional[dict] = None   # a deviation the next Case runs into (gen_tasks.act_naively)
         # trains that depart outside every shift window: their crew is off shift, so crew tasks avoid them
         self.off_shift = frozenset(off_shift_trains(self.master))
 

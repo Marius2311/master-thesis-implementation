@@ -189,14 +189,14 @@ KEYS = json.load(open(f"{e['DB_BAHN_DATA']}/answer_keys.json"))
 
 
 def by_group(recs, traces):
-    """Solved, format-valid and usable per difficulty level and with/without a labelled deviation (WP2 pools)."""
+    """Solved, format-valid and usable with/without a labelled deviation (WP2 pools)."""
     out = {}
     for r, t in zip(recs, traces):
         key = KEYS.get(r["task_id"], {})
-        if "level" not in key:
+        if "twin_role" not in key:
             continue
         solved = r["score"]["score"] == 1.0
-        for g in (f"level_{key['level']}", "deviation" if key.get("deviations") else "no_deviation"):
+        for g in ("deviation" if key.get("deviations") else "no_deviation",):
             c = out.setdefault(g, {"n": 0, "solved": 0, "format_valid": 0, "usable": 0})
             c["n"] += 1
             c["solved"] += solved

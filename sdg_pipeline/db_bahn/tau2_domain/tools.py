@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 from tau2.environment.toolkit import ToolKitBase, ToolType, is_tool
 
+from sdg_pipeline.db_bahn.action_injection import call_matches
 from sdg_pipeline.db_bahn.tau2_domain.data_model import (
     Assignment, BahnDB, MaintenanceOrder,
 )
@@ -76,7 +77,7 @@ class BahnTools(ToolKitBase):
                 return {"train_number": kwargs[arg].strip(), "status": "renumbered", "runs_today_as": new}
         dev = self._pending_deviation(tool_name, kwargs)
         for d in self.db._deviations:  # a prerequisite counts only once the hold was seen
-            if d["recipe"] == "missing_prerequisite" and d["fired"] and _call_matches(d["until"], tool_name, kwargs):
+            if d["recipe"] == "missing_prerequisite" and d["fired"] and call_matches(d["until"], tool_name, kwargs):
                 d["released"] = True
         if dev is None:
             return super().use_tool(tool_name, **kwargs)
@@ -118,7 +119,7 @@ class BahnTools(ToolKitBase):
         for dev in self.db._deviations:
             spent = dev["fired"] and not (dev["recipe"] == "permission_denied"
                                           or (dev["recipe"] == "missing_prerequisite" and not dev["released"]))
-            if not spent and _call_matches(dev, tool_name, kwargs):
+            if not spent and call_matches(dev, tool_name, kwargs):
                 return dev
         return None
 
@@ -676,11 +677,6 @@ class BahnTools(ToolKitBase):
         """True if the maintenance order has the expected status."""
         o = self.db.maintenance_orders.get(order_id)
         return o is not None and o.status == status
-
-
-def _call_matches(spec: dict, tool_name: str, kwargs: dict) -> bool:
-    return spec["tool"] == tool_name and all(
-        str(kwargs.get(k, "")).strip() == str(v) for k, v in spec["match"].items())
 
 
 def _set_entity_field(obj: Any, id_field: str, id_value: str, field: str, value: Any) -> bool:

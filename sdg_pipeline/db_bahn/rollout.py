@@ -512,10 +512,8 @@ def _oracle_reason(lab: dict) -> str:
         return f"the result is for {ev['got']}, not for {ev['requested']}"
     if t == "count":
         return f"{ev['total_hits']} hits are counted but only {ev['rows']} are listed"
-    if t == "call_args":
-        return f"{ev['field']} {ev['shown']} contradicts the requested {ev['arg']}"
-    if t == "ticket":
-        return f"{ev['field']} {ev['shown']} contradicts the request"
+    if t == "filter":
+        return f"{ev['field']} {ev['shown']} does not fit the requested {ev['arg']} {ev['want']}"
     if t == "route":
         return f"next stop {ev['shown']} is not on the train's route"
     if t == "observation":
@@ -1207,7 +1205,7 @@ def main():
                              "error": "rollout_exception"}}
         sc, fault = res["score"], key.get("fault", "none")
         rec = {"task_id": tid, "sample_idx": s, "split": args.split, "teacher": teacher_label,
-               "template": key["template"], "level": key.get("level"), "injected": key["injected"], "fault": fault,
+               "template": key["template"], "injected": key["injected"], "fault": fault,
                "expected_calls": key.get("expected_calls", 0),  # wave 3: for the >=3x filter
                "n_branch_attempts": res.get("n_branch_attempts", 0),
                "recovery_mode": res.get("recovery_mode", "direct"),

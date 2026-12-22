@@ -108,7 +108,6 @@ def test_injected_twins_share_ticket_and_scenario(tasks, wp2, pairs):
         if not {lab["recipe"] for lab in mk["deviations"]} & set(dv.ALONE):
             assert mt["evaluation_criteria"] == tt["evaluation_criteria"], pid
             assert mk["expected_tools"] == tk["expected_tools"], pid
-        assert mk["level"] == tk["level"], pid
 
 
 def test_labels_are_complete(wp2):
@@ -147,7 +146,7 @@ def test_held_out_recipes_only_in_test(wp2, splits):
 def test_quotas_hold_in_every_split(wp2, splits):
     import yaml
     cfg = yaml.safe_load(gt.CONFIG.read_text(encoding="utf-8"))
-    assert gt.check_targets(wp2, splits, cfg, cfg["mix"], counts=False) == []
+    assert gt.check_targets(wp2, splits, cfg, counts=False) == []
     man = [k for k in wp2.values() if k["twin_role"] == "manipulated"]
     two = sum(len([x for x in k["deviations"] if x["recipe"] != "rejected_proposal"]) > 1 for k in man) / len(man)
     assert 0.05 <= two <= 0.15
@@ -156,7 +155,8 @@ def test_quotas_hold_in_every_split(wp2, splits):
 def test_both_outcomes_of_a_condition_are_frequent(wp2):
     """If a condition nearly always held, a model could act without checking it."""
     for name, fact in (("t_action_inspection_conditional", "write"), ("t_action_replacement", "assigned"),
-                       ("t_action_shared_vehicle_maintenance", "same"), ("t_info_connection", "reachable")):
+                       ("t_action_shared_vehicle_maintenance", "same"), ("t_info_connection", "reachable"),
+                       ("t_action_cascade", "proposal_ok"), ("t_action_crew_duplicate", "proposal_ok")):
         vals = [k["facts"][fact] for k in wp2.values() if k["template"] == name and k["twin_role"] != "manipulated"]
         assert 0.2 <= sum(vals) / len(vals) <= 0.8, (name, vals)
 
@@ -206,25 +206,69 @@ def test_only_the_full_build_fails_on_a_missed_target(monkeypatch, tmp_path, pro
 def test_targets_notice_every_kind_of_gap(wp2, splits):
     import yaml
     cfg = yaml.safe_load(gt.CONFIG.read_text(encoding="utf-8"))
-    missed = gt.check_targets(wp2, splits, cfg, cfg["mix"])       # the small pool cannot reach the full numbers
+    missed = gt.check_targets(wp2, splits, cfg)       # the small pool cannot reach the full numbers
     for part in [f"pairs with {k}, target 100" for k in dv.KINDS] + [f"held-out pairs with {k}" for k in dv.KINDS]:
         assert any(m.startswith("test") and part in m for m in missed), part
     leaked = {**splits, "dev": splits["dev"] + splits["test"]}
-    assert "dev: held-out recipes used outside test" in gt.check_targets(wp2, leaked, cfg, cfg["mix"], counts=False)
+    assert "dev: held-out recipes used outside test" in gt.check_targets(wp2, leaked, cfg, counts=False)
 
 
-def test_levels_follow_the_points(wp2):
-    from sdg_pipeline.db_bahn.gen_case import EASY_MAX, MEDIUM_MAX
-    for tid, k in wp2.items():
-        d = k["difficulty"]
-        assert d["points"] == d["chain"] + d["conditions"] + max(0, d["constraints"] - 1) + d["lookups"] + d["ruled_out"], tid
-        if k["twin_role"] == "twin" and not k["pair_id"] == tid:
-            continue        # the valid variant of a rejected request takes the level of its pair
-        assert k["level"] == d["level"] == ("easy" if d["points"] <= EASY_MAX else "medium" if d["points"] <= MEDIUM_MAX else "hard")
+def test_every_split_has_the_same_mix_of_templates(wp2, splits):
+    """No difficulty levels: a split is a fair sample because every template is about equally frequent."""
+    for name in SPLITS:
+        n = Counter(wp2[t]["template"] for t in splits[name] if wp2[t]["twin_role"] != "twin")
+        always_paired = {s.__name__ for s in gt.TWIN_TEMPLATES}
+        rest = [v for k, v in n.items() if k not in always_paired]
+        assert max(rest) - min(rest) <= 1, (name, n)
+        assert all("level" not in wp2[t] for t in splits[name])
+
+
+# --- every deviation matters and is met --------------------------------------------------------------
+def test_no_deviation_sits_on_a_read_that_only_confirms_a_change(master, tasks, wp2, pairs):
+    """An error or another entity in such a re-read would not change the result."""
+    seen = 0
+    for m in pairs.values():
+        labs = wp2[m["manipulated"]]["deviations"]
+        assert all(lab["impact"] is True for lab in labs), m
+        if not m["manipulated"].endswith("__dev") or len(labs) > 1 or labs[0]["trigger"]["tool"] in dv.WRITE_TOOLS:
+            continue
+        i = labs[0]["trigger"]["oracle_step"]
+        obs = [s["obs"] for s in dv.simulate(master, tasks[m["twin"]], wp2[m["twin"]])]
+        done = [c for c in wp2[m["twin"]]["oracle_calls"][:i - 1] if c["name"] in dv.WRITE_TOOLS]
+        assert not any(dv.write_visible(w, obs[i - 1]) for w in done), (m["manipulated"], labs[0]["recipe"])
+        seen += 1
+    assert seen
+
+
+@pytest.mark.parametrize("got,delay,kept", [
+    ("same", 0, False), ("wrong answer", 0, True), ("wrong state", 0, True), ("more than asked", 0, False),
+    ("other path first", 2, False), ("wrong answer", 2, True), ("breaks off", 0, True), ("breaks off", 2, False)])
+def test_a_deviation_counts_only_if_missing_it_changes_the_outcome(got, delay, kept):
+    """Chooser.matters compares the clean task with one that ran into the deviation unnoticed."""
+    def case(comm, actions, first="a"):
+        return ({"ticket": "t", "evaluation_criteria": {"actions": actions, "env_assertions": None, "communicate_info": comm}},
+                {"oracle_calls": [first, "b", "c", "d"]})
+    clean, key = case(["25 min"], ["w"])
+    naive = {"same": case(["25 min"], ["w"]), "wrong answer": case(["40 min"], ["w"]), "wrong state": case(["25 min"], ["x"]),
+             "more than asked": case(["25 min", "40 min"], ["w"]), "other path first": case(["40 min"], ["w"], first="z"),
+             "breaks off": None}[got]
+    c = dv.Cand("wrong_state", "tools_disagree", 1, 1 + delay, True, None, None, fallback=True)
+    chooser = dv.Chooser(None, "dev", {})
+    assert chooser.matters(c, {"env": {}, "action": None}, clean, key, lambda trial: naive) is kept
+    assert chooser.dropped["tools_disagree"] == (not kept)
+
+
+def test_an_unfit_proposal_is_no_labelled_rejection(wp2):
+    """A careful run looks the proposed person up first and never meets the rejection, so these tickets carry a fork."""
+    for name in ("t_action_cascade", "t_action_crew_duplicate"):
+        ks = [k for k in wp2.values() if k["template"] == name and k["twin_role"] != "manipulated"]
+        assert {bool(k["plan_forks"]) for k in ks} == {True, False}, name
+    rejected = {k["template"] for k in wp2.values() for lab in k["deviations"] if lab["recipe"] == "rejected_proposal"}
+    assert rejected == {"t_refusal_nonexistent", "t_info_batch_phantom", "t_action_batch_conflict"}
 
 
 def test_dev_and_test_never_share_a_task_across_pool_sizes(wp2, splits):
-    """The small pool's dev tasks calibrate the difficulty, so none may become a test task of the full pool."""
+    """The base model is checked on the small pool's dev tasks, so none may become a test task of the full pool."""
     gid = {i: k["pair_id"] or i for i, k in wp2.items()}
     for name, other in (("dev", "test"), ("test", "dev")):
         assert all(gt.may_enter(name, gid[i]) and not gt.may_enter(other, gid[i]) for i in splits[name])
@@ -306,8 +350,8 @@ def test_a_label_names_the_exact_call_of_a_for_each_step(dom, tasks, wp2):
     done = 0
     for tid, k in sorted(wp2.items()):
         labs = k["deviations"]
-        if k["template"] != "t_info_delay_search" or len(labs) != 1 or labs[0]["trigger"]["oracle_step"] < 3 \
-                or labs[0]["trigger"]["tool"] != "get_delay" or labs[0]["kind"] == "departure":
+        if k["template"] not in ("t_info_delay_search", "t_info_iteration_conditional") or len(labs) != 1 or labs[0]["trigger"]["oracle_step"] < 3 \
+                or labs[0]["trigger"]["tool"] != "get_delay":
             continue
         msgs = oracle_trace(dom, tasks[tid], k)
         next(m for m in msgs if m["role"] == "assistant")["content"] = (

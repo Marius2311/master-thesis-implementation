@@ -50,7 +50,8 @@ These are the rules of this domain. How to plan, check and revise is described s
    with the highest severity; among equal severity, the one due first. Always give `due_at` as
    "YYYY-MM-DD HH:MM".
 5. **For changes (maintenance/assignment/status)** call the matching write tool. Read the changed
-   record again before you report the change, then confirm it briefly (id, new status).
+   record again before you report the change: it counts as made only if the record shows it. Then
+   confirm it briefly (id, new status).
 6. **Infeasible, non-existent or rule-violating requests:** Make NO change for that part, but do the
    parts that are possible. Check the facts with a read tool, then decline briefly and with evidence.
    Do not offer alternatives that neither the request nor these rules mention. If part of a request is

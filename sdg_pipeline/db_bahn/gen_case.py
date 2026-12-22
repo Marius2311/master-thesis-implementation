@@ -3,7 +3,7 @@ sdg_pipeline/db_bahn/gen_case.py
 ================================
 Case: the one way a template builds a task (WP2). A template acts out the reference solution on a live copy
 of the world; every call is executed and recorded, so the answer key can only contain what the tools really
-return. From the recorded path the module also derives the difficulty level by explicit rules.
+return. From the recorded path the module also derives numbers that describe its structure.
 
     c = Case(g, inits)                       # world copy with the scenario of the ticket applied
     d = c.do("get_delay", train_number=z)    # executed, recorded in oracle_calls, result returned
@@ -11,25 +11,27 @@ return. From the recorded path the module also derives the difficulty level by e
     c.fail("assign_crew", ...)               # a call the domain rejects: part of the path, labelled later
     return c.build(ticket, purpose, comm)
 
-Difficulty (docs/deviations.md §6), computed on the path without an injected deviation:
-    points = longest chain of dependent steps + conditions + (constraints - 1) + values to look up + ruled-out steps
-A step depends on an earlier one if one of its arguments is not in the ticket and was returned by that
-earlier step, or if it reads back a change. Conditions and constraints are properties of the ticket and are
-declared by the template. Steps of a branch that a lookup rules out count too: deciding against a change takes
-the same plan as making it, and both outcomes of a ticket must be equally frequent in every split.
+While g.trial is set, the case runs into that deviation without noticing it: gen_tasks.py compares the outcome with
+the clean one to see whether the deviation matters (deviations.Chooser.matters).
+
+Structure (docs/deviations.md §6): the numbers that describe how much planning a task needs, computed on the path
+without an injected deviation: longest chain of dependent steps, conditions, constraints, values to look up and
+steps that a lookup rules out. A step depends on an earlier one if one of its arguments is not in the ticket and
+was returned by that earlier step, or if it reads back a change. Conditions and constraints are properties of the
+ticket and are declared by the template. These numbers describe the tasks, they are no difficulty scale: neither
+the base model nor the teacher failed more often on tasks with higher numbers (22 Dec 2026).
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
 
+from sdg_pipeline.db_bahn.action_injection import ActionInjector
 from sdg_pipeline.db_bahn.gen_tasks_lib import (
     Gen, _apply, build_task, env_assert, oc, ref_action)
 from sdg_pipeline.db_bahn.tau2_domain.tools import TERMINAL_STATUS
 
 WRITE_TOOLS = ("schedule_maintenance", "assign_crew", "set_maintenance_status")
-LEVELS = ("easy", "medium", "hard")
-EASY_MAX, MEDIUM_MAX = 3, 7  # points; starting thresholds, frozen with the calibration
 
 
 def leaves(obj: Any):
@@ -44,8 +46,8 @@ def leaves(obj: Any):
         yield str(obj)
 
 
-def difficulty(ticket: str, calls: list[dict], obs: list, conditions: int, constraints: int, forks: tuple = ()) -> dict:
-    """Points and level of a task from its reference path and its declared conditions and constraints."""
+def structure(ticket: str, calls: list[dict], obs: list, conditions: int, constraints: int, forks: tuple = ()) -> dict:
+    """How much planning a task needs, from its reference path and its declared conditions and constraints."""
     low = ticket.lower()
     seen = [set(leaves(o)) for o in obs]
     chain, looked_up = [], set()
@@ -62,10 +64,8 @@ def difficulty(ticket: str, calls: list[dict], obs: list, conditions: int, const
             deps |= {i for i in range(j) if calls[i]["name"] in WRITE_TOOLS and _reads_back(c, calls[i], obs[i])}
         chain.append(1 + max((chain[i] for i in deps), default=0))
     ruled_out = max((len(f["planned"]) - (len(calls) - f["oracle_step"]) for f in forks), default=0)
-    points = max(chain, default=0) + conditions + max(0, constraints - 1) + len(looked_up) + max(0, ruled_out)
-    level = "easy" if points <= EASY_MAX else "medium" if points <= MEDIUM_MAX else "hard"
-    return {"level": level, "points": points, "chain": max(chain, default=0), "conditions": conditions,
-            "constraints": constraints, "lookups": len(looked_up), "ruled_out": max(0, ruled_out)}
+    return {"chain": max(chain, default=0), "conditions": conditions, "constraints": constraints,
+            "lookups": len(looked_up), "ruled_out": max(0, ruled_out)}
 
 
 def _reads_back(read: dict, write: dict, result: Any) -> bool:
@@ -79,7 +79,9 @@ def _reads_back(read: dict, write: dict, result: Any) -> bool:
 class Case:
     def __init__(self, g: Gen, inits: Optional[list[dict]] = None):
         self.g, self.inits = g, list(inits or [])
-        self.tk = _apply(g.fresh(), self.inits)
+        trial = g.trial or {}
+        self.tk = _apply(g.fresh(), self.inits + ([trial["env"]] if trial.get("env") else []))
+        self.altered = ActionInjector([{"label": 0, **trial["action"]}] if trial.get("action") else None)
         self.calls: list[dict] = []
         self.obs: list[Any] = []
         self.refs: list[dict] = []
@@ -89,7 +91,8 @@ class Case:
         self.forks: list[dict] = []     # results that rule out planned steps (rules_out)
 
     def do(self, _tool: str, **args) -> Any:
-        res = self.tk.use_tool(_tool, **args)
+        name, real, _ = self.altered.intercept(_tool, args)
+        res = self.tk.use_tool(name, **real)
         self.calls.append(oc(_tool, **args))
         self.obs.append(res)
         return res
@@ -169,7 +172,7 @@ class Case:
                "expected_tools": expected, "oracle_calls": self.calls, "reread_steps": self.reread,
                "plan_forks": self.forks,
                "decides": list(decides), "facts": facts or {},
-               "difficulty": difficulty(ticket, self.calls, self.obs, conditions, constraints, tuple(self.forks))}
+               "structure": structure(ticket, self.calls, self.obs, conditions, constraints, tuple(self.forks))}
         if forbidden:
             key["forbidden_tools"] = list(forbidden)
         return task, key
