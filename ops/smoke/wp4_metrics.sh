@@ -5,8 +5,8 @@
 # Question: do the metrics, the isolated planning test and the LM judge work on real models?
 #   A. planning test: every model in MODELS writes only a plan for each ticket (evaluation/metrics/plan_test.py)
 #   B. runs: rollouts that already exist (TRACES), or N_TASKS new ones per model if TRACES is empty
-#   C. judge: JUDGE_MODEL answers the cases the rules leave open (evaluation/metrics/judge.py)
-#   D. report over A to C (evaluation/metrics/report.py), and the page for the manual labels (labels.py)
+#   C. judge: JUDGE_MODEL answers the cases the rules leave undecided, and 50 decided ones for the validation (judge.py)
+#   D. report over A to C (evaluation/metrics/report.py), and the page for the 100 manual labels (labels.py)
 # Only dev is used. Numbers are for debugging, never thesis results.
 #
 # Self-contained: builds missing environments, starts one vLLM server at a time and stops it again. A second start
@@ -28,7 +28,7 @@
 #   CONCURRENCY   parallel requests                                    (default: 8)
 #   TAU2PY / VLLM_BIN   existing executables; else venvs are built in WORK
 #   HW_PROFILE / VLLM_SPEC / CUDA_HOME / VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT   as in wp1_format_validity.sh
-# Output: $WORK/wp4_results.tgz (send this back): report, judge answers, label page, planning test, log
+# Output: $WORK/wp4_results.tgz (send this back): report, judge answers, label page with its key, planning test, log
 # Exit code 0 = all parts ran (whatever the numbers); non-zero = a part is missing, see the log
 # =============================================================================
 set -uo pipefail
@@ -150,29 +150,32 @@ for MODEL in $MODELS; do
   stop_vllm
 done
 
-# --- 5. open cases, judge, report -----------------------------------------------------------------
+# --- 5. undecided cases, judge, report -----------------------------------------------------------------
 report() {   # shellcheck disable=SC2086  # RUNS and PLANS are lists
   py evaluation/metrics/report.py --data "$DB_BAHN_DATA" --runs $RUNS --plan-test $PLANS "$@"
 }
-say "[4/5] open cases"
-report --items-out "$WORK/items.jsonl" --out "$WORK/report_rules.json" >>"$LOG" 2>&1 || { say "the report failed (see $LOG)"; exit 1; }
-py evaluation/metrics/labels.py sample --items "$WORK/items.jsonl" --out "$WORK/label_page.html" 2>&1 | tee -a "$LOG"
+say "[4/5] rules"
+report --items-out "$WORK/items.jsonl" --decided-out "$WORK/decided.jsonl" --out "$WORK/report_rules.json" >>"$LOG" 2>&1 || { say "the report failed (see $LOG)"; exit 1; }
+py evaluation/metrics/labels.py decided --items "$WORK/decided.jsonl" --out "$WORK/set_a.jsonl" 2>&1 | tee -a "$LOG" \
+  || { say "no sample of the decided cases"; exit 1; }
 if [ -n "$JUDGE_MODEL" ]; then
   # shellcheck disable=SC2086  # JUDGE_ARGS holds flags
   if serve "$JUDGE_MODEL" $JUDGE_ARGS; then
-    say "[4/5] judge: $(wc -l <"$WORK/items.jsonl") questions"
+    say "[4/5] judge: $(wc -l <"$WORK/items.jsonl") undecided cases, $(wc -l <"$WORK/set_a.jsonl") decided ones for the validation"
     # shellcheck disable=SC2086
-    py evaluation/metrics/judge.py --items "$WORK/items.jsonl" --model "$JUDGE_MODEL" --api-base "http://localhost:$PORT/v1" \
+    py evaluation/metrics/judge.py --items "$WORK/items.jsonl" "$WORK/set_a.jsonl" --model "$JUDGE_MODEL" --api-base "http://localhost:$PORT/v1" \
       --concurrency "$CONCURRENCY" ${JUDGE_EFFORT:+--reasoning-effort $JUDGE_EFFORT} --out "$WORK/decisions.jsonl" 2>&1 \
       | tee -a "$LOG" || FAILED="$FAILED judge"
     stop_vllm
     report --judge "$WORK/decisions.jsonl" --out "$WORK/report.json" >>"$LOG" 2>&1 || FAILED="$FAILED report"
+    py evaluation/metrics/labels.py page --decided "$WORK/set_a.jsonl" --open "$WORK/items.jsonl" --judge "$WORK/decisions.jsonl" \
+      --out "$WORK/label_page.html" --key "$WORK/label_key.jsonl" 2>&1 | tee -a "$LOG" || FAILED="$FAILED label_page"
   else
     FAILED="$FAILED serve:judge"
   fi
 fi
 say "[5/5] $(git rev-parse --short HEAD), $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1), judge ${JUDGE_MODEL:-none}, failed parts:${FAILED:- none}"
-(cd "$WORK" && tar czf wp4_results.tgz $(ls report*.json report*.md items.jsonl decisions.jsonl label_page.html plans_*.jsonl cpu_checks.txt smoke.log 2>/dev/null))
+(cd "$WORK" && tar czf wp4_results.tgz $(ls report*.json report*.md items.jsonl set_a.jsonl decisions.jsonl label_page.html label_key.jsonl plans_*.jsonl cpu_checks.txt smoke.log 2>/dev/null))
 sed -n '1,45p' "$WORK/$([ -f "$WORK/report.md" ] && echo report.md || echo report_rules.md)"
 say "send back $WORK/wp4_results.tgz"
 [ -z "$FAILED" ]

@@ -6,14 +6,15 @@ This document specifies how the measures of Methodology §3.6 are computed from 
 
 ```bash
 P=evaluation/metrics
-# 1. report by rules; writes report.json, report.md and the open cases
-python $P/report.py --data POOL --runs base=a.jsonl sft=b.jsonl --compare base:sft --items-out items.jsonl --out report.json
-# 2. the judge answers the open cases (any OpenAI-compatible server), then the final report
-python $P/judge.py --items items.jsonl --model JUDGE --api-base http://localhost:8000/v1 --out decisions.jsonl
+# 1. report by rules; writes report.json, report.md and the undecided cases and the decided ones
+python $P/report.py --data POOL --runs base=a.jsonl sft=b.jsonl --compare base:sft --items-out items.jsonl --decided-out decided.jsonl --out report.json
+# 2. sample A of the validation (§5); the judge answers it and the undecided cases (any OpenAI-compatible server), then the final report
+python $P/labels.py decided --items decided.jsonl --out set_a.jsonl
+python $P/judge.py --items items.jsonl set_a.jsonl --model JUDGE --api-base http://localhost:8000/v1 --out decisions.jsonl
 python $P/report.py --data POOL --runs base=a.jsonl sft=b.jsonl --compare base:sft --judge decisions.jsonl --out report.json
-# 3. validation of the judge
-python $P/labels.py sample --items items.jsonl --n 120 --out label_page.html
-python $P/labels.py agreement --labels labels.jsonl --judge decisions.jsonl
+# 3. validation: page for 100 manual labels, then the agreement
+python $P/labels.py page --decided set_a.jsonl --open items.jsonl --judge decisions.jsonl --out label_page.html --key label_key.jsonl
+python $P/labels.py agreement --labels labels.jsonl --key label_key.jsonl --judge decisions.jsonl --out agreement.json
 ```
 
 `ops/smoke/wp4_metrics.sh` runs all of it on the GPU machine, including the isolated planning test.
@@ -29,9 +30,9 @@ Every metric is a sum of numerators divided by a sum of denominators over the ru
 | Task success | solved runs / runs | verifier |
 | Reliability | tasks solved in all K runs / tasks (only for K ≥ 2) | verifier |
 | Tool calls, tokens | sum / runs | record |
-| Plan quality | plans that would solve the task / runs, or plans in the planning test (§5) | rules, judge |
+| Plan quality | plans that would solve the task / runs, or plans in the planning test (§6) | rules, judge |
 | Plan adherence | calls that execute the due step of the valid plan / calls the agent chose | rules, judge |
-| Revision quality | revisions that lead to the goal and keep the unaffected steps / revisions that answer a real deviation | rules, judge |
+| Revision quality | revisions that lead to the goal and keep the unaffected steps / reported real deviations that require a revision (one per report) | rules, judge |
 | Checked steps | executed calls with a check / executed calls | WP3 |
 | Detection rate | deviations reported in time / deviations reached; also for injected and self-caused ones | WP3 |
 | Detection delay | calls between the first possible and the actual report / reported deviations | WP3 |
@@ -39,7 +40,7 @@ Every metric is a sum of numerators divided by a sum of denominators over the ru
 | Revision success | solved runs / runs with a detected deviation | WP3 |
 | Over-correction | failed runs with an unnecessary revision / runs of unmanipulated twins | WP3 |
 
-- Also reported: format validity, late reports, injected deviations never reached, runs with a false alarm, whether the plan was revised before acting on a detection, and the accuracy of the named kind (diagnostic only, never scored).
+- Also reported: format validity, late reports, injected deviations never reached, runs with a false alarm, how often a necessary revision is missing or written in a wrong form, how often a run ends right after a report although steps are open, and the accuracy of the named kind (diagnostic only, never scored).
 - **Unreached deviations** are left out of the detection rate and reported separately. This differs on purpose from the reward (`docs/check-scoring.md` §4), where giving up early must not pay.
 - **Groups:** domain, with and without a deviation, task family, kind of deviation, trained and held-out recipes. For a kind or recipe, the deviation metrics only count deviations of that kind.
 - **Failure causes:** each failed run is assigned to the first point at which the behaviour broke down (no plan, wrong plan, missed deviation, failed revision, unnecessary revision, plan left, cut off, wrong answer, other). A second number counts the runs that contain this breakdown at all.
@@ -47,14 +48,24 @@ Every metric is a sum of numerators divided by a sum of denominators over the ru
 
 ## 3. Rules for plans, revisions and adherence
 
-A rule answers `yes`, `no` or `unclear`. It is only allowed to decide what the reference solution settles. Everything else goes to the judge, and without a judge the report shows it as "open".
+**Principle:** a rule only decides a case if the reference solution or the text of the plan proves the verdict. Each case is therefore **confirmed**, **refuted** or **undecided**. Undecided cases go to the judge; without a judge the report shows them as undecided and never guesses. The rules are deterministic: the same run always gets the same verdict.
 
-- **Plan, yes:** each necessary call of a reference solution has its own step (a "for each" step covers many), no change comes before a read it depends on, and no other change is planned. Necessary are all changes and all distinct reads of a required tool, except re-reads that only confirm a change.
-- **Plan, no:** there is no plan, it was written after the first call, or a required tool is not planned at all.
-- **What a plan can know:** it is written before the first result. A manipulated task is therefore compared with the path of its unmanipulated twin. If the ticket holds a condition, a plan for either branch is accepted.
-- **Values:** a placeholder ("id from step 1") fits every value. A stated value that differs is never `yes`.
-- **Revision:** the same rules for the steps from `from` on, compared with what the reference solution still has to do from that state. Reads that already delivered their result need no step. If the deviation was the agent's own error, the reference does not know how to undo it, so the rules never say `no`.
-- **Adherence:** the call is compared with the step that is due in the currently valid plan. A call that the harness altered counts as the agent intended it. A call without a plan, beyond the plan or with another tool is `no`; another value, or a step in free words, is `unclear`.
+| Measure | Confirmed if all of these hold | Refuted if one of these holds |
+|---|---|---|
+| Plan quality | every necessary call of a reference solution has its own step with fitting values; every change comes after the reads it depends on; no further change is planned | there is no plan; it was written after the first call; a required tool appears nowhere in a plan that is fully readable |
+| Revision quality | the same three conditions, for the calls still necessary from the current state | a necessary revision is missing; a tool that is still required and was not used yet appears nowhere in it |
+| Plan adherence | the call has the tool of the due step, and all values stated there | there is no valid plan; all its steps are done; the due step names another tool |
+
+- **Necessary** are all changes and all distinct reads of a required tool, except re-reads that only confirm a change.
+- **Undecided** is everything between the two columns, e.g. another order, another value, an additional change, a step in free words, or a second call that one step announces.
+- **What a plan can know:** it is written before the first result. A manipulated task is therefore compared with the path of its unmanipulated twin. As long as the result that decides a condition of the ticket is still to come, a plan or revision for either case is accepted, but one that prepares for neither is not.
+- **Values:** a placeholder ("id from step 1") fits every value. A stated value that differs is never confirmed.
+- **State of a revision:** reads that already delivered their result need no step.
+- **Missing revision:** a reported deviation requires a revision, and a missing one is refuted, also if the run is solved. This includes a pure retry after a temporary error, because the format asks for a revision there as well (`docs/agent-format.md`). It does not count if nothing was left to do and the agent went straight to its answer, or if the open steps of the old plan already cover everything that is left, e.g. after the final rejection of one of two orders. The exception looks only at the state and the plan, never at the outcome of the run.
+- **Wrong form:** a revision the parser rejects (no plan before it, tool-call syntax) is still assessed by its content. The report counts the form separately.
+- **Own errors:** if the deviation was an error of the agent, the reference does not know how to undo it. The rules then refute only a missing revision.
+- **Altered calls:** a call that the harness altered counts as the agent intended it.
+- **Sanity check:** the reference agent follows every rule by construction. On the 288 dev tasks no revision and no call of it is refuted, and one plan is (it repeats a search because the harness skipped a step).
 
 ## 4. LM judge
 
@@ -63,16 +74,32 @@ A rule answers `yes`, `no` or `unclear`. It is only allowed to decide what the r
 - **Blind:** the judge sees request, domain rules with tools, reference solution and the part of the run in question. It sees neither the model, nor the condition, nor whether the task was solved.
 - **Reproducible:** temperature 0, one answer per question. Answers are stored with reason, model and a hash of the instructions. Changed instructions need a new file.
 - **Model (O7):** any open model that is neither the teacher nor compared. Default of the smoke script: gpt-oss-120b (provisional until its agreement is known).
-- **Validation:** `labels.py` draws 120 questions, evenly over the four types, and writes an offline page that shows exactly what the judge sees. `agreement` reports the share of equal answers with a 95% interval, Cohen's kappa and the direction of the errors, overall and per type. **No number that used the judge is a thesis result before this is done.** The labelled questions must come from dev.
 
-## 5. Isolated planning test
+## 5. Validation of rules and judge
+
+Neither the rules nor the judge are trusted without a check. Marius labels 100 cases from dev, and both are compared with his labels.
+
+| Set | Cases | Compared | Question |
+|---|---|---|---|
+| A | 50 decided by the rules: plan quality, revision quality, adherence | manual labels with rules and judge; judge with rules | Do the criteria of §3 match a human reading? |
+| B | 50 undecided: the same three measures and self-caused deviations | manual labels with the judge | Is the judge right where it is needed? |
+
+- **Selection:** the same number per measure, model and verdict as far as cases exist (set A: verdict of the rules, set B: of the judge), and different tasks first. A random sample would hold almost only confirmed calls, so errors in rare verdicts would stay unseen. The agreement therefore describes this balanced sample and is no estimate for all cases.
+- **Left out of set A:** cases that need no judgement, i.e. no plan, plan after the first call, calls beyond the plan, no revision.
+- **Self-caused deviations** are in set B because the judge decides them alone.
+- **Blind:** the page mixes both sets and shows what the judge sees. Set, model and verdicts are only in `label_key.jsonl`; do not open it, the report or `decisions.jsonl` before the labelling.
+- **Result:** share of equal answers with a 95% interval (Wilson), Cohen's kappa and the direction of the errors, per set and measure. "Not sure" is counted but does not enter the agreement. With 50 cases the interval is wide: 45 of 50 equal answers give 79% to 96%. The values per measure (about 12 to 17 cases) only show where errors concentrate.
+- **Target:** at least 90% agreement per set (proposed, not confirmed by Marius yet). It is fixed before the labelling. If it is missed, the criterion or question that causes the errors is corrected, and the check is repeated with new cases.
+- **No number that used the judge is a thesis result before this is done.**
+
+## 6. Isolated planning test
 
 `plan_test.py` asks for the plan alone. System prompt, tools and decoding are those of a normal run; one neutral line is added to the request. Twins share their ticket, so each ticket is asked once.
 
 The first plan of a normal run is also written before any result, so its quality is reported too. The two differ in what they show: the plan of a run is missing when a model acts without writing one, while the planning test shows whether it can plan when asked. The planning test is the measure defined in the Methodology.
 
-## 6. Limits
+## 7. Limits
 
-- The rules know one reference solution per branch. How many plans stay open depends on the model, so compare plan or revision quality between models only with the judge's answers.
-- The first cause of a failure can be undecided while a plan or revision is open; the report counts these runs.
+- The rules know one reference solution per branch. How many plans stay undecided depends on the model, so compare plan or revision quality between models only with the judge's answers.
+- The first cause of a failure can be undecided while a plan or revision is undecided; the report counts these runs.
 - Domains without deviation labels (public benchmarks) get outcome metrics only until WP7 connects them.

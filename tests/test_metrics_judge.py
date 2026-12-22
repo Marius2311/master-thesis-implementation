@@ -1,11 +1,12 @@
-"""LM judge and its validation against manual labels (evaluation/metrics/judge.py, labels.py; docs/metrics.md §4)."""
+"""LM judge and its validation against manual labels (evaluation/metrics/judge.py, labels.py; docs/metrics.md §4, §5)."""
 import json
+from collections import Counter
 
 import pytest
 
 from evaluation.metrics.items import QUESTIONS
 from evaluation.metrics.judge import messages_for, parse_verdict, run
-from evaluation.metrics.labels import TYPES, agreement, kappa, page, sample
+from evaluation.metrics.labels import agreement, in_page_order, kappa, page, sample_decided, sample_open, to_markdown
 from evaluation.metrics.report import load_decisions
 
 
@@ -44,13 +45,33 @@ def test_a_second_start_asks_only_what_is_open(tmp_path):
             run(_items(3), ask, model, out, policy, 1, settings)
 
 
-def test_the_sample_is_balanced_and_reproducible():
-    items = _items(200) + _items(50, "revision") + _items(5, "step") + _items(40, "self_caused")
-    chosen = sample(items + items[:10], 120)
-    count = {t: sum(i["type"] == t for i in chosen) for t in TYPES}
-    assert count["step"] == 5 and sum(count.values()) == 120 and len({i["id"] for i in chosen}) == 120
-    assert max(count["plan"], count["revision"], count["self_caused"]) - 38 <= 1
-    assert chosen == sample(items[::-1], 120)
+def _cases(kind, **count):
+    """yes_a=5: five cases with the verdict yes from run a"""
+    return [{**i, "id": f"{kind}-{name}-{i['id']}", "rule": name[:-2].strip("_"), "run": name[-1], "cluster": f"c{n % 7}"}
+            for name, c in count.items() for n, i in enumerate(_items(c, kind))]
+
+
+def test_set_a_is_balanced_over_measure_model_and_verdict():
+    items = _cases("plan", yes_a=200, yes_b=100, no_a=3, no_b=40) + _cases("step", yes_a=900, no_b=30) + _cases("revision", yes_a=4)
+    chosen = sample_decided(items + items[:10], 50)
+    count = Counter((i["type"], i["rule"], i["run"]) for i in chosen)
+    assert len({i["id"] for i in chosen}) == 50 and sum(c for (t, *_), c in count.items() if t == "revision") == 4
+    assert count["plan", "no", "a"] == 3 and count["plan", "no", "b"] in (6, 7) and count["step", "no", "b"] in (11, 12)
+    assert max(Counter(i["cluster"] for i in chosen if i["type"] == "plan" and i["run"] == "b").values()) <= 3
+    assert chosen == sample_decided(items[::-1], 50)
+
+
+def test_set_b_is_balanced_over_the_answers_of_the_judge():
+    items = [{**i, "rule": "", "run": "a", "cluster": i["id"]} for i in _items(60)]
+    judge = {i["id"]: "no" if n < 10 else "yes" for n, i in enumerate(items[:50])}      # ten questions without an answer
+    chosen = sample_open(items, judge, 16)
+    assert Counter(judge[i["id"]] for i in chosen) == {"yes": 8, "no": 8}
+
+
+def test_the_page_tells_neither_set_nor_model_nor_verdict():
+    items = in_page_order(_cases("plan", yes_a=3, no_b=3))
+    html = page([{**i, "id": f"x{n}", "run": "secret-model", "rule": "secret-rule"} for n, i in enumerate(items)])
+    assert "secret" not in html
 
 
 def test_the_page_cannot_be_broken_by_model_text():
@@ -58,12 +79,22 @@ def test_the_page_cannot_be_broken_by_model_text():
     assert "<script>alert(1)" not in html and html.count("</script>") == 2
 
 
-def test_agreement_and_kappa():
-    labels = [{"id": f"i{n}", "type": "plan", "label": v} for n, v in enumerate(["yes"] * 5 + ["no"] * 5 + ["unsure"])]
-    judge = [{"id": f"i{n}", "verdict": v} for n, v in enumerate(["yes"] * 4 + ["no"] * 5 + ["yes"])]
-    out = agreement(labels, judge + [{"id": "x", "verdict": None}])
-    assert out["not_sure"] == 1 and out["without_judge_answer"] == 0 and "step" not in out
-    assert out["all"]["agreement"] == 0.8 and out["all"]["kappa"] == pytest.approx(0.6)
-    assert (out["plan"]["judge_too_lenient"], out["plan"]["judge_too_strict"]) == (1, 1)
-    assert out["all"]["ci95"] == pytest.approx([0.490, 0.943], abs=0.001)
+def test_agreement_per_set_measure_and_direction():
+    rules = ["yes"] * 5 + ["no"] * 5
+    key = [{"set": "A", "id": f"a{n}", "type": "plan", "rule": r} for n, r in enumerate(rules)] + \
+          [{"set": "B", "id": f"b{n}", "type": "step", "rule": ""} for n in range(4)]
+    labels = [{"id": f"a{n}", "label": v} for n, v in enumerate(["yes"] * 4 + ["no"] * 6)] + \
+             [{"id": "b0", "label": "yes"}, {"id": "b1", "label": "unsure"}, {"id": "b2", "label": "yes"}]
+    judge = {**{f"a{n}": r for n, r in enumerate(rules)}, "b0": "no", "b1": "yes"}
+    out = agreement(labels, key, judge)
+    a, b = out["A"], out["B"]
+    assert (a["labelled"], b["labelled"], b["not_sure"], b["without_judge_answer"]) == (10, 3, 1, 2)
+    assert a["rules"]["plan"]["agreement"] == 0.9 and a["rules"]["plan"]["kappa"] == pytest.approx(0.8)
+    assert (a["rules"]["all"]["too_lenient"], a["rules"]["all"]["too_strict"]) == (1, 0)
+    assert a["judge_against_rules"]["all"]["agreement"] == 1 and "rules" not in b
+    assert b["judge"]["step"]["n"] == 1 and b["judge"]["step"]["too_strict"] == 1
+    assert a["rules"]["all"]["ci95"] == pytest.approx([0.596, 0.982], abs=0.001)
+    assert "Target: at least 90%" in to_markdown(out, 0.9)
     assert kappa([("yes", "yes")] * 3) is None
+    with pytest.raises(SystemExit, match="key file"):
+        agreement([{"id": "zz", "label": "yes"}], key, judge)

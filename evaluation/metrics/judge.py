@@ -118,7 +118,7 @@ def run(items: list[dict], ask: Callable[[list[dict]], str], model: str, out: Pa
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="LM judge for the open cases of a report")
-    ap.add_argument("--items", required=True, type=Path)
+    ap.add_argument("--items", required=True, nargs="+", type=Path)
     ap.add_argument("--model", required=True)
     ap.add_argument("--api-base", default="http://localhost:8000/v1")
     ap.add_argument("--api-key", default="token-local")
@@ -126,7 +126,7 @@ def main() -> None:
     ap.add_argument("--reasoning-effort", default=None, help="for models that know it, e.g. gpt-oss: low, medium, high")
     ap.add_argument("--concurrency", type=int, default=8)
     args = ap.parse_args()
-    items = [json.loads(line) for line in args.items.open(encoding="utf-8")]
+    items = list({i["id"]: i for p in args.items for i in map(json.loads, p.open(encoding="utf-8"))}.values())
     count = run(items, http_ask(args.model, args.api_base, args.api_key, reasoning_effort=args.reasoning_effort), args.model,
                 args.out, POLICY.read_text(encoding="utf-8"), args.concurrency, args.reasoning_effort or "")
     print(json.dumps(count))

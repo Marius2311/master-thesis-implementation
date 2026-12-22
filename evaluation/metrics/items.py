@@ -58,7 +58,10 @@ class Item:
     id: str
     type: str
     text: str
-    task_id: str = ""       # for the person who looks an item up; the judge does not see it
+    # for sampling and for looking an item up; neither the judge nor the person who labels sees them
+    task_id: str = ""
+    cluster: str = ""
+    rule: str = ""          # verdict of the rules, "" if they leave the case open
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -131,10 +134,13 @@ def revision_item(messages: list[dict], tr: Trace, rev: PlanVersion, dev: dict, 
 def step_item(messages: list[dict], tr: Trace, calls: list[tuple[int, str, dict]], j: int) -> Item:
     act = tr.actions[j]
     plan = _valid_plan(tr, act.turn)
-    due = next((s for s in plan if s.number == act.step), None)
+    # parallel calls may execute their steps in any order (plans.adherence)
+    numbers = {a.step for a in tr.actions if a.turn == act.turn}
+    due = [s for s in plan if s.number in numbers]
     return _item("step", ("Request", _request(messages)), ("Plan", _steps(plan)),
                  ("Calls so far and their results", _log(tr, act.turn)),
-                 ("Step that is due", _steps([due]) if due else "(none)"), ("Call to assess", _call(*calls[j][1:])))
+                 ("Step that is due" if len(due) < 2 else "Steps that are due, in any order", _steps(due) if due else "(none)"),
+                 ("Call to assess", _call(*calls[j][1:])))
 
 
 def self_caused_item(messages: list[dict], tr: Trace, calls: list[tuple[int, str, dict]], dev: dict, key: dict) -> Item:

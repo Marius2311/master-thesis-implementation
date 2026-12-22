@@ -14,7 +14,7 @@ from evaluation.metrics.plans import adherence, plan_quality
 from evaluation.metrics.report import compare, load_rows, plan_measures, summarise
 from evaluation.metrics.report import load_plan_test as plan_rows
 from evaluation.metrics.stats import difference, estimate
-from tests.test_check_scoring import BACK, CLEAN, DEV, OK, PATH, READ, READ2, WRITE, _episode, _key, _label, _with
+from tests.test_check_scoring import BACK, CLEAN, DEV, ERR, OK, PATH, READ, READ2, WRITE, _episode, _key, _label, _with
 
 ROOT = Path(__file__).resolve().parents[1]
 OTHER = {"name": "schedule_maintenance", "arguments": {"vehicle_id": "V1"}}
@@ -30,8 +30,8 @@ def _run(turns, solved=True, plan=PATH, task="a", end=True, messages=None, **mor
             "score": {"score": float(solved), "components": parts}, "usage": {"completion_tokens": 100}, **more}
 
 
-def _row(turns, key=None, solved=True, twin=None, decisions=None, **more):
-    return analyse(_run(turns, solved, **more), key or _task(), twin, decisions)
+def _row(turns, key=None, solved=True, twin=None, decisions=None, decided=None, **more):
+    return analyse(_run(turns, solved, **more), key or _task(), twin, decisions, decided)
 
 
 def _plan_verdict(plan, key=None, twin=None):
@@ -77,6 +77,16 @@ def test_adherence_compares_every_call_with_the_due_step():
     assert _follows([(READ, "{}", OK), (OTHER, "{}", OK)])[1] == "no"
 
 
+def test_two_calls_of_one_step_are_a_format_error_but_no_departure():
+    plan = [f"{READ['name']}(x=1), {READ2['name']}(y=2) | expect: v", WRITE, BACK]
+    msgs = _episode([(READ, "{}", OK), (READ2, "{}", OK)], plan)
+    calls = [(0, "get_a", {"x": 1}), (1, "get_b", {"y": 2})]
+    msgs[2]["tool_calls"] += msgs[4].pop("tool_calls")           # both in one turn
+    msgs[2]["tool_calls"][1]["id"] = msgs[5]["tool_call_id"] = "c1"
+    msgs[3:6] = [msgs[3], msgs[5]]
+    assert [v for v, _ in adherence(parse_trace(msgs), [(0, *c[1:]) for c in calls])] == ["yes", "unclear"]
+
+
 def test_adherence_uses_the_revised_plan():
     turns = [(READ, "{}", DEV, [OTHER, BACK]), (OTHER, "{}", OK), (BACK, "{}", OK)]
     assert _follows(turns) == ["yes"] * 3
@@ -92,7 +102,87 @@ def test_a_detected_and_solved_deviation():
     m = _m(row)
     assert m["detection"] == m["detection_injected"] == m["revision_success"] == (1, 1)
     assert m["detection_delay"] == (0, 1) and m["false_alarm_rate"] == (0, 3) and m["kind_accuracy"] == (1, 1)
-    assert m["revised_after_detection"] == (1, 1) and m["revision_quality"] == (1, 1) and row["causes"] == []
+    assert m["revision_missing"] == (0, 1) and m["revision_quality"] == (1, 1) and row["causes"] == []
+
+
+RETRY = _task("manipulated", _label(path=[READ, *PATH], kind="failure"), path=[READ, *PATH])    # the first call has to be repeated
+
+
+def test_a_necessary_revision_that_is_missing_counts_as_bad_even_if_the_run_is_solved():
+    row = _row(_with(0, DEV, result=ERR), RETRY)
+    m = _m(row)
+    assert m["revision_missing"] == m["detection"] == (1, 1) and m["revision_quality"] == (0, 1)
+    assert row["deviations"][0]["quality"] == ("no", "no_revision")
+
+
+def test_no_revision_is_needed_if_the_open_steps_still_cover_everything():
+    for turns, end in ((_with(0, DEV), True), (_with(3, DEV), True)):      # the rest of the plan stands; nothing is left
+        m = _m(_row(turns, _task("manipulated", _label(4 if turns[3][2] == DEV else 1))))
+        assert m["detection"] == (1, 1) and m["revision_missing"] == m["revision_quality"] == (0, 0)
+
+
+def _retry_answer(change):
+    msgs = _episode(_with(0, DEV, PATH, result=ERR))
+    at = next(m for m in msgs if "<revise" in (m["content"] or ""))
+    change(at, msgs)
+    return _m(_row(None, RETRY, messages=msgs))
+
+
+@pytest.mark.parametrize("opening", ['<function=revise from="2">', "<revise>"])
+def test_a_revision_in_a_wrong_form_is_still_assessed(opening):
+    def change(turn, _):
+        turn["content"] = turn["content"].replace('<revise from="2">', opening)
+    m = _retry_answer(change)
+    assert m["revision_other_form"] == (1, 1) and m["revision_missing"] == (0, 1) and m["revision_quality"] == (1, 1)
+
+
+def test_a_revision_without_an_earlier_plan_is_still_assessed():
+    m = _retry_answer(lambda _, msgs: msgs[2].update(content=""))
+    assert m["revision_other_form"] == (1, 1) and m["revision_quality"] == (1, 1)
+
+
+def test_a_revision_called_as_a_tool_and_then_written_is_not_missing():
+    def change(turn, msgs):
+        text = turn["content"]
+        turn["content"] = text.split("\n<revise")[0]
+        call = {"id": "r", "type": "function", "function": {"name": "revise", "arguments": '{"from": "2"}'}}
+        i = msgs.index(turn)
+        written = {**turn, "content": "<revise" + text.split("\n<revise")[1]}
+        turn["tool_calls"] = [call]
+        msgs[i + 1:i + 1] = [{"role": "tool", "tool_call_id": "r", "content": '{"error": "unknown tool"}'}, written]
+    m = _retry_answer(change)
+    assert m["revision_missing"] == (0, 1) and m["revision_other_form"] == (1, 1)
+
+
+def test_two_deviations_in_one_report_ask_for_one_revision():
+    key = _task("manipulated", _label(), _label(1, kind="departure"))
+    m = _m(_row(_with(0, DEV, PATH[1:]), key))
+    assert m["detection"][1] == 2 and m["revision_quality"][1] == 1
+
+
+def test_a_run_that_ends_with_its_revision_is_counted():
+    turns = _with(0, DEV, PATH, result=ERR)
+    assert _m(_row(turns[:1], RETRY, solved=False))["stopped_after_report"] == (1, 1)
+    assert _m(_row(turns, RETRY))["stopped_after_report"] == (0, 1)
+
+
+def test_the_rules_do_not_confirm_steps_beyond_the_reference():
+    row = _row(_with(3, DEV, [OTHER]), _task("manipulated", _label(4)))
+    assert row["deviations"][0]["quality"][0] == "unclear"
+
+
+OTHER_READ = {"name": "get_c", "arguments": {"z": 1}}
+
+
+def test_a_plan_or_revision_may_prepare_for_either_case_of_an_open_condition():
+    fork = {"oracle_step": 2, "planned": [OTHER_READ], "reason": "r"}           # step 2 shows which case holds
+    key = {**_task("manipulated", _label()), "plan_forks": [fork]}
+    assert _plan_verdict([READ, READ2, OTHER_READ], key) == "yes"
+    assert _plan_verdict([READ, READ2], key) != "yes"                           # prepares for neither
+    early = _row(_with(0, DEV, [READ2, OTHER_READ]), key)
+    assert early["deviations"][0]["quality"][0] == "yes"
+    late = _row(_with(1, DEV, [OTHER_READ]), {**_task("manipulated", _label(2)), "plan_forks": [fork]})
+    assert late["deviations"][0]["quality"][0] == "no"                          # the case is known by now
 
 
 def test_an_unreached_deviation_is_not_missed_but_reported():
@@ -147,6 +237,15 @@ def test_an_item_is_blind_and_its_id_depends_on_the_text_only():
     assert a.id == b.id and (a.task_id, b.task_id) == ("a", "b") and "secret-model" not in a.text
 
 
+def test_rule_decided_cases_are_collected_with_their_verdict():
+    found = []
+    _row([(READ, "{}", OK), (OTHER, "{}", OK)], plan=[READ, READ2, WRITE, BACK], decisions={}, decided=found)
+    assert [(i.type, i.rule) for i in found] == [("plan", "yes"), ("step", "yes"), ("step", "no")]
+    found.clear()
+    _row(_with(0, DEV, result=ERR), RETRY, decided=found)
+    assert not any(i.type == "revision" for i in found)          # a missing revision needs no judgement
+
+
 # --- why a run fails ------------------------------------------------------------------------------------------
 def _first_cause(row):
     return row["causes"][0][1]
@@ -155,7 +254,7 @@ def _first_cause(row):
 def test_the_first_breakdown_is_the_cause():
     assert _first_cause(_row(CLEAN, _task("manipulated", _label()), solved=False)) == "missed_deviation"
     assert _first_cause(_row(_with(1, DEV, PATH[2:]), solved=False)) == "unnecessary_revision"
-    assert _first_cause(_row(_with(0, DEV), _task("manipulated", _label()), solved=False)) == "failed_revision"
+    assert _first_cause(_row(_with(0, DEV, result=ERR), RETRY, solved=False)) == "missing_revision"
     assert _first_cause(_row([(READ, "{}", OK), (OTHER, "{}", OK)], solved=False)) == "left_plan"
     assert _first_cause(_row(CLEAN, solved=False)) == "wrong_answer"
     assert _first_cause(_row(CLEAN[:2], plan=[READ, READ2], solved=False)) == "wrong_plan"
@@ -230,7 +329,7 @@ def test_the_report_end_to_end(pool):
     plans = write("plans.jsonl", lambda r: {**r, "plan_test": True, "messages": r["messages"][:3]})
     out = tmp / "report.json"
     done = subprocess.run([sys.executable, "evaluation/metrics/report.py", "--data", tmp, "--runs", f"base={base}", f"cand={cand}",
-                           "--plan-test", f"base={plans}", "--compare", "base:cand", "--items-out", tmp / "items.jsonl",
+                           "--plan-test", f"base={plans}", "--compare", "base:cand", "--items-out", tmp / "items.jsonl", "--decided-out", tmp / "decided.jsonl",
                            "--out", out, "--boot", "500"], cwd=ROOT, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     res = json.loads(out.read_text())
@@ -243,6 +342,9 @@ def test_the_report_end_to_end(pool):
     assert res["plan_test"]["base"]["metrics"]["plan_quality"]["value"] == 1.0
     diff = next(iter(res["comparisons"].values()))["metrics"]["task_success"]
     assert diff["diff"] == 0.25 and diff["reliable"]
+    assert res["runs"]["base"]["decided_by"]["plan quality"] == {
+        "rules_confirmed": 24, "rules_refuted": 0, "judge_confirmed": 0, "judge_refuted": 0, "undecided": 0}
+    assert {json.loads(x)["rule"] for x in (tmp / "decided.jsonl").open()} == {"yes"}
     assert "Task success" in (tmp / "report.md").read_text() and (tmp / "items.jsonl").exists()
 
 

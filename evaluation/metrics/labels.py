@@ -1,20 +1,25 @@
 """
 evaluation/metrics/labels.py
 ============================
-Validation of the LM judge against manual labels (WP4; Methodology §3.6: at least 100 items, agreement reported;
-specification: docs/metrics.md §4).
+Validation of the rules and of the LM judge against 100 manual labels (WP4; Methodology §3.6; docs/metrics.md §5).
 
-1. Draw a sample of the open questions and write a page for labelling. The page works offline in any browser, keeps the
-   answers in it and exports them as labels.jsonl. It shows exactly what the judge sees, and never the judge's answer:
+  Set A   50 cases the rules decided   manual label against rules and judge   are the rules right?
+  Set B   50 undecided cases           manual label against the judge         is the judge right where it is needed?
 
-       python evaluation/metrics/labels.py sample --items items.jsonl --n 120 --out label_page.html
+    P=evaluation/metrics
+    python $P/report.py ... --items-out items.jsonl --decided-out decided.jsonl
+    python $P/labels.py decided   --items decided.jsonl --out set_a.jsonl
+    python $P/judge.py  --items items.jsonl set_a.jsonl ... --out decisions.jsonl
+    python $P/labels.py page      --decided set_a.jsonl --open items.jsonl --judge decisions.jsonl --out label_page.html --key label_key.jsonl
+    python $P/labels.py agreement --labels labels.jsonl --key label_key.jsonl --judge decisions.jsonl --out agreement.json
 
-2. Compare the exported labels with the judge:
+The page works offline in any browser, keeps the answers in it and exports them as labels.jsonl. It shows exactly what
+the judge sees. Both sets are mixed, and nothing on the page tells the set, the model, the rule or the judge.
 
-       python evaluation/metrics/labels.py agreement --labels labels.jsonl --judge decisions.jsonl --out agreement.json
-
-The sample takes the same number of every question type, as far as there are enough, because the judge can be good at
-one type and bad at another. "Not sure" answers are counted but do not enter the agreement.
+Both samples are balanced: the same number for every measure, model and verdict (set A: rule, set B: judge), as far as
+there are enough cases, and different tasks before a second case of one task. A random sample would hold almost only
+confirmed calls, and an error in the rare verdicts would stay unseen. The price: an agreement describes this balanced
+sample and is no estimate for all cases. "Not sure" answers are counted but do not enter the agreement.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ import json
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import Callable
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -40,18 +46,40 @@ def _order(seed: int, item_id: str) -> str:
     return hashlib.sha256(f"{seed}:{item_id}".encode()).hexdigest()
 
 
-def sample(items: list[dict], n: int, seed: int = 42) -> list[dict]:
-    """n different questions, spread evenly over the types; small types give their share to the others."""
-    pools = defaultdict(list)
+def balanced(items: list[dict], n: int, cell: Callable[[dict], tuple], seed: int = 42) -> list[dict]:
+    """n different cases. First the measures take turns, then the cells (model, verdict) within a measure."""
+    pools: dict = defaultdict(lambda: defaultdict(list))
     for i in sorted({i["id"]: i for i in items}.values(), key=lambda i: _order(seed, i["id"])):
-        pools[i["type"]].append(i)
-    chosen = []
+        pools[i["type"]][cell(i)].append(i)
+    chosen, used = [], Counter()
     while len(chosen) < n and any(pools.values()):
         for t in TYPES:
-            if pools[t] and len(chosen) < n:
-                chosen.append(pools[t].pop(0))
-    # one type after the other: the person keeps one question in mind
-    return sorted(chosen, key=lambda i: (TYPES.index(i["type"]), _order(seed, i["id"])))
+            if not pools[t] or len(chosen) == n:
+                continue
+            c = min(pools[t], key=lambda c: (used[t, c], c))
+            pick = min(pools[t][c], key=lambda i: used[t, "task", i["cluster"]])
+            pools[t][c].remove(pick)
+            used[t, c] += 1
+            used[t, "task", pick["cluster"]] += 1
+            chosen.append(pick)
+            if not pools[t][c]:
+                del pools[t][c]
+    return chosen
+
+
+def sample_decided(items: list[dict], n: int = 50, seed: int = 42) -> list[dict]:
+    """Set A. The judge's verdict plays no role, because it does not exist yet."""
+    return balanced([i for i in items if i["rule"]], n, lambda i: (i["run"], i["rule"]), seed)
+
+
+def sample_open(items: list[dict], judge: dict[str, str], n: int = 50, seed: int = 42) -> list[dict]:
+    """Set B, only questions the judge has answered."""
+    return balanced([i for i in items if i["id"] in judge], n, lambda i: (i["run"], judge[i["id"]]), seed)
+
+
+def in_page_order(items: list[dict], seed: int = 42) -> list[dict]:
+    # one question after the other, so that the person keeps one in mind; the sets are mixed within it
+    return sorted(items, key=lambda i: (TYPES.index(i["type"]), _order(seed + 1, i["id"])))
 
 
 PAGE = """<!DOCTYPE html>
@@ -127,51 +155,100 @@ def _wilson(hits: int, n: int, z: float = 1.96) -> list[float]:
     return [float(max(0, mid - half)), float(min(1, mid + half))]
 
 
-def agreement(labels: list[dict], decisions: list[dict]) -> dict:
-    """Agreement, kappa and the direction of the errors: overall and per question type."""
-    judge = {d["id"]: d["verdict"] for d in decisions if d.get("verdict") in ("yes", "no")}
-    manual = {x["id"]: x for x in labels}                      # a repeated label replaces the earlier one
-    out = {"labelled": len(manual), "not_sure": sum(x["label"] == "unsure" for x in manual.values()),
-           "without_judge_answer": sum(x["label"] != "unsure" and x["id"] not in judge for x in manual.values())}
+def compare(pairs: list[tuple[str, str, str]]) -> dict:
+    """(measure, manual label, other verdict) -> agreement and direction of the errors, in total and per measure."""
+    out = {}
     for t in ("all", *TYPES):
-        pairs = [(x["label"], judge[x["id"]]) for x in manual.values()
-                 if t in ("all", x["type"]) and x["label"] in ("yes", "no") and x["id"] in judge]
-        if not pairs:
-            continue
-        hits, k = sum(a == b for a, b in pairs), kappa(pairs)
-        out[t] = {"n": len(pairs), "agreement": hits / len(pairs), "ci95": _wilson(hits, len(pairs)), "kappa": k,
-                  "judge_too_lenient": sum(p == ("no", "yes") for p in pairs),
-                  "judge_too_strict": sum(p == ("yes", "no") for p in pairs)}
+        some = [(a, b) for m, a, b in pairs if t in ("all", m)]
+        if some:
+            hits = sum(a == b for a, b in some)
+            out[t] = {"n": len(some), "agree": hits, "agreement": hits / len(some), "ci95": _wilson(hits, len(some)),
+                      "kappa": kappa(some), "too_lenient": some.count(("no", "yes")), "too_strict": some.count(("yes", "no"))}
     return out
+
+
+def agreement(labels: list[dict], key: list[dict], judge: dict[str, str]) -> dict:
+    """Set A: manual against rules, manual against judge, judge against rules. Set B: manual against judge."""
+    manual = {x["id"]: x["label"] for x in labels}             # a repeated label replaces the earlier one
+    if unknown := set(manual) - {k["id"] for k in key}:
+        raise SystemExit(f"{len(unknown)} labels do not belong to this key file")
+    out = {}
+    for name in ("A", "B"):
+        cases = [k for k in key if k["set"] == name]
+        done = [(k, manual[k["id"]]) for k in cases if manual.get(k["id"]) in ("yes", "no")]
+        out[name] = {"cases": len(cases), "labelled": sum(k["id"] in manual for k in cases),
+                     "not_sure": sum(manual.get(k["id"]) == "unsure" for k in cases),
+                     "without_judge_answer": sum(k["id"] not in judge for k in cases),
+                     "judge": compare([(k["type"], m, judge[k["id"]]) for k, m in done if k["id"] in judge])}
+        if name == "A":
+            out[name]["rules"] = compare([(k["type"], m, k["rule"]) for k, m in done])
+            # "manual" is the rule here: too_lenient = the judge says yes where the rules say no
+            out[name]["judge_against_rules"] = compare([(k["type"], k["rule"], judge[k["id"]]) for k in cases if k["id"] in judge])
+    return out
+
+
+def to_markdown(res: dict, target: float) -> str:
+    head = ["Compared", "Measure", "Cases", "Agreement", "95% interval", "Kappa", "Yes instead of no", "No instead of yes"]
+    lines = ["# Validation of the rules and the judge", "",
+             f"Target: at least {target:.0%} agreement with the manual labels.", "",
+             "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for name, what, label in (("A", "rules", "Set A: rules against manual labels"), ("A", "judge", "Set A: judge against manual labels"),
+                              ("A", "judge_against_rules", "Set A: judge against rules"), ("B", "judge", "Set B: judge against manual labels")):
+        for m, c in res[name][what].items():
+            lines.append(f"| {label} | {m.replace('_', '-')} | {c['n']} | {c['agreement']:.0%} | {c['ci95'][0]:.0%} to {c['ci95'][1]:.0%} | "
+                         f"{'–' if c['kappa'] is None else format(c['kappa'], '.2f')} | {c['too_lenient']} | {c['too_strict']} |")
+    lines += ["", *(f"Set {n}: {r['labelled']} of {r['cases']} labelled, {r['not_sure']} not sure, {r['without_judge_answer']} "
+                    "without an answer of the judge." for n, r in res.items())]
+    return "\n".join(lines) + "\n"
 
 
 def _load(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.open(encoding="utf-8") if line.strip()]
 
 
+def _write(path: Path, rows: list[dict]) -> None:
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Validate the LM judge against manual labels")
+    ap = argparse.ArgumentParser(description="Validate the rules and the LM judge against manual labels")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("sample")
-    s.add_argument("--items", required=True, type=Path)
-    s.add_argument("--n", type=int, default=120)
-    s.add_argument("--seed", type=int, default=42)
-    s.add_argument("--out", required=True, type=Path)
+    d = sub.add_parser("decided", help="draw set A")
+    d.add_argument("--items", required=True, type=Path)
+    d.add_argument("--n", type=int, default=50)
+    d.add_argument("--out", required=True, type=Path)
+    p = sub.add_parser("page", help="draw set B and write the page")
+    p.add_argument("--decided", required=True, type=Path, help="set A")
+    p.add_argument("--open", required=True, type=Path)
+    p.add_argument("--judge", required=True, type=Path)
+    p.add_argument("--n", type=int, default=50, help="size of set B")
+    p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--key", required=True, type=Path, help="sets and rule verdicts; not for the person who labels")
     a = sub.add_parser("agreement")
     a.add_argument("--labels", required=True, type=Path)
+    a.add_argument("--key", required=True, type=Path)
     a.add_argument("--judge", required=True, type=Path)
+    a.add_argument("--target", type=float, default=0.9, help="fixed before the labelling")
     a.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
-    if args.cmd == "sample":
-        chosen = sample(_load(args.items), args.n, args.seed)
-        args.out.write_text(page(chosen), encoding="utf-8")
-        print(f"{len(chosen)} items {dict(Counter(i['type'] for i in chosen))} -> {args.out}")
+    if args.cmd == "decided":
+        chosen = sample_decided(_load(args.items), args.n)
+        _write(args.out, chosen)
+        print(f"set A: {len(chosen)} {dict(Counter((i['type'], i['run'], i['rule']) for i in chosen))} -> {args.out}")
         return
-    res = agreement(_load(args.labels), _load(args.judge))
-    text = json.dumps(res, indent=1)
+    judge = {x["id"]: x["verdict"] for x in _load(args.judge) if x["verdict"] in ("yes", "no")}
+    if args.cmd == "page":
+        sets = {"A": _load(args.decided), "B": sample_open(_load(args.open), judge, args.n)}
+        args.out.write_text(page(in_page_order([i for s in sets.values() for i in s])), encoding="utf-8")
+        _write(args.key, [{"set": n, **{k: i[k] for k in ("id", "type", "run", "task_id", "rule")}} for n, s in sets.items() for i in s])
+        print(f"set A: {len(sets['A'])}, set B: {len(sets['B'])} {dict(Counter((i['type'], i['run'], judge[i['id']]) for i in sets['B']))} -> {args.out}")
+        return
+    res = agreement(_load(args.labels), _load(args.key), judge)
+    text = to_markdown(res, args.target)
     print(text)
     if args.out:
-        args.out.write_text(text, encoding="utf-8")
+        args.out.write_text(json.dumps(res, indent=1), encoding="utf-8")
+        args.out.with_suffix(".md").write_text(text, encoding="utf-8")
 
 
 if __name__ == "__main__":

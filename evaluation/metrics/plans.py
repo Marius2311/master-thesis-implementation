@@ -22,8 +22,8 @@ from __future__ import annotations
 import re
 from collections import Counter
 
-from agent_format.parser import Action, PlanVersion, Step, Trace
-from agent_format.spec import IF_RE
+from agent_format.parser import Action, PlanVersion, Step, Trace, _parse_steps
+from agent_format.spec import IF_RE, strip_think
 from evaluation.check_scoring import WRITE_TOOLS     # schedule_maintenance, assign_crew, set_maintenance_status
 
 YES, NO, UNCLEAR = "yes", "no", "unclear"
@@ -196,7 +196,7 @@ def _confirms(calls: list[dict], i: int) -> bool:
                    for w in before)
     # reference paths look a vehicle up by its train and read it again by its own number
     return c["name"] == "get_maintenance_status" and any(w["name"] in WRITE_TOOLS[::2] for w in before) and \
-        re.search(r"-9\d{3}$", str(c["arguments"].get("identifier"))) is not None
+        re.search(r"-9\d{3}$|^<vehicle", str(c["arguments"].get("identifier"))) is not None
 
 
 def _necessary(calls: list[dict], tools: set[str]) -> list[dict]:
@@ -222,9 +222,14 @@ def initial_paths(key: dict, twin: dict | None) -> list[list[dict]]:
         step = b.get("oracle_step") or b["detect_oracle_step"]
         own = path if "oracle_step" in b else key["oracle_calls"]
         calls = own[:step] + b["planned"]
-        # a tool that only another branch needs is not required here
-        paths.append(_necessary(calls, tools & {c["name"] for c in calls}))
+        paths.append(_necessary(calls, _branch_tools(path, calls, b["planned"], tools)))
     return paths
+
+
+def _branch_tools(reference: list[dict], branch: list[dict], planned: list[dict], tools: set[str]) -> set[str]:
+    """The tools another branch requires: without those that only the reference path needs, and with those that only
+    this branch uses. Otherwise a plan that handles neither case would pass as a plan for this one."""
+    return tools & {c["name"] for c in branch} | {c["name"] for c in planned} - {c["name"] for c in reference}
 
 
 def _unread(tr: Trace, turn: int) -> bool:
@@ -241,14 +246,52 @@ def plan_quality(tr: Trace, key: dict, twin: dict | None = None) -> tuple[str, s
     return _judge_steps(plan.steps, initial_paths(key, twin), unread=_unread(tr, plan.turn))
 
 
-def revision_quality(tr: Trace, rev: PlanVersion, dev: dict, key: dict,
-                     calls: list[tuple[int, str, dict]]) -> tuple[str, str]:
-    """Does the revision that answers `dev` (an entry of score_checks()["deviations"]) lead to the goal from the state
-    in which it was written? `calls`: the calls as the agent intended them (turn, tool, arguments)."""
-    steps = [s for s in rev.steps if s.number >= rev.from_step]
+_ANY_REVISION_RE = re.compile(r"<(?:revise|function=revise)\b([^>]*)>(.*?)(?=</|<tool_call|<function|<check|<revise|\Z)", re.DOTALL)
+
+
+def written_revision(messages: list[dict], tr: Trace, turn: int) -> tuple[PlanVersion, bool, bool] | None:
+    """The revision the agent wrote in this turn: (revision, in the required form?, all lines read?), or None.
+
+    The parser only takes a revision over into the plan if its form is right. Its quality is a question of content, so
+    a revision in another form (tool-call syntax, no plan before it) is assessed all the same; the form is reported
+    separately. A revision without a single readable step counts as not written."""
+    if rev := next((v for v in tr.revisions if v.turn == turn), None):
+        return rev, True, not _unread(tr, turn)
+    turns = [m for m in messages if m.get("role") == "assistant"]
+    for opening, body in _ANY_REVISION_RE.findall(strip_think(turns[turn].get("content"))):
+        errors: list = []
+        first = re.search(r"\d+", opening)
+        steps = _parse_steps(body, int(first.group()) if first else 1, turn, "revise", errors)
+        if steps:
+            return PlanVersion(turn, min(s.number for s in steps), steps), False, \
+                not any(e.code == "unparsed_step_line" for e in errors)
+    if any((c.get("function") or {}).get("name") == "revise" for c in turns[turn].get("tool_calls") or []) \
+            and turn + 1 < len(turns) and (again := written_revision(messages, tr, turn + 1)):
+        return again[0], False, again[2]    # called as if it were a tool; after the error message, written as text
+    return None
+
+
+def left_to_do(tr: Trace, turn: int, dev: dict, key: dict,
+               calls: list[tuple[int, str, dict]]) -> tuple[list[list[dict]], frozenset[str]]:
+    """What the reference solution still has to do from the state at `turn`, and the tools that were already used.
+    The first list is the way that is really open. If the result that decides a condition of the ticket is still to
+    come, the other branch follows: like a first plan (initial_paths), a revision may prepare for either."""
     reference, tools = key.get("oracle_calls") or [], set(key.get("expected_tools") or [])
+    need, done = _left(tr, turn, dev, key, calls, reference, tools)
+    paths = [[reference[i] for i in need]]
+    for b in key.get("plan_forks") or []:
+        if b["oracle_step"] - 1 in need:
+            other = reference[:b["oracle_step"]] + b["planned"]
+            rest = _left(tr, turn, dev, key, calls, other, _branch_tools(reference, other, b["planned"], tools))[0]
+            paths.append([other[i] for i in rest])
+    return paths, done
+
+
+def _left(tr: Trace, turn: int, dev: dict, key: dict, calls: list[tuple[int, str, dict]], reference: list[dict],
+          tools: set[str]) -> tuple[list[int], frozenset[str]]:
+    """left_to_do for one path; the open calls as indices."""
     rest = dev.get("reference_rest")
-    made = [j for j, c in enumerate(calls) if c[0] < rev.turn and not tr.actions[j].error]
+    made = [j for j, c in enumerate(calls) if c[0] < turn and not tr.actions[j].error]
     left = [calls[j][1:] for j in made]
     # a read the harness executed instead of the planned call has delivered its result all the same
     left += [(tr.actions[j].tool, tr.actions[j].arguments) for j in made
@@ -265,12 +308,44 @@ def revision_quality(tr: Trace, rev: PlanVersion, dev: dict, key: dict,
         repeat = i == rest and ref == spoiled
         if (rest is None or i >= rest) and (ref["name"] in WRITE_TOOLS or repeat
                                             or (ref["name"] in tools and not _confirms(reference, i))):
-            need.append(ref)
-    verdict, why = _judge_steps(steps, [need], frozenset(n for n, _ in left) | {calls[j][1] for j in made},
-                                _unread(tr, rev.turn))
+            need.append(i)
+    return need, frozenset(n for n, _ in left) | {calls[j][1] for j in made}
+
+
+def revision_quality(tr: Trace, rev: PlanVersion, dev: dict, key: dict, calls: list[tuple[int, str, dict]],
+                     unread: bool = False) -> tuple[str, str]:
+    """Does the revision that answers `dev` (an entry of score_checks()["deviations"]) lead to the goal from the state
+    in which it was written? `calls`: the calls as the agent intended them (turn, tool, arguments)."""
+    steps = [s for s in rev.steps if s.number >= rev.from_step]
+    paths, done = left_to_do(tr, rev.turn, dev, key, calls)
+    verdict, why = _judge_steps(steps, paths, done, unread)
+    reads = [c for i, c in enumerate(key.get("oracle_calls") or []) if _confirms(key["oracle_calls"], i)]
+    if verdict == YES and not paths[0] and any(
+            s.kind == "call" and not any(fits(s, c["name"], c["arguments"]) for c in reads) for s in steps):
+        return UNCLEAR, "nothing_left"      # the reference has nothing more to do, so it cannot confirm further steps
     if dev["source"] == "self_caused" and (verdict == NO or dev.get("recipe") == "wrong_write"):
         return UNCLEAR, "self_caused"       # the reference does not know how to undo the agent's own error
     return verdict, why
+
+
+def revision_missing(tr: Trace, turn: int, dev: dict, key: dict, calls: list[tuple[int, str, dict]]) -> bool:
+    """The agent reported a deviation at `turn` and wrote no revision. Did the plan have to change? Not if
+    - nothing was left to do and the agent did nothing more (it went straight to its answer), or
+    - the open steps of the old plan already cover all that is left, e.g. after the final rejection of one order."""
+    paths, done = left_to_do(tr, turn, dev, key, calls)
+    if not paths[0] and dev.get("recipe") != "wrong_write" and not any(t >= turn for t, _, _ in calls):
+        return False                        # a wrong change of its own would still have to be undone
+    plan = next((v.steps for v in reversed(tr.plan_versions) if v.turn < turn), [])
+    last = max((a.step for a in tr.actions if a.turn < turn and a.step), default=0)
+    return dev.get("recipe") == "wrong_write" or _judge_steps([s for s in plan if s.number > last], paths, done)[0] != YES
+
+
+def _tools_of(tr: Trace, turn: int, numbers: set) -> set[str]:
+    """All tools named in the steps with these numbers. A step should name one (the parser reports the others as a
+    format error), but a second call that such a step announces is not a departure from the plan."""
+    plan = next((v.steps for v in reversed(tr.plan_versions) if v.turn <= turn), [])
+    named = [t for s in plan if s.number in numbers for t in _TOOL_RE.findall(s.action)]
+    return set(named) if len(named) > len({s.number for s in plan if s.number in numbers}) else set()
 
 
 def adherence(tr: Trace, calls: list[tuple[int, str, dict]]) -> list[tuple[str, str]]:
@@ -305,6 +380,8 @@ def adherence(tr: Trace, calls: list[tuple[int, str, dict]]) -> list[tuple[str, 
                 out.append((NO, "beyond_plan"))
             elif is_free_text(due[n]):
                 out.append((UNCLEAR, "free_text"))
+            elif calls[j][1] in _tools_of(tr, turn, {tr.actions[m].step for m in idx}):
+                out.append((UNCLEAR, "several_calls"))
             elif fits(due[n], calls[j][1], calls[j][2]) is None:
                 out.append((UNCLEAR, "other_value"))
             else:

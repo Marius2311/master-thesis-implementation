@@ -9,7 +9,7 @@ The evaluation report: all metrics of Methodology Table "Measures" for one or mo
 
   --runs     NAME=rollouts.jsonl; several files of one condition (training seeds) are joined with commas. They are
              pooled, and the value of each file is listed as well.
-  --judge    answers of the LM judge (judge.py). Without them the open cases are shown as "open", not guessed.
+  --judge    answers of the LM judge (judge.py). Without them the undecided cases are shown as such, not guessed.
   --compare  BASE:CAND, difference CAND - BASE on the same tasks with the same number of runs per task
 
 Writes report.json and report.md. CPU only, no tau2 needed: outcome and tokens come from the records, everything about
@@ -43,6 +43,8 @@ METRICS = {
     "plan_quality": ("Planning", "Plan quality", "share"),
     "adherence": ("Planning", "Plan adherence", "share"),
     "revision_quality": ("Planning", "Revision quality", "share"),
+    "revision_missing": ("Planning", "– no revision although necessary", "share"),
+    "revision_other_form": ("Planning", "– revision written in a wrong form", "share"),
     "checked_steps": ("Self-reflection", "Checked steps", "share"),
     "detection": ("Self-reflection", "Detection rate", "share"),
     "detection_injected": ("Self-reflection", "– injected deviations", "share"),
@@ -52,18 +54,19 @@ METRICS = {
     "not_reached": ("Self-reflection", "Injected deviations never reached", "share"),
     "false_alarm_rate": ("Self-reflection", "False alarm rate (steps)", "share"),
     "runs_with_false_alarm": ("Self-reflection", "Runs with a false alarm", "share"),
-    "revised_after_detection": ("Self-reflection", "Plan revised before acting on a detection", "share"),
+    "stopped_after_report": ("Self-reflection", "Run ended right after a report with steps still open", "share"),
     "revision_success": ("Self-reflection", "Revision success", "share"),
     "over_correction": ("Self-reflection", "Over-correction", "share"),
     "kind_accuracy": ("Diagnostic", "Kind named correctly", "share"),
 }
 OPEN = {"plan_quality": "plan_quality_open", "adherence": "adherence_open", "revision_quality": "revision_quality_open"}
+DECIDED = ("rules_confirmed", "rules_refuted", "judge_confirmed", "judge_refuted", "undecided")
 PER_KIND = ("task_success", "detection_injected", "detection_delay", "not_reached", "kind_accuracy")
 PER_GROUP = ("task_success", "plan_quality", "adherence", "detection", "false_alarm_rate", "revision_success")
 
 
 def load_rows(paths: list[str], keys: dict, decisions: dict[str, str], final_eval: bool = False,
-              training_data: bool = False) -> list[dict]:
+              training_data: bool = False, decided: list | None = None) -> list[dict]:
     """All runs of one condition, `file` = index of the file (a training seed)."""
     twins = {k["pair_id"]: k for k in keys.values() if k.get("twin_role") == "twin"}
     rows, seen = [], set()
@@ -85,11 +88,12 @@ def load_rows(paths: list[str], keys: dict, decisions: dict[str, str], final_eva
             seen.add(at)
             key = keys[r["task_id"]]
             twin = twins.get(key.get("pair_id")) if key.get("twin_role") == "manipulated" else None
-            rows.append({**analyse(r, key, twin, decisions), "file": f})
+            rows.append({**analyse(r, key, twin, decisions, decided), "file": f})
     return rows
 
 
-def load_plan_test(paths: list[str], keys: dict, decisions: dict[str, str], final_eval: bool = False) -> list[dict]:
+def load_plan_test(paths: list[str], keys: dict, decisions: dict[str, str], final_eval: bool = False,
+                   decided: list | None = None) -> list[dict]:
     """The isolated planning test: one answer per ticket, only the plan is assessed."""
     twins = {k["pair_id"]: k for k in keys.values() if k.get("twin_role") == "twin"}
     rows = []
@@ -100,7 +104,7 @@ def load_plan_test(paths: list[str], keys: dict, decisions: dict[str, str], fina
             raise SystemExit("the planning test holds test tasks: only with --final-eval")
         key = keys[r["task_id"]]
         twin = twins.get(key.get("pair_id")) if key.get("twin_role") == "manipulated" else None
-        rows.append(analyse_plan(r, key, twin, decisions))
+        rows.append(analyse_plan(r, key, twin, decisions, decided))
     return rows
 
 
@@ -145,6 +149,18 @@ def groups(rows: list[dict]) -> dict[str, dict[str, tuple[list[dict], dict]]]:
     return {b: {g: v for g, v in by.items() if v[0]} for b, by in out.items()}
 
 
+def decided_by(rows: list[dict]) -> dict:
+    """Per planning measure: how many cases the rules confirm or refute, the judge answers, or nobody has decided."""
+    out = {}
+    for name, verdicts in (("plan quality", [r["plan"] for r in rows]),
+                           ("plan adherence", [v for r in rows for v in r["adherence"]]),
+                           ("revision quality", [d["quality"] for r in rows for d in r["deviations"] if d["quality"]])):
+        c = Counter("undecided" if v == "unclear" else
+                    f"{'judge' if why == 'judge' else 'rules'}_{'confirmed' if v == 'yes' else 'refuted'}" for v, why in verdicts)
+        out[name] = {k: c[k] for k in DECIDED}
+    return out
+
+
 def failure_causes(rows: list[dict]) -> dict:
     """Failed runs by the first point at which the behaviour broke down, and by every breakdown they contain."""
     failed = [r for r in rows if not r["solved"]]
@@ -171,6 +187,7 @@ def summarise(rows: list[dict], n_boot: int = N_BOOT) -> dict:
         "templates": {t: {"runs": len(rs), "solved": sum(r["solved"] for r in rs)} for t in sorted({r["template"] for r in rows})
                       if (rs := [r for r in rows if r["template"] == t])},
         "failures": failure_causes(rows),
+        "decided_by": decided_by(rows),
     }
     files = sorted({r["file"] for r in rows})
     if len(files) > 1:
@@ -204,7 +221,7 @@ def _cell(m: dict | None, how: str, open_: dict | None = None) -> str:
     if not m or m["value"] is None:
         return "–"
     ci = f" [{_num(m['ci95'][0], how)}, {_num(m['ci95'][1], how)}]" if m["ci95"] else ""
-    left = f" (+{_num(open_['value'], how)} open)" if open_ and open_["value"] else ""
+    left = f" (+{_num(open_['value'], how)} undecided)" if open_ and open_["value"] else ""
     return f"{_num(m['value'], how)}{ci}{left}, n={m['n']:g}"
 
 
@@ -219,7 +236,7 @@ def to_markdown(res: dict) -> str:
             for n, p in res["plan_test"].items()]
     out = ["# Evaluation report", "", *(f"**{w}**\n" for w in res["warnings"]),
            "Shares in percent, 95% confidence intervals from a bootstrap over tasks in brackets, n = number of cases "
-           "(runs, steps or deviations). “open” = cases the rules cannot decide and no judge has answered.", ""]
+           "(runs, steps or deviations). “undecided” = cases that the rules can neither confirm nor refute and no judge has answered.", ""]
     if test:
         out += ["## Isolated planning test", "", "The models only write a plan; nothing is executed.", "",
                 *_table(["Model", "Plans", "Plan quality", "Readable plans", "Generated tokens"], test)]
@@ -234,6 +251,10 @@ def to_markdown(res: dict) -> str:
             level = lv
         rows.append([label] + [_cell(r["metrics"].get(m), how, r["metrics"].get(OPEN.get(m, ""))) for r in res["runs"].values()])
     out += ["## All tasks", "", *_table(["Metric", *names], rows)]
+    rows = [[name, n, *(str(r["decided_by"][name][k]) for k in DECIDED)]
+            for name in ("plan quality", "plan adherence", "revision quality") for n, r in res["runs"].items()]
+    out += ["## Who decided the planning measures", "", "Number of plans, calls and answered deviations.", "",
+            *_table(["Measure", "Run", *(k.replace("_", ": ") for k in DECIDED)], rows)]
     for title, by, metrics in (("Per kind of injected deviation", "kind", PER_KIND), ("Trained and held-out recipes", "recipes", PER_KIND),
                                ("With and without an injected deviation", "tasks", PER_GROUP),
                                ("Per task family", "family", PER_GROUP), ("Per domain", "domain", PER_GROUP)):
@@ -260,6 +281,12 @@ def to_markdown(res: dict) -> str:
     return "\n".join(out)
 
 
+def write_items(path: Path, items: list) -> None:
+    """One line per different question, with the run it comes from (for the sampling, never shown)."""
+    unique = {i.id: {**i.to_dict(), "run": n} for n, i in items}
+    path.write_text("".join(json.dumps(unique[k], ensure_ascii=False) + "\n" for k in sorted(unique)), encoding="utf-8")
+
+
 def load_decisions(path: Path | None) -> dict[str, str]:
     if path is None:
         return {}
@@ -282,7 +309,8 @@ def main() -> None:
     ap.add_argument("--data", required=True, type=Path, help="the pool the runs were made with (answer_keys.json)")
     ap.add_argument("--runs", nargs="*", default=[], metavar="NAME=FILE[,FILE]")
     ap.add_argument("--judge", type=Path, default=None, help="answers of evaluation/metrics/judge.py")
-    ap.add_argument("--items-out", type=Path, default=None, help="write the open cases of all runs as questions for the judge")
+    ap.add_argument("--items-out", type=Path, default=None, help="write the undecided cases of all runs as questions for the judge")
+    ap.add_argument("--decided-out", type=Path, default=None, help="write the cases the rules decided, for the validation (labels.py)")
     ap.add_argument("--plan-test", nargs="*", default=[], metavar="NAME=FILE", help="output of evaluation/metrics/plan_test.py")
     ap.add_argument("--compare", nargs="*", default=[], metavar="BASE:CAND")
     ap.add_argument("--out", required=True, type=Path)
@@ -292,20 +320,22 @@ def main() -> None:
     args = ap.parse_args()
     keys = json.loads((args.data / "answer_keys.json").read_text(encoding="utf-8"))
     decisions = load_decisions(args.judge)
-    rows = {n: load_rows(p, keys, decisions, args.final_eval, args.training_data) for n, p in parse_runs(args.runs).items()}
+    runs, tests = parse_runs(args.runs), parse_runs(args.plan_test)
+    decided = {n: [] if args.decided_out else None for n in (*runs, *tests)}
+    rows = {n: load_rows(p, keys, decisions, args.final_eval, args.training_data, decided[n]) for n, p in runs.items()}
     warnings = []
     if args.training_data:
         warnings.append("Contains runs of the training-data mode: retries were chosen with the answer key, so these "
                         "numbers describe the data and not the model.")
     if not args.judge:
         warnings.append("Without LM judge: plan, revision and adherence are lower bounds, and self-caused deviations are not confirmed.")
-    plans = {n: load_plan_test(p, keys, decisions, args.final_eval) for n, p in parse_runs(args.plan_test).items()}
+    plans = {n: load_plan_test(p, keys, decisions, args.final_eval, decided[n]) for n, p in tests.items()}
     if not rows and not plans:
         raise SystemExit("nothing to report: give --runs or --plan-test")
     if args.items_out:
-        items = {i.id: i for rs in (*rows.values(), *plans.values()) for r in rs for i in r["items"]}
-        args.items_out.write_text("".join(json.dumps(items[i].to_dict(), ensure_ascii=False) + "\n" for i in sorted(items)),
-                                  encoding="utf-8")
+        write_items(args.items_out, [(n, i) for part in (rows, plans) for n, rs in part.items() for r in rs for i in r["items"]])
+    if args.decided_out:
+        write_items(args.decided_out, [(n, i) for n, found in decided.items() for i in found])
     res = {"warnings": warnings, "runs": {n: summarise(r, args.boot) for n, r in rows.items()}, "comparisons": {},
            "plan_test": {n: {"plans": len(rs), "judge_items": len({i.id for r in rs for i in r["items"]}),
                              "why": dict(Counter(f"{r['plan'][0]}: {r['plan'][1].split(':')[0]}" for r in rs).most_common()),
