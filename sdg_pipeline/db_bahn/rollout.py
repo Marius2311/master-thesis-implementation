@@ -62,6 +62,7 @@ except ImportError:
 from sdg_pipeline.db_bahn.action_injection import MARK, ActionInjector, intended_calls, strip_marks
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
+from agent_format.parser import turn_results
 from agent_format.prompt import build_system_prompt
 from agent_format.spec import TOOL_MARKUP_RE
 from data_pipeline.common import load_config
@@ -611,11 +612,10 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     else:
         messages = [dict(m) for m in resume_messages]  # continue from the verified prefix
         # reconstruct env state: replay the prefix's tool calls (order-faithful)
-        obs_by_id = {m.get("tool_call_id"): (m.get("content") or "")
-                     for m in messages if m.get("role") == "tool"}
-        for m in messages:
+        for i, m in enumerate(messages):
             if m.get("role") != "assistant":
                 continue
+            results = turn_results(messages, i)
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function", {})
                 raw = fn.get("arguments")
@@ -634,7 +634,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
                     # a call the ORIGINAL rollout also failed mutated nothing -> harmless. But if
                     # the recorded observation (matched by tool_call_id) was a success, the replay
                     # diverged -> the branch would continue on a WRONG env state; surface it.
-                    orig_obs = obs_by_id.get(tc.get("id"), "")
+                    orig_obs = results.get(tc.get("id"), "")
                     if not orig_obs.startswith('{"error"'):
                         print(f"warning: prefix replay diverged on {fn.get('name', '')} for task "
                               f"{task.get('id')}: {type(e).__name__}: {e}")

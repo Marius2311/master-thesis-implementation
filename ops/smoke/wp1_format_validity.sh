@@ -9,7 +9,7 @@
 # expectations, one check per step, revise after a deviation) when they get the one shared system
 # prompt (agent_format.prompt)? Reports per model: format validity, format-error codes, behaviour
 # flags, verdict distribution and the verified yield. Both models run on the same 30 stratified
-# bakeoff_dev tasks with identical settings (D3). There is no dev split before WP2. Numbers from the
+# bakeoff_dev tasks with identical settings (D3). Numbers from the
 # cluster are for debugging only, never thesis results.
 #
 # Tool calls (same for every model): the model's own chat template renders the tools and rollout.py parses
@@ -27,7 +27,7 @@
 # Inputs (env, all optional):
 #   WORK          work dir for venvs, data, logs and results          (default: ./wp1_smoke)
 #   TASKS_DIR     existing English pool (db.json, tasks.json, split_tasks.json, answer_keys.json);
-#                 without it the pool is generated on this node (CPU, roughly 40-90 min)
+#                 without it the pool is generated on this node (CPU, small profile, a few minutes)
 #   MODELS        space-separated models, in this order  (default: "Qwen/Qwen3.6-35B-A3B Qwen/Qwen3-4B")
 #   N_TASKS       tasks per model                                       (default: 30)
 #   HW_PROFILE    hardware profile, config/hardware/*.yaml              (default: generic)
@@ -80,11 +80,11 @@ command -v ninja >/dev/null || say "warning: ninja not found (looked in $VLLM_DI
 # --- 2. task pool + CPU checks --------------------------------------------------------------------
 export DB_BAHN_DATA="${TASKS_DIR:-$WORK/data}"
 if [ ! -f "$DB_BAHN_DATA/tasks.json" ]; then
-  say "[2/5] generating the English task pool into $DB_BAHN_DATA (CPU)"
+  say "[2/5] generating the small task pool into $DB_BAHN_DATA (CPU)"
   mkdir -p "$DB_BAHN_DATA"
   PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/seed_worldstate.py \
     --gtfs-dir data/raw/db_sandbox/gtfs_de_fv --out "$DB_BAHN_DATA/db.json" --seed 42 >>"$LOG" 2>&1 \
-  && PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/gen_tasks.py --seed 42 \
+  && PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile small \
     --out-dir "$DB_BAHN_DATA" >>"$LOG" 2>&1 || { say "pool generation failed (see $LOG)"; exit 1; }
 else
   say "[2/5] using the pool in $DB_BAHN_DATA"

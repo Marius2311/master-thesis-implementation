@@ -49,7 +49,7 @@ and is judged by the same heldout eval.
 
 ```mermaid
 flowchart TD
-    TASKS["db_bahn task pool<br/>48 templates · frozen world · answer keys by construction"]
+    TASKS["db_bahn task pool<br/>45 templates · frozen world · answer keys by construction"]
     TASKS -->|"ops/gen_traces.sh<br/>teacher vs real tools, verifier-gated"| TRACES["accepted teacher traces<br/>(db leg)"]
     TOOLACE["ToolACE leg"]
     AREAL["AReaL τ² leg"]
@@ -84,7 +84,7 @@ flowchart TD
   Search pages at 10 hits, `mitarbeiter_suchen` resolves ambiguous names, `anschluss_pruefen` does
   transfer-time math; injectable faults include data gaps and **transient errors** (retry mandated
   by policy, never hinted in the ticket).
-- **48 task templates** with **by-construction answer keys** — INFO + ACTION + **REFUSAL** (correct
+- **45 task templates** (easy/medium/hard) with **by-construction answer keys** — INFO + ACTION + **REFUSAL** (correct
   answer: change nothing, justify), batch/parallel tickets, iteration-over-hits, aggregation,
   cascades, Umlauf ambiguity, >10-hit refinement. Tickets state goals and anchors, **not
   tool-by-tool recipes**. ~43 % carry faults (`state` / `runtime` / `state+runtime` / `transient`).
@@ -107,15 +107,16 @@ flowchart TD
 | Compute (READ) | 1 | `anschluss_pruefen` (transfer feasibility incl. live delays) |
 | Write (rule-gated) | 3 | `wartung_einplanen`, `crew_zuweisen`, `wartung_status_setzen` |
 
-**Splits** (from `gen_tasks.py`; disjoint by construction, HARD-FAIL-checked; **uniform per
-template** — so every class is individually measurable)
+**Splits** (from `gen_tasks.py`, sizes in `config/task_pool.yaml`; disjoint and checked while building; a
+twin pair always stays in one split). Details: [`docs/deviations.md`](docs/deviations.md)
 
-| Split | Tasks | Rule | Purpose |
-|-------|-------|------|---------|
-| `sft_train` | 13,948 | rest | teacher rollouts → SFT traces |
-| `rl_train` | 960 | 20 / template | corridor measurement (8 rollouts / task) → Stage-2 pool |
-| `heldout_eval` | 480 | 10 / template | before/after pass^8 eval (K=8) + source of the db-leg caps + verl validation set |
-| `bakeoff_dev` | 48 | 1 / template | smoke/dev subset (⊆ `sft_train`) |
+| Split | Small pool | Full pool | Purpose |
+|-------|-----------|-----------|---------|
+| `test` | 306 | about 1,180 | final evaluation only |
+| `dev` | 288 | about 935 | every decision: calibration, caps, checkpoints, GRPO validation |
+| `rl_train` | 189 | 900 groups | GRPO pool |
+| `sft_train` | 315 | 5,900 groups | teacher rollouts → SFT traces |
+| `bakeoff_dev` | 45 | 45 | one task per template, subset of `dev`: teacher choice and smoke tests |
 
 ## Setup
 
@@ -173,13 +174,15 @@ PYTHONPATH=. ./.venv-tau2/bin/python data_pipeline/validate_areal.py --config co
 python3 sdg_pipeline/db_bahn/seed_worldstate.py --gtfs-dir data/raw/db_sandbox/gtfs_de_fv \
   --out data/raw/db_sandbox/db.json --seed 42
 
-# 2) tasks + answer keys + uniform splits (defaults reproduce the golden artifacts)   [TAU2PY]
-PYTHONPATH=. ./.venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42
+# 2) tasks + answer keys + splits: the small pool for coding, tests and calibration    [TAU2PY]
+PYTHONPATH=. ./.venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile small
+#    the real data generation (stops if a target of config/task_pool.yaml is missed)
+# PYTHONPATH=. ./.venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile full
 
 # 3) GPU-free end-to-end smoke: scripted oracle through the REAL loop + verifier      [TAU2PY]
-#    (--max-turns 15 is required — the depth templates need up to 13 calls)
+#    (--max-turns 20 is the limit everywhere; the longest reference path has 14 turns)
 PYTHONPATH=. ./.venv-tau2/bin/python sdg_pipeline/db_bahn/rollout.py \
-  --dry-run --split bakeoff_dev --max-turns 15 --output /tmp/oracle_smoke.jsonl
+  --dry-run --split bakeoff_dev --max-turns 20 --output /tmp/oracle_smoke.jsonl
 
 # tests — pytest in the tau2 venv (verifier scenario suite, sampler, backfill) + the loss-mask golden
 # test in the training container, started GPU-free (docker/docker-compose.cpu.yml — a test run never
@@ -377,7 +380,7 @@ What `ops/grpo_run.sh default <run>` launches (`config/grpo_db_bahn.yaml`, profi
 | Step / epoch | **16 prompts × 8 rollouts**; epoch = 128 draws = 8 steps | checkpoint + validation every epoch |
 | Pool | all tasks of every template with ≥1 corridor task (1–7 of 8 successes) | `build_grpo_pool.py`; corridor tasks are the core, their 8/8 siblings hedge the measurement noise |
 | Sampling | ledger-driven weights p̂(1−p̂) with p̂ = 0.7·own rate + 0.3·template rate, low-variance resampling, aging for failed tasks; `static` switch | `CorridorDataset` (`grpo_dataset.py`) reads the ledger `grpo_reward.py` appends to |
-| Rollout | thinking on, temp 1.0 / top_p 0.95 / top_k 20; prompt 6144 + response 8192; 15 assistant + 15 user turns; up to 10 parallel calls | same verifier and tool truncation as SFT/eval |
+| Rollout | thinking on, temp 1.0 / top_p 0.95 / top_k 20; prompt 6144 + response 8192; 20 assistant + 20 user turns; up to 10 parallel calls | same verifier and tool truncation as SFT/eval |
 | Reward | binary `trajectory_reward.py` via `grpo_reward.py` (episode text → messages → replay on a fresh DB) | parser round-trip is a preflight gate |
 | Validation | full heldout, **K=8**, temp 0.6, every epoch + step 0 | exact pass^8 from the dumps (`grpo_metrics.py`) |
 | Stop / select | the run ends at the horizon; advisory stop rule (informative-group share < 20 % · 3 validations without a new heldout best); **divergence alarm** (entropy > 2 × its epoch-0 mean or response clip ratio > 5 %, two steps in a row) → checkpoints from its onset on are excluded → best exact pass^8 (`--select`), or a manual `--pick-step` after the external K=8 eval | `grpo_metrics.py`; nothing selected if step 0 is not beaten; a manual override is protected |
@@ -391,9 +394,11 @@ sdg_pipeline/db_bahn/            grounded synthesis
 ├── seed_worldstate.py           GTFS + seeded tables -> frozen db.json
 ├── gen_tasks.py                 template registry, answer keys, splits
 ├── gen_tasks_lib.py             eligibility pools + ticket building blocks
-├── gen_templates_easy.py        ┐
-├── gen_templates_hard.py        ├ the 48 templates
-├── gen_templates_wave3.py       ┘
+├── gen_case.py                  acts out a reference solution, derives the difficulty level
+├── gen_templates.py             ┐ the 45 templates
+├── gen_templates_long.py        ┘ (long: 5-10 dependent steps)
+├── deviations.py                deviation recipes, labels, twins and their independent check
+├── action_injection.py          departures: the harness alters the agent's call
 ├── rollout.py                   rollouts vs the real tools
 ├── bakeoff_summary.py           teacher comparison table
 └── tau2_domain/                 13 tools, policy.md, world data model

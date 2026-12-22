@@ -1,10 +1,10 @@
 # Tests — the four self-tests behind one runner (ops/run_tests.sh is the local equivalent).
 #
 # cpu-tests: verifier scenario suite + sampler + backfill in a venv built from requirements/tau2.lock.txt.
-#   The db_bahn fixtures (db.json, tasks.json, answer_keys.json — 35 MB, generated, not in git) are
-#   regenerated from the tracked GTFS snapshot on a cache miss: seed_worldstate takes 0.4 s, gen_tasks
-#   (templates + WP2 deviation labels and twins) well under an hour since it copies only what the tools
-#   mutate (BahnDB.replay_copy) — still cached, keyed on generator + GTFS, with a generous timeout. The regeneration is byte-reproducible (seed 42, README).
+#   The db_bahn fixtures (db.json, tasks.json, answer_keys.json; generated, not in git) are
+#   regenerated from the tracked GTFS snapshot on a cache miss: seed_worldstate takes 0.4 s, gen_tasks with
+#   the SMALL profile (config/task_pool.yaml, about 1,100 tasks) a few minutes. Cached, keyed on generator,
+#   pool config, agent format and GTFS. The regeneration is byte-reproducible (seed 42, README).
 # collator-test: the loss-mask golden test + the GRPO confidence weights, CPU torch + the training image's
 #   transformers pin.
 name: tests
@@ -18,7 +18,7 @@ on:
 jobs:
   cpu-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 60
     env:
       LOGURU_LEVEL: ERROR
     steps:
@@ -40,16 +40,16 @@ jobs:
             data/raw/db_sandbox/tasks.json
             data/raw/db_sandbox/split_tasks.json
             data/raw/db_sandbox/answer_keys.json
-          key: db-bahn-fixtures-${{ hashFiles('sdg_pipeline/db_bahn/**', 'data/raw/db_sandbox/gtfs_de_fv/**') }}
-      - name: Regenerate the db_bahn fixtures (cache miss — ~40 min or more)
+          key: db-bahn-fixtures-${{ hashFiles('sdg_pipeline/db_bahn/**', 'config/task_pool.yaml', 'agent_format/spec.py', 'data/raw/db_sandbox/gtfs_de_fv/**') }}
+      - name: Regenerate the db_bahn fixtures (cache miss, a few minutes)
         if: steps.fixtures.outputs.cache-hit != 'true'
         env:
           PYTHONPATH: .
         run: |
           python sdg_pipeline/db_bahn/seed_worldstate.py --gtfs-dir data/raw/db_sandbox/gtfs_de_fv \
             --out data/raw/db_sandbox/db.json --seed 42
-          python sdg_pipeline/db_bahn/gen_tasks.py --seed 42
-      - name: Save the db_bahn fixtures (before pytest — a red test must not cost the next run 40 min)
+          python sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile small
+      - name: Save the db_bahn fixtures (before pytest — a red test must not cost the next run a rebuild)
         if: steps.fixtures.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:

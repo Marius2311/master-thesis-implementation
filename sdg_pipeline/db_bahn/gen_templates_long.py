@@ -9,7 +9,7 @@ ticket rules as gen_templates.py. POOLS names the entity pool of every template 
 from __future__ import annotations
 
 from sdg_pipeline.db_bahn.gen_case import Case, delay_comm, is_open, most_urgent
-from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, inj_call, oc, qual_for
+from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, oc, qual_for
 from sdg_pipeline.db_bahn.gen_templates import (
     PLAN_START, TECH, crew_ids, delay, driver_of, dropout, due_date, first_free, not_assigned, plan_assign,
     plan_schedule, random_base, search_driver)

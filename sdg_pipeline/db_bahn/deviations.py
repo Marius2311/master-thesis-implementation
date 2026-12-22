@@ -499,10 +499,10 @@ class Finder:
                       and p["arguments"]["train_number"] == a["train_number"]]
         if not self.key.get("atomic") and len(same_train) <= 1:
             dm = {"train_number": a["train_number"]} if name == "assign_crew" else m
-            msg = f"Permission denied: you are not authorised to change {what}."
+            denied = f"Permission denied: you are not authorised to change {what}."
             self.add("failure", "permission_denied", i, i, False, True, lambda r: _concrete(
                 c, dm, {"type": "error"}, [c], deny=c,
-                env=inj_call("inject_deviation", recipe="permission_denied", tool=name, match=dm, message=msg)))
+                env=inj_call("inject_deviation", recipe="permission_denied", tool=name, match=dm, message=denied)))
         if name == "assign_crew":
             pre = {"name": "get_train_crew", "arguments": {"train_number": a["train_number"]}}
             until = {"tool": "get_train_crew", "match": dict(pre["arguments"])}
@@ -513,10 +513,10 @@ class Finder:
             until = {"tool": "get_maintenance_status", "match": {}}
         known = {v for o in self.obs[:i - 1] for v in leaves(o)}
         if name != "set_maintenance_status" or pre["arguments"]["identifier"] in known:
-            msg = f"On hold: call {pre['name']} for {next(iter(pre['arguments'].values()))} first, then submit this again."
+            hold = f"On hold: call {pre['name']} for {next(iter(pre['arguments'].values()))} first, then submit this again."
             self.add("failure", "missing_prerequisite", i, i, False, True, lambda r: _concrete(
                 c, m, {"type": "error"}, [c, pre, c], env=inj_call(
-                    "inject_deviation", recipe="missing_prerequisite", tool=name, match=m, message=msg, until=until)))
+                    "inject_deviation", recipe="missing_prerequisite", tool=name, match=m, message=hold, until=until)))
         d = next((j for j in sorted(self.reread) if j > i and self._shows(j, c)), None)
         if d is not None and d - i <= MAX_DELAY:
             seg = self.calls[i - 1:d]

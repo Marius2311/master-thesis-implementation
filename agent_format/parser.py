@@ -180,20 +180,31 @@ def _parse_check_body(body: str) -> tuple[str, str | None, str, str | None]:
     return "malformed", None, body, "malformed_check"
 
 
+def turn_results(messages: list[dict], i: int) -> dict[str, str]:
+    """Call id -> result for the assistant message at index i. Only the results that follow it directly: the
+    harness numbers the calls of every turn from 0, so an id is not unique within an episode."""
+    out: dict[str, str] = {}
+    for m in messages[i + 1:]:
+        if m.get("role") != "tool":
+            break
+        out[m.get("tool_call_id")] = m.get("content") or ""
+    return out
+
+
 def parse_trace(messages: list[dict]) -> Trace:
     tr = Trace()
     errors, flags = tr.format_errors, tr.behavior_flags
-    obs_by_id = {m.get("tool_call_id"): m.get("content") or "" for m in messages if m.get("role") == "tool"}
     plan: list[Step] = []
     next_step = 1               # the plan step the next tool call executes
     items = 0                   # calls made so far by the "for each" step at next_step
     pending: list[tuple[int, int | None]] = []   # (step, item) executed in the previous turn, awaiting checks
     acted = False               # a tool call has happened
     turn = -1
-    for m in messages:
+    for i, m in enumerate(messages):
         if m.get("role") != "assistant":
             continue
         turn += 1
+        results = turn_results(messages, i)
         visible = strip_think(m.get("content"))
         calls = m.get("tool_calls") or []
         _check_tag_balance(visible, turn, errors)
@@ -276,7 +287,7 @@ def parse_trace(messages: list[dict]) -> Trace:
                 args = raw if isinstance(raw, dict) else json.loads(raw or "{}")
             except (json.JSONDecodeError, TypeError):
                 args = {}
-            obs = obs_by_id.get(tc.get("id"), "")
+            obs = results.get(tc.get("id"), "")
             step = item = None
             if tr.plan_versions:
                 # another tool than the one of the "for each" step: the step is over, or had nothing to do

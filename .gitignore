@@ -91,3 +91,8 @@ docker/*.tar
 .idea/
 *.swp
 *.swo
+
+# work dirs of the GPU scripts
+wp0_smoke/
+wp1_smoke/
+wp2_calibration/

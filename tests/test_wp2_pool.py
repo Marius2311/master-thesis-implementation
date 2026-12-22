@@ -124,6 +124,19 @@ def test_labels_are_complete(wp2):
     assert seen == {(kind, r) for kind, rs in dv.RECIPES.items() for r in rs}, "a recipe never occurs"
 
 
+def test_every_refusal_says_what_its_recipe_means(wp2):
+    """The agent can only react correctly if a final refusal does not ask it to submit again."""
+    start = {"transient": "Service temporarily unavailable", "permission_denied": "Permission denied",
+             "missing_prerequisite": "On hold"}
+    seen = set()
+    for tid, k in wp2.items():
+        for lab in k["deviations"]:
+            if lab["recipe"] in start:
+                assert lab["evidence"]["message"].startswith(start[lab["recipe"]]), (tid, lab["evidence"])
+                seen.add(lab["recipe"])
+    assert seen == set(start)
+
+
 def test_held_out_recipes_only_in_test(wp2, splits):
     assert {next(kind for kind, rs in dv.RECIPES.items() if r in rs) for r in dv.HELD_OUT} == set(dv.KINDS)
     for name in SPLITS:
