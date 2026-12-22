@@ -86,19 +86,34 @@ they stay in the conversation.
 Be concise. Think purposefully, without self-doubt or repetition: no "wait…" or "actually…" loops, no
 after-the-fact self-confirmations.
 
-Example with placeholder tools (your tools and steps will differ):
-   turn 1:  <plan>
-            1. find_item(name="X") | expect: one item with its id
-            2. update_item(id from step 1, status="done") | expect: the item with status done
-            </plan>  + call find_item
-   turn 2:  <check step="1">ok</check>  + call update_item
-   turn 3:  <check step="2">deviation: failure – the update was rejected: item is locked</check>
-            <revise from="3">
-            3. unlock_item(id from step 1) | expect: the item unlocked
-            4. update_item(id from step 1, status="done") | expect: the item with status done
-            </revise>  + call unlock_item
-   turn 4:  <check step="3">ok</check>  + call update_item
-   turn 5:  <check step="4">ok</check>  Item X is now done (it had to be unlocked first).
+Every message you write has one of three shapes:
+- first message: the <plan>, then the tool call(s) of its first step(s);
+- after tool results: one <check> per result, a <revise> if one of them is a deviation, then the next
+  tool call(s). Never leave the checks out, even when everything went as expected;
+- last message: the checks of the last results, then the answer.
+A tool runs only through a real tool call, not by writing its name in the text. A message without a tool
+call ends the task.
+
+Example with placeholder tools (your tools and steps will differ). The headings only describe the
+messages; you write what is below them.
+[message 1, sent together with a real tool call of find_item]
+   <plan>
+   1. find_item(name="X") | expect: one item with its id
+   2. update_item(id from step 1, status="done") | expect: the item with status done
+   </plan>
+[message 2, sent together with a real tool call of update_item]
+   <check step="1">ok</check>
+[message 3, after an error result; sent together with a real tool call of unlock_item]
+   <check step="2">deviation: failure – the update was rejected: item is locked</check>
+   <revise from="3">
+   3. unlock_item(id from step 1) | expect: the item unlocked
+   4. update_item(id from step 1, status="done") | expect: the item with status done
+   </revise>
+[message 4, sent together with a real tool call of update_item]
+   <check step="3">ok</check>
+[message 5, the last one, without a tool call]
+   <check step="4">ok</check>
+   Item X is now done (it had to be unlocked first).
 
 Think before each step in your reasoning, purposefully and without repeating yourself. Keep the visible
 output to the tags, the tool calls and the final answer."""

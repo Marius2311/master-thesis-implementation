@@ -12,7 +12,7 @@ The agent plans once, checks every step against the plan and revises only after 
 
 **Rule O2:** every labelled deviation can be detected from the agent's own information: its plan, its calls, the results so far, the ticket and the rules.
 
-**No hints:** neither the ticket nor `policy.md`, the tool descriptions or the format block names or announces a deviation type. The policy holds one neutral rule: a rejection is final, and a read may be repeated if its result cannot be used. Tests guard this.
+**No hints:** no ticket announces that something will go wrong, and neither `policy.md` nor the tool descriptions name a deviation type. The format block defines the four kinds in general words but names no recipe. The policy holds one neutral rule: a rejection is final, and a read may be repeated if its result cannot be used. Tests guard this.
 
 ## 2. Kinds and recipes
 
@@ -132,6 +132,12 @@ PYTHONPATH=. .venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42 -
 
 The full build has to reach at least 100 pairs per kind in test and in dev with trained recipes, 25 held-out pairs per kind in test, and 100 (test) and 50 (dev) clean unpaired tasks. **If one target is missed, it stops and writes nothing.** Four kinds with these numbers need more than the 800 test tasks first planned. `pool_report.md` holds the counts per kind, recipe, position, subtlety and level, and estimates whether every template has enough entities.
 
-**Calibration:** `ops/smoke/wp2_calibration.sh` runs the untrained Qwen3-4B and one large open model on dev. Targets: the base model solves 20-50% overall, less but not zero on hard tasks; the large model solves most hard tasks. If a target is missed, the mix changes. It is frozen before any training.
+**Calibration:** `ops/smoke/wp2_calibration.sh` runs the untrained Qwen3-4B and one large open model on dev. Targets: the base model solves 20-50% overall, less but not zero on hard tasks; the large model solves most hard tasks. If a target is missed, the mix changes. It is frozen before any training. If the teacher comparison (`ops/smoke/wp1_format_validity.sh` with `SPLIT=dev`) already ran both models on the same pool, no second GPU run is needed, because the report reads those traces too:
 
-**Length:** the longest reference solution of the small pool needs 9,228 tokens (prompt 4,924 + episode 4,304) of the 14,336 that GRPO allows; the median episode has 1,218 tokens and at most 14 turns. The numbers contain plan, checks and tool results but no hidden reasoning. For the longest task, about 3,900 tokens remain for reasoning, so WP6 has to watch the share of cut-off episodes on the long templates.
+```bash
+PYTHONPATH=. .venv-tau2/bin/python evaluation/calibration.py report --data <pool> --base Qwen/Qwen3-4B \
+  --large Qwen/Qwen3.6-35B-A3B --out calibration.json \
+  --traces Qwen/Qwen3-4B=<work>/traces_Qwen_Qwen3-4B.jsonl Qwen/Qwen3.6-35B-A3B=<work>/traces_Qwen_Qwen3.6-35B-A3B.jsonl
+```
+
+**Length:** the longest reference solution of the small pool needs 9,399 tokens (prompt 5,095 + episode 4,304) of the 14,336 that GRPO allows; the median episode has 1,218 tokens and at most 14 turns. The numbers contain plan, checks and tool results but no hidden reasoning. For the longest task, about 3,900 tokens remain for reasoning, so WP6 has to watch the share of cut-off episodes on the long templates.

@@ -61,12 +61,16 @@ def test_format_block_names_every_deviation_kind_and_tag():
 def test_the_example_in_the_prompt_is_valid_format():
     """The worked example must parse cleanly, or the prompt would teach an invalid format."""
     ex = FORMAT_BLOCK.split("Example with placeholder tools", 1)[1]
-    turns = re.split(r"\n\s*turn \d+:\s*", "\n" + ex)[1:]
+    heads = re.findall(r"^\[message \d.*\]$", ex, flags=re.M)
+    turns = re.split(r"^\[message \d.*\]$", ex.split("\n\nThink before each step")[0], flags=re.M)[1:]
     assert len(turns) == 5
     calls = ["find_item", "update_item", "unlock_item", "update_item", None]
     msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
-    for i, (body, call) in enumerate(zip(turns, calls)):
-        body = body.split("+ call")[0]
+    for i, (body, head, call) in enumerate(zip(turns, heads, calls)):
+        # the call is named in the heading only: in the WP1 smoke a model copied "+ call X" from the message
+        # text instead of calling the tool
+        assert (f"real tool call of {call}]" in head) if call else ("without a tool call" in head)
+        assert "tool call" not in body and "+ call" not in body
         body = "\n".join(line.strip() for line in body.splitlines())
         m = {"role": "assistant", "content": body}
         if call:

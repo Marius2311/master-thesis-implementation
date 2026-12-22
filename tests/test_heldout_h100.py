@@ -164,7 +164,8 @@ def stub_server():
     class H(BaseHTTPRequestHandler):
         def do_POST(self):
             seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            body = json.dumps({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()
+            body = json.dumps({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                               "usage": {"prompt_tokens": 7, "completion_tokens": 3}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -191,6 +192,19 @@ def test_chat_template_kwargs_reach_the_server(stub_server, monkeypatch):
     make_teacher_call({**cfg, "chat_template_kwargs": {"preserve_thinking": True}})([{"role": "user", "content": "x"}], [])
     assert seen[0]["chat_template_kwargs"] == {"enable_thinking": True}                  # Default unveraendert
     assert seen[1]["chat_template_kwargs"] == {"enable_thinking": True, "preserve_thinking": True}
+
+
+def test_vllm_token_usage_is_collected_per_rollout(stub_server, monkeypatch):
+    """Cost per usable trace (teacher choice, O6) needs the generated tokens of each rollout."""
+    pytest.importorskip("tau2")
+    pytest.importorskip("httpx")
+    _no_proxy(monkeypatch)
+    from sdg_pipeline.db_bahn.rollout import make_teacher_call, resolve_teacher
+    call = make_teacher_call(resolve_teacher({}, stub_server[0], "m"))
+    call([{"role": "user", "content": "x"}], [])
+    call([{"role": "user", "content": "x"}], [])
+    assert call.usage == [(7, 3), (7, 3)]
+    assert make_teacher_call(resolve_teacher({}, stub_server[0], "m")).usage == []   # nothing shared between rollouts
 
 
 # ---- nativer Tool-Modus (Runde 2: gpt-oss, Gemma 4, Muse) ---------------------------------------------------
