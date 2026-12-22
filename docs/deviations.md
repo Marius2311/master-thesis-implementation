@@ -69,6 +69,8 @@ An unplanned action ("departure" until 22 Dec 2026) is an action of the agent th
 |---|---|
 | `deviations` | list of labels; empty means no deviation at a known step |
 | `plan_forks` | steps whose result decides between branches named in the ticket (§4) |
+| `choices` | values of the reference solution that are only examples, with every other right value (§6.1) |
+| `goal_only` | the ticket names only a goal or a problem (§6.1) |
 | `twin_role`, `pair_id` | `manipulated`, `twin` or `none`; the id shared by both members of a pair |
 | `structure` | numbers that describe how much planning the task needs (§6) |
 | `action_injections` | what the harness alters (unplanned actions only) |
@@ -111,17 +113,33 @@ Within every split the deviations are balanced over kinds and recipes, with thes
 
 ## 6. Tasks and their mix
 
-There are 45 templates. A template acts out its reference solution on the real tools (`gen_case.py`), so an answer key can only contain what the tools return. Every ticket describes the goal in the words of a dispatcher; it names no tool, no method and no order of steps.
+There are 57 templates: 45 whose tickets say what to do, and 12 goal-only ones (§6.1). A template acts out its reference solution on the real tools (`gen_case.py`), so an answer key can only contain what the tools return. Every ticket describes the goal in the words of a dispatcher; it names no tool, no method and no order of steps.
 
 **No difficulty levels.** An earlier version sorted the tasks into easy, medium and hard by the length of their reference path and mixed them 20/40/40. In the runs of 22 Dec 2026 these levels did not order the difficulty (Qwen3-4B solved 28% of the easy, 33% of the medium and 39% of the hard tasks), so they are gone. Instead:
 
-- **Every template is about equally frequent in every split.** A split is therefore a fair sample of all kinds of tasks, and no kind dominates the average. Templates that always yield a rejection pair get half the weight, so rejections do not crowd out the other failures.
+- **Every template is about equally frequent in every split.** A split is therefore a fair sample of all kinds of tasks, and no kind dominates the average. The goal-only templates come twice as often, so that they make up about a third of every split. Templates that always yield a rejection pair get half the weight, so rejections do not crowd out the other failures.
 - **The difficulty is checked only as a whole:** the untrained base model should solve 20-50% of the dev tasks. In that run it solved 34% of the previous pool; with equal weight per template it would have been 35%.
 - **What makes a task hard is the deviation.** The comparison of both twins shows this directly.
 
 The answer key keeps numbers that describe a task (`structure`: longest chain of dependent steps, conditions, constraints, values to look up, ruled-out steps). They are no difficulty claim.
 
 **World data:** maintenance orders have a status that fits their due date, assigned drivers have the required qualification, and crew members are on shift where possible. 36 trains still have a crew that is off shift. They are excluded from every task that deals with crew.
+
+### 6.1 Goal-only tickets and several right answers
+
+**Why:** tickets that spell out every condition test how well an agent follows instructions. In practice, and in the harder public benchmarks, a request often names only the goal, and the agent has to work out the steps. Decided by Marius on 22 Dec 2026.
+
+**Goal-only tickets** (`gen_templates_goal.py`, 12 templates, `goal_only: true`) name a problem or a goal and nothing else, for example "The driver of EN 550, Rita Wagner (MA-4577), has dropped out. Please get the train a new one." What has to be done follows from the standards in rule 8 of `policy.md`: a complete crew, a technical fault, a train that is ready to run, the use of workshop time, a status report, onward travel. Everything the grading asks for stands there, so a careful agent can know it. The only thing a ticket may add is the home base, which nobody could guess. Every template has two or three wordings.
+
+**Several right answers** (`choices.py`): if ten people meet all constraints, each of them is right. No rule prefers one of them; the former tie-breaker "smallest employee id" is gone, also from the 45 detailed templates. The same holds for the due date of a repair that only has to happen within three days. It works without a judge:
+
+- The answer key holds one reference solution and, in `choices`, which of its values are only examples and which values are just as right. The list of right people is computed from the world data, not from a search result.
+- Before a run is compared with the reference solution, `resolve` puts the agent's own choice into the reference, if it is a right one. The verifier, the check scoring, the metrics and the search for training data all do this, so another suitable person is no wrong change anywhere.
+- A wrong choice (wrong home base, off duty, missing qualification, the person who dropped out, a date too late) stays different from the reference and fails. If the system refuses the change for good, the final state cannot show the wrong choice, so the attempt itself is checked (`choice_valid`).
+- Where the answer itself is the choice ("give me one person who could step in"), nobody unsuitable may be named along with a suitable person.
+- Only the first right choice that was saved counts. A second driver on the same train is a wrong change, but another person after a change that was not saved is right.
+
+In the small pool, 34% of the tasks are goal-only (test 34%, dev 34%), and 29% have several right answers, a third of them with a detailed ticket. Half of the tasks that name a home base have at least 7 suitable people. Results are reported separately for goal-only tickets (`docs/metrics.md`, family "goal only").
 
 ## 7. Twins, splits and pool sizes
 
@@ -131,7 +149,7 @@ The answer key keeps numbers that describe a task (`structure`: longest chain of
 
 | Profile | Use | Size |
 |---|---|---|
-| `small` | coding, tests, CI, smoke tests, calibration | about 24 tasks per template, 1,098 in total |
+| `small` | coding, tests, CI, smoke tests, calibration | about 20 tasks per template (goal-only: about 40), 1,391 in total; test 388, dev 365 |
 | `full` | the real data generation, run separately | 7,940 groups; test about 1,180 and dev about 935 tasks |
 
 ```bash

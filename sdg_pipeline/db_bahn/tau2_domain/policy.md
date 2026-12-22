@@ -42,9 +42,9 @@ These are the rules of this domain. How to plan, check and revise is described s
 3. **Assignment rules:** Only employees with the role "train driver" may be assigned as train driver;
    for ICE, IC and EC trains they additionally need the matching qualification (ICE/IC/EC). All other
    trains (ECE, RJ, EN) need no additional qualification; ECE does not count as EC. An employee cannot
-   be assigned to the same train twice. If several employees are suitable, any of them is
-   right. If employees are proposed, use them in the given order; if none of them can be assigned,
-   assign a suitable employee from the home base named in the request.
+   be assigned to the same train twice. If several employees are suitable, any of them is right. If
+   employees are proposed, use them in the given order; if none of them can be assigned, assign a
+   suitable employee from the home base named in the request.
 4. **Maintenance rules:** "completed" is a terminal status — completed orders can no longer be
    changed. An order is open if its status is "planned" or "overdue". The most urgent order is the one
    with the highest severity; among equal severity, the one due first. Always give `due_at` as

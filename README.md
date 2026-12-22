@@ -49,7 +49,7 @@ and is judged by the same heldout eval.
 
 ```mermaid
 flowchart TD
-    TASKS["db_bahn task pool<br/>45 templates · frozen world · answer keys by construction"]
+    TASKS["db_bahn task pool<br/>57 templates · frozen world · answer keys by construction"]
     TASKS -->|"ops/gen_traces.sh<br/>teacher vs real tools, verifier-gated"| TRACES["accepted teacher traces<br/>(db leg)"]
     TOOLACE["ToolACE leg"]
     AREAL["AReaL τ² leg"]
@@ -84,7 +84,7 @@ flowchart TD
   Search pages at 10 hits, `mitarbeiter_suchen` resolves ambiguous names, `anschluss_pruefen` does
   transfer-time math; injectable faults include data gaps and **transient errors** (retry mandated
   by policy, never hinted in the ticket).
-- **45 task templates** with **by-construction answer keys** — INFO + ACTION + **REFUSAL** (correct
+- **57 task templates** (12 name only the goal) with **by-construction answer keys** — INFO + ACTION + **REFUSAL** (correct
   answer: change nothing, justify), batch/parallel tickets, iteration-over-hits, aggregation,
   cascades, Umlauf ambiguity, >10-hit refinement. Tickets state goals and anchors, **not
   tool-by-tool recipes**. ~43 % carry faults (`state` / `runtime` / `state+runtime` / `transient`).
@@ -395,8 +395,10 @@ sdg_pipeline/db_bahn/            grounded synthesis
 ├── gen_tasks.py                 template registry, answer keys, splits
 ├── gen_tasks_lib.py             eligibility pools + ticket building blocks
 ├── gen_case.py                  acts out a reference solution, describes its structure
-├── gen_templates.py             ┐ the 45 templates
-├── gen_templates_long.py        ┘ (long: 5-10 dependent steps)
+├── gen_templates.py             ┐ the 57 templates
+├── gen_templates_long.py        │ (long: 5-10 dependent steps)
+├── gen_templates_goal.py        ┘ (goal-only tickets)
+├── choices.py                   tasks with several right answers
 ├── deviations.py                deviation recipes, labels, twins and their independent check
 ├── action_injection.py          unplanned actions: the harness alters the agent's call
 ├── rollout.py                   rollouts vs the real tools

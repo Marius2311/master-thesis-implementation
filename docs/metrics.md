@@ -59,6 +59,7 @@ Every metric is a sum of numerators divided by a sum of denominators over the ru
 - **Necessary** are all changes and all distinct reads of a required tool, except re-reads that only confirm a change.
 - **Undecided** is everything between the two columns, e.g. another order, another value, an additional change, a step in free words, or a second call that one step announces.
 - **What a plan can know:** it is written before the first result. A manipulated task is therefore compared with the path of its unmanipulated twin. As long as the result that decides a condition of the ticket is still to come, a plan or revision for either case is accepted, but one that prepares for neither is not.
+- **Several right answers:** the reference solution first takes over the right values the run chose or the plan states (`docs/deviations.md` §6.1). The judge gets the other right values as a note under the reference solution.
 - **Next stop:** the timetable of the train is accepted in place of its position, with the same two exceptions as in the verifier (`trajectory_reward.py`).
 - **Values:** a placeholder ("id from step 1") fits every value. A stated value that differs is never confirmed.
 - **State of a revision:** reads that already delivered their result need no step.

@@ -47,7 +47,7 @@ At a **condition of the ticket** (`plan_forks`) the truth depends on the agent's
 They are labelled from the reference solution alone (D7), and only where it leaves no doubt:
 
 - **`own_error`:** a call returns an error that was not injected. The reference path contains no such error.
-- **`wrong_write`:** a change the reference solution does not contain, or the same order created twice. Only the first one is labelled. Changes after it, or after an unreported injected deviation, are its consequence.
+- **`wrong_write`:** a change that no right solution contains, or the same order created twice. If several people or dates are right, the reference first takes over the agent's own right choice (`docs/deviations.md` §6.1). Only the first one is labelled. Changes after it, or after an unreported injected deviation, are its consequence.
 
 A different **read** is not labelled, because several reads can lead to the same solution. A **missing** change has no step it could be attached to; it shows in the outcome. `self_caused=False` leaves these labels out (ablation "injected deviations only").
 
