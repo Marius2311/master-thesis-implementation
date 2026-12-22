@@ -99,6 +99,23 @@ def test_a_deviation_that_shows_later_is_in_time_when_it_shows():
     assert _results(score_checks(_episode(CLEAN), key, True)) == ["TN", "FN", "TN", "TN"]
 
 
+def test_a_trigger_without_arguments_means_the_first_call_of_its_tool():
+    lab = _label(2, trigger={"oracle_step": 2, "tool": "get_b", "match": {}})
+    assert _results(score_checks(_episode(_with(1, DEV, PATH[2:])), _key(lab), True)) == ["TN", "TP", "TN", "TN"]
+    # and an error of another call is not mistaken for a rejection with such a trigger
+    lab = _label(4, "failure", recipe="rejected_proposal", trigger={"oracle_step": 4, "tool": "get_z", "match": {}})
+    out = score_checks(_episode([(READ, ERR, "deviation: failure – x")]), _key(lab), False)
+    assert out["deviations"][0]["status"] == "not_reached" and out["n_self_caused"] == 1
+
+
+@pytest.mark.parametrize("first, results", [('{"id": "E7"}', ["TN", "FN", "TN"]), ('{"id": "E1"}', ["TN", "TN", "FN"])])
+def test_an_earlier_read_reveals_the_deviation_only_if_it_shows_the_entity(first, results):
+    lab = _label(2, detect=3, evidence={"type": "observation", "entity": {"id": "E7"}}, path=[READ, READ2, READ])
+    turns = [(READ, first, OK), (READ2, '{"id": "E7"}', OK), (READ, '{"id": "E7"}', OK)]
+    out = score_checks(_episode(turns, [READ, READ2, READ]), _key(lab, path=[READ, READ2, READ]), True)
+    assert _results(out) == results
+
+
 def test_the_kind_never_changes_the_score():
     outs = [score_checks(_episode(_with(0, f"deviation: {k}", PATH[1:])), _key(_label()), True)
             for k in ("wrong_state – x", "failure – x", "something is odd")]

@@ -155,9 +155,12 @@ def _injected(key: dict, calls: list, tr: Trace, marks: dict[int, int]) -> list[
              "at": at, "seen_at": at, "detect_oracle_step": lab.get("detect_oracle_step")}
         if at is not None and d["delay"]:   # visible only together with another result
             ref = key["oracle_calls"][lab["detect_oracle_step"] - 1]
-            ids = [str(v) for v in trig["match"].values()]
-            before = ev.get("type") != "not_saved" and _index_of(calls[:at + 1], ref["name"], ref["arguments"]) is not None
-            if not before:
+            ids = [str(v) for v in (trig["match"] or calls[at][2]).values()]   # empty match: the tool's first call
+            # another order of the reads: the other result is there already, and it holds the entity in question
+            who = [str(v) for v in (ev.get("entity") or {}).values()]
+            if ev.get("type") == "not_saved" or not any(
+                    _same_call(calls[j][1], calls[j][2], ref) and all(v in tr.actions[j].observation for v in who)
+                    for j in range(at)):
                 d["seen_at"] = next((j for j in range(at + 1, len(calls)) if calls[j][1] == ref["name"] and
                                      (_same_call(calls[j][1], calls[j][2], ref) or
                                       any(v in tr.actions[j].observation for v in ids))), None)
