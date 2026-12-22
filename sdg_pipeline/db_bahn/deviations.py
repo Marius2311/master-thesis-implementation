@@ -49,13 +49,14 @@ import re
 from collections import Counter
 from typing import Any, Callable, Optional
 
+from agent_format.spec import DEVIATION_KINDS
 from sdg_pipeline.db_bahn.action_injection import ActionInjector, call_matches
 from sdg_pipeline.db_bahn.gen_case import WRITE_TOOLS, leaves
 from sdg_pipeline.db_bahn.gen_tasks_lib import inj_call
 from sdg_pipeline.db_bahn.seed_worldstate import SIM_DATE, SIM_NOW, rng
 from sdg_pipeline.db_bahn.tau2_domain.tools import BahnTools, TERMINAL_STATUS
 
-KINDS = ("failure", "departure", "wrong_state", "plan_mismatch")
+KINDS = DEVIATION_KINDS
 RECIPES = {
     "failure": ("rejected_proposal", "transient", "permission_denied", "missing_prerequisite", "malformed_response"),
     "departure": ("wrong_argument", "skipped_step", "wrong_tool"),

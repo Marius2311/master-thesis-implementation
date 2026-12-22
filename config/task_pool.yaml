@@ -17,8 +17,8 @@ profiles:
     max_per_template: 24   # eligible tasks generated per template to choose from
     enforce: false         # targets below are only reported
   full:                    # the real data generation, run separately
-    groups: {test: 465, dev: 365, rl_train: 900, sft_train: 5900}
-    pair_share: {test: 0.75, dev: 0.80, rl_train: 0.35, sft_train: 0.35}
+    groups: {test: 640, dev: 500, rl_train: 900, sft_train: 5900}
+    pair_share: {test: 0.84, dev: 0.87, rl_train: 0.35, sft_train: 0.35}
     max_per_template: 420
     enforce: true          # the build fails if a target is missed
 

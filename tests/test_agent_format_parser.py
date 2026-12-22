@@ -174,9 +174,66 @@ def test_ok_followed_by_a_revision_is_a_format_error():
     first, last = (A(PLAN2, ("get_delay", {})), ["{}"]), A('<check step="2">ok</check> x')
     assert _errors(first, (A('<check step="1">ok</check>' + rev, ("get_timetable", {})), ["{}"]), last) == [
         "revise_without_deviation"]
-    for kind in ("wrong_state – ", "failure – ", "departure – ", ""):   # any reported deviation justifies the revision
+    for kind in ("plan_mismatch – ", "wrong_state – ", "failure – ", "departure – ", ""):   # any reported deviation justifies the revision
         dev = f'<check step="1">deviation: {kind}the driver lacks the qualification, so step 2 is impossible</check>'
         assert _errors(first, (A(dev + rev, ("get_timetable", {})), ["{}"]), last) == [], kind
+    tr = parse_trace(episode(first, A('<check step="1">deviation: plan mismatch – no case for this</check> x')))
+    assert tr.checks[0].kind == "plan_mismatch"
+
+
+# ----------------------------------------------------------------------------- "if … otherwise …" steps
+BRANCH = """<plan>
+1. get_employee(Meier) | expect: his qualifications
+2. if qualified: assign_crew(Meier), otherwise: search_employees(qualification="ICE") | expect: the assignment or the candidates
+3. if step 2 was a search: assign_crew(first hit), otherwise: nothing | expect: the assignment
+4. get_train_crew(x) | expect: the new driver
+</plan>"""
+LOOK = (A(BRANCH, ("get_employee", {})), ["{}"])
+ASSIGN, SEARCH, CREW = ("assign_crew", {}), ("search_employees", {}), ("get_train_crew", {})
+
+
+def _ok(k, *calls):
+    return (A(f'<check step="{k}">ok</check>', *calls), ["{}"] * len(calls))
+
+
+def test_following_either_foreseen_case_is_ok_and_planned():
+    """Marius, 21 Dec 2026: a foreseeable fork belongs into the plan; taking a planned case is no deviation."""
+    tr = parse_trace(episode(LOOK, _ok(1, SEARCH), _ok(2, ASSIGN), _ok(3, CREW), A('<check step="4">ok</check> x')))
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
+    # the other case: step 3 is "nothing" -> passed over without a check, step numbers stay those of the plan
+    tr = parse_trace(episode(LOOK, _ok(1, ASSIGN), _ok(2, CREW), A('<check step="4">ok</check> x')))
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
+    assert [a.step for a in tr.actions] == [1, 2, 4]
+
+
+def test_a_trailing_if_step_without_a_call_is_a_completed_plan():
+    plan = "<plan>\n1. get_delay(x) | expect: minutes\n2. if 30 or more: schedule(x) | expect: the order\n</plan>"
+    tr = parse_trace(episode((A(plan, D), ["{}"]), A('<check step="1">ok</check> On time, nothing scheduled.')))
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
+
+
+def test_if_step_with_a_call_in_every_case_cannot_be_passed_over():
+    plan = "<plan>\n1. if a: f(x), otherwise: g(x) | expect: y\n2. h(x) | expect: y\n</plan>"
+    tr = parse_trace(episode((A(plan, ("h", {})), ["{}"]), A('<check step="1">ok</check> x')))
+    assert tr.format_valid and codes(tr.behavior_flags) == ["plan_not_completed"]
+
+
+def test_if_step_needs_one_call_per_case():
+    for action, ok in [("if both ids match: schedule(vehicle (step 1), f(x))", True),
+                       ("If due before 12:00: f(x); otherwise: g(y)", True),
+                       ("if a: f(x), otherwise if b: g(x), otherwise: nothing", True),
+                       ("if a: f(x), else no change", True), ("if a (b), then f(x)", True),
+                       ('if a: f("or otherwise, g(x)"), otherwise: g(x)', True),
+                       ("if a: f(x) and g(x), otherwise: nothing", False), ("if a: f(x), otherwise: g(x), then h(x)", False),
+                       ("if a: assign the driver", False), ("if a: f(x), otherwise: find another driver", False)]:
+        tr = parse_trace(episode((A(f"<plan>\n1. {action} | expect: x\n</plan>", ("f", {})), ["{}"])))
+        assert ("malformed_if" not in codes(tr.format_errors)) is ok, (action, tr.format_errors)
+
+
+def test_for_each_step_may_carry_a_condition():
+    plan = "<plan>\n1. list(x) | expect: orders\n2. for each order from step 1: if not completed: set_status(id) | expect: done\n</plan>"
+    tr = parse_trace(episode((A(plan, ("list", {})), ["{}"]), _ok(1, ("set_status", {}), ("set_status", {})), A(OKS + " x")))
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
 
 
 # ----------------------------------------------------------------------------- "for each" steps

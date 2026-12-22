@@ -19,7 +19,8 @@ Two kinds of findings are kept apart:
 Step semantics (docs/agent-format.md): tool calls execute the steps of the currently valid plan in order;
 a turn with several calls executes consecutive steps. A "for each" step (number of calls unknown when planning)
 names one tool and takes every call of that tool until another tool is called or a revision ends it; its calls
-are the items k.1, k.2, …, each with its own check. The next assistant turn must check exactly the steps
+are the items k.1, k.2, …, each with its own check. An "if … otherwise …" step holds one call per case, so whichever
+case applies is one planned call; if a case is "nothing", the step is passed over without a check. The next assistant turn must check exactly the steps
 executed in the previous turn. `<revise from="k">` replaces steps k.. of the current plan; if k is not
 after the next pending step, execution continues at step k (a retry or a re-plan of executed steps).
 
@@ -38,8 +39,8 @@ import json
 from dataclasses import asdict, dataclass, field
 
 from agent_format.spec import (
-    CHECK_DEV_BARE_RE, CHECK_DEV_NOKIND_RE, CHECK_DEV_RE, CHECK_OK_RE, CHECK_RE, FOR_EACH_RE, PLAN_RE, REVISE_RE,
-    STEP_NO_EXPECT_RE, STEP_RE, TAG_CLOSE_RE, TAG_OPEN_RE, TOOL_MARKUP_RE, answer_text, for_each_tool, normalize_kind,
+    CHECK_DEV_BARE_RE, CHECK_DEV_NOKIND_RE, CHECK_DEV_RE, CHECK_OK_RE, CHECK_RE, FOR_EACH_RE, IF_RE, PLAN_RE, REVISE_RE,
+    STEP_NO_EXPECT_RE, STEP_RE, TAG_CLOSE_RE, TAG_OPEN_RE, TOOL_MARKUP_RE, answer_text, for_each_tool, if_tools, normalize_kind,
     strip_think)
 
 
@@ -49,6 +50,7 @@ class Step:
     action: str
     expect: str
     each_tool: str | None = None   # the tool of a "for each" step, None for a normal step (= one call)
+    skip_unless: tuple[str, ...] | None = None   # an "if" step that may pass without a call: the tools of its cases
 
 
 @dataclass
@@ -126,12 +128,18 @@ def _parse_steps(body: str, first: int, turn: int, where: str, errors: list[Find
             continue
         m = STEP_RE.match(line)
         if m:
-            action, tool = m.group(2).strip(), None
+            action, tool, skip_unless = m.group(2).strip(), None, None
             if FOR_EACH_RE.match(action):
                 tool = for_each_tool(action)
                 if tool is None:   # its calls cannot be matched to the step without exactly one tool
                     errors.append(Finding("malformed_for_each", turn, f"{where}: {line.strip()[:120]}"))
-            steps.append(Step(int(m.group(1)), action, m.group(3).strip(), tool))
+            elif IF_RE.match(action):
+                cases = if_tools(action)
+                if cases is None:
+                    errors.append(Finding("malformed_if", turn, f"{where}: {line.strip()[:120]}"))
+                elif cases[1]:
+                    skip_unless = cases[0]
+            steps.append(Step(int(m.group(1)), action, m.group(3).strip(), tool, skip_unless))
         elif STEP_NO_EXPECT_RE.match(line):
             errors.append(Finding("step_without_expect", turn, f"{where}: {line.strip()[:120]}"))
             steps.append(Step(int(STEP_NO_EXPECT_RE.match(line).group(1)), line.strip(), ""))
@@ -272,9 +280,11 @@ def parse_trace(messages: list[dict]) -> Trace:
             step = item = None
             if tr.plan_versions:
                 # another tool than the one of the "for each" step: the step is over, or had nothing to do
-                while (next_step <= len(plan) and (each := plan[next_step - 1].each_tool)
-                       and each != fn.get("name") and (items or next_step < len(plan))):
-                    if not items:
+                # (likewise an "if" step whose case is "nothing": foreseen by the plan, so not even a flag)
+                while (next_step <= len(plan) and (items or next_step < len(plan))
+                       and (own := plan[next_step - 1].skip_unless or (plan[next_step - 1].each_tool,)) != (None,)
+                       and fn.get("name") not in own):
+                    if not items and plan[next_step - 1].each_tool:
                         flags.append(Finding("for_each_not_executed", turn, f"step {next_step}"))
                     next_step, items = next_step + 1, 0
                 step = next_step
@@ -293,6 +303,8 @@ def parse_trace(messages: list[dict]) -> Trace:
         if not calls:   # the final turn of an episode (or a turn that ends it)
             tr.final_answer = answer_text(visible)
             first_open = next_step + bool(items)   # a "for each" step with at least one call counts as executed
+            while first_open <= len(plan) and plan[first_open - 1].skip_unless:   # its case was "nothing"
+                first_open += 1
             if tr.plan_versions and first_open <= len(plan):
                 flags.append(Finding("plan_not_completed", turn, f"steps {first_open}..{len(plan)} not executed"))
 
