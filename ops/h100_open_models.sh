@@ -4,7 +4,7 @@
 #
 # Je Modell:  Download (das naechste laedt im Hintergrund vor)
 #          -> Smoke: bakeoff_dev, K=1, plus Gate (evaluation/heldout_gate.py smoke: Fehler, truncated, Think, Tool-Calls)
-#          -> K=8 auf heldout_eval (ops/eval_heldout.sh SERVE=venv MLFLOW=0; Protokoll wie die K=8-Serie)
+#          -> K=8 auf dev (ops/eval_heldout.sh SERVE=venv MLFLOW=0; Protokoll wie die K=8-Serie)
 #          -> Ergebnis-Tar + sha256 nach $OUTDIR -> Gewichte loeschen.
 # Eintrag 0 = Eichlauf Qwen3-4B: statt Smoke ein Vergleich mit der GB10-Referenz (heldout_gate.py calib);
 # faellt die Eichung durch, bricht die Kette ab (dann stimmt etwas an Rechner/Setup nicht).
@@ -136,7 +136,7 @@ USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -
   "$VLLM_BIN" --version 2>/dev/null | tail -1 | sed 's/^/vllm /'; git -C "$REPO" rev-parse HEAD 2>/dev/null || echo "kein git"; } > logs/h100_env.txt
 log "Kette gestartet ($(tr '\n' ' ' < logs/h100_env.txt))"
 
-N_SMOKE=$(split_n bakeoff_dev); N_K8=$(( $(split_n heldout_eval) * 8 ))
+N_SMOKE=$(split_n bakeoff_dev); N_K8=$(( $(split_n dev) * 8 ))
 BG_PID=""; BG_REPO=""
 
 for i in "${!MODELS[@]}"; do
@@ -203,7 +203,7 @@ for i in "${!MODELS[@]}"; do
   # -- K=8 (frisch oder Fortsetzung) --
   if [ "$(rows "$K8_OUT")" -lt "$N_K8" ]; then
     RES=0; [ -f "$K8_OUT" ] && [ -f "$K8_OUT.meta.json" ] && [ "$(rows "$K8_OUT")" -gt 0 ] && RES=1
-    log "$LABEL: K=8 auf heldout_eval (EVAL_CONC $CONC, RESUME=$RES)"
+    log "$LABEL: K=8 auf dev (EVAL_CONC $CONC, RESUME=$RES)"
     env "${RUN_ENV[@]}" K=8 EVAL_CONC="$CONC" EVAL_TIMEOUT=259200 RESUME=$RES \
       bash ops/eval_heldout.sh "$REPO_ID" "$LABEL" >>"logs/h100_${LABEL}.log" 2>&1
   fi

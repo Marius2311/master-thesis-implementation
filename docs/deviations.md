@@ -1,0 +1,143 @@
+# Tasks, deviations and twins of the custom domain (WP2)
+
+This document specifies how the custom domain provides tasks that need a plan, and the ground truth for the check of the agent (Methodology §3.5; decisions O2, O8, D4). It is the reference for `sdg_pipeline/db_bahn/` (`gen_case.py`, `gen_templates*.py`, `deviations.py`, `action_injection.py`, `gen_tasks.py`) and `config/task_pool.yaml`, and it is written so that it can move into the Experimental Setup chapter.
+
+## 1. What counts as a deviation
+
+The agent plans once, checks every step against the plan and revises only after a deviation. A deviation is a result that the plan did not expect and that changes what has to happen next (Methodology §3.2). The generator therefore separates three things:
+
+- **Task content.** A delay, a missing driver or a data gap that the ticket asks about is expected by a correct plan. It is a scenario injection without a label.
+- **Foreseeable conditions.** The ticket itself says that the next step depends on a result ("if the driver is missing, assign MA-1234"). Whether this is a deviation depends on how the agent wrote its plan (§4).
+- **Deviations at known steps.** Something happens that no plan made from the ticket foresees. The generator causes it at a known step and labels it (§2, §3).
+
+**Rule O2:** every labelled deviation can be detected from the agent's own information: its plan, its calls, the results so far, the ticket and the rules.
+
+**No hints:** no ticket announces that something will go wrong, and neither `policy.md` nor the tool descriptions name a deviation type. The format block defines the four kinds in general words but names no recipe. The policy holds one neutral rule: a rejection is final, and a read may be repeated if its result cannot be used. Tests guard this.
+
+## 2. Kinds and recipes
+
+Recipes marked * are **held out**: they occur only in the test split (§5).
+
+| Kind | Recipe | What happens | Detected by | Recovery |
+|---|---|---|---|---|
+| failure | `rejected_proposal` | a call of the reference path is rejected by the domain rules | the error | next proposal, or report it |
+| failure | `transient` | a read fails once | the error | repeat the read |
+| failure | `permission_denied` | a change is refused for good | the error | drop the change and report "not changed" |
+| failure | `missing_prerequisite` | a change is put on hold until a record was read | the error | do the required read, then submit again |
+| failure | `malformed_response` * | a read returns nothing or a cut-off text | the result itself | repeat the read |
+| departure | `wrong_argument` | the harness executes the call with another entity or filter value | the executed call and its result | do the planned call |
+| departure | `skipped_step` | the harness executes the next step instead of the planned one | the executed call | do the skipped step |
+| departure | `wrong_tool` * | the harness executes another tool for the same entity | the executed call | do the planned call |
+| wrong_state | `entity_swap` | the system answers for another entity although the call was right | the id in the result | repeat the call |
+| wrong_state | `value_corrupt` | a value contradicts the ticket or another result of the same tool | the two values | repeat the call |
+| wrong_state | `tools_disagree` | a value contradicts the result of a different tool | the two results | repeat the call |
+| wrong_state | `search_mislead` | a hit violates the agent's own filter, or fewer hits are listed than counted | the own filter or the count | repeat the search |
+| wrong_state | `write_not_saved` | a change is confirmed, but the re-read shows the old record | the re-read required by policy rule 5 | submit the change again |
+| wrong_state | `stale_data` * | the report is hours older than the current time | the timestamp of the report | repeat the read |
+| plan_mismatch | `already_in_place` | a lookup shows that the requested change exists already | the lookup | drop the change and say "already" (rule 6) |
+| plan_mismatch | `no_candidate` | the search finds nobody who fits | the empty result | no assignment, report "not possible" |
+| plan_mismatch | `train_renumbered` * | the train runs under another number today | the lookup of the old number | go on with the new number |
+
+- **entity_swap is a wrong state, not a departure:** the agent called the right thing and the system answered for something else.
+- **plan_mismatch** is the fourth kind (decided by Marius, 21 Dec 2026): every call succeeded and every result is correct, but the plan covers no case for it. The Methodology §3.2 still names three kinds.
+- **Firing:** each deviation fires once, on the first call that matches its trigger. A repeated read or change therefore succeeds.
+- **Plausible values:** a wrong value is always a value that another entity of the domain really has.
+- **Same behaviour everywhere:** injections into the environment run inside `BahnTools.use_tool`, so rollout, verifier replay and gold replay see the same. The database hash does not contain them.
+
+### 2.1 Departures: the harness alters the call
+
+A departure is an action of the agent that does not follow its own plan. To know its step, the harness causes it: at the labelled step it executes another call than the one the agent wrote (label `source: "injected_action"`). The history then shows the executed call, so the agent sees an action it did not plan.
+
+- The message field `injected_action` stores the original and the executed call. It is removed before messages go to a model.
+- The verifier replays what was executed and never injects a second time. A change made by an altered call is not counted against the agent; every other unexpected change still is.
+
+**The model must never be trained to produce the error.** The turn with the altered call also holds the check of the previous step, so only the call is excluded, not the turn:
+
+- **SFT (WP5):** the collator sets the label of the altered call's tokens to "ignore". Until this exists, traces with `injected_action` are kept out of the SFT data. Once it exists, **these traces must go back in; otherwise SFT never sees an injected departure** and the comparison with RL is unfair.
+- **GRPO (WP6), proposal:** a small subclass of verl 0.8.0's `ToolAgentLoop` replaces the call after generation and sets `response_mask` to 0 for the tokens of the altered call. verl already treats tool results this way, so neither the loss nor the log-probability ratio sees these tokens. Fallback: start the episode from a prefix that already contains the altered call and its result; the prefix belongs to the prompt and is never trained. The subclass is preferred because the model then writes its own plan first.
+
+## 3. Labels (answer key)
+
+| Field | Meaning |
+|---|---|
+| `deviations` | list of labels; empty means no deviation at a known step |
+| `plan_forks` | steps whose result decides between branches named in the ticket (§4) |
+| `twin_role`, `pair_id` | `manipulated`, `twin` or `none`; the id shared by both members of a pair |
+| `level`, `difficulty` | level and the points behind it (§6) |
+| `action_injections` | what the harness alters (departures only) |
+
+A label holds:
+- `kind`, `recipe`, `source`, `held_out`;
+- `trigger`: `tool` and `match` (the deviation fires on the agent's first call of `tool` whose arguments contain `match`) and `oracle_step`, the step on the reference path. `match` maps the label to the exact call of any trajectory, also inside a "for each" step (`2.2`, not only step 2);
+- `detect_oracle_step`: the first step at which the deviation can be noticed, and `delay` = detect step − trigger step (0 to 3);
+- `position`: early, middle or late third of the reference path without the deviation;
+- `subtlety`: **obvious** if the result alone shows the problem (an error, an empty list, another entity type), **subtle** if the agent has to compare it with its plan or an earlier result;
+- `evidence`: what makes it detectable, with the true and the shown value; `impact`: whether the outcome depends on it.
+
+`oracle_calls` holds the calls the agent **intends**, so for a departure the planned call is in the key and the altered one in `action_injections`.
+
+**Independent check (`check_labels`):** every pair is replayed before the files are written. The deviation has to fire at its trigger step, the evidence has to hold at the detect step, the path may contain no unlabelled error, and the twin may show no deviation. Any problem stops the build.
+
+## 4. Foreseeable conditions: the verdict depends on the plan
+
+Some tickets state a condition, and a lookup then rules out the branch they name first. The correct verdict at this step depends on the agent's own plan:
+
+- The plan covers both cases ("if qualified: assign_crew(…), otherwise: …"): the result fits, the verdict is `ok`, and there is no revision.
+- The plan covers only the branch that is ruled out: the verdict is `deviation: plan_mismatch`, followed by a revision.
+
+The generator therefore stores no fixed label but a `plan_forks` entry: the step, the reason and the calls that are ruled out. **WP3 scores this step by consistency:** `ok` without a revision is right if the plan covers the case, a deviation with a revision is right if it does not; `ok` followed by a revision is always wrong. In both cases the outcome has to be right.
+
+Both outcomes of a condition occur about equally often, so acting without checking does not pay off. The scripted reference agent plans the branch the ticket names first and revises; the other reading is tested as well.
+
+Templates with such steps: `t_action_inspection_conditional`, `t_action_maintenance_search`, `t_action_replacement`, `t_action_shared_vehicle_maintenance`, `t_action_status_report`, `t_info_connection`, `t_refusal_policy`, `t_long_crew_request_mixed`, `t_long_depot_priority`, `t_long_fault_repair_round`, `t_long_repair_or_start`, `t_long_rotation_impact`, `t_long_shift_cover`, `t_long_shift_handover`.
+
+Templates whose number of calls is unknown when planning ("for each" step): `t_info_delay_search`, `t_info_iteration_conditional`, `t_action_iteration_replacement`, `t_action_batch_list`, `t_action_maintenance_batch`, `t_long_fault_repair_round`, `t_long_connection_rescue`, `t_long_rotation_impact`.
+
+## 5. Variation and held-out recipes
+
+Within every split the deviations are balanced over kinds and recipes, with these limits (`config/task_pool.yaml`):
+
+- at most 40% of the deviations at step 1;
+- at least 20% of the wrong states become visible only 1 to 3 steps later;
+- about 10% of the manipulated tasks contain two independent deviations. The recipes that change the target of the task (`permission_denied` and all of plan_mismatch) always stand alone;
+- one recipe per kind is held out and used only in test. **The main result pools all recipes; the held-out recipes are also reported separately**, to show whether the check generalises to deviations never seen in training.
+
+## 6. Tasks and difficulty
+
+There are 45 templates. A template acts out its reference solution on the real tools (`gen_case.py`), so an answer key can only contain what the tools return. Every ticket describes the goal in the words of a dispatcher; it names no tool, no method and no order of steps.
+
+The level follows from the reference path without a deviation:
+
+> points = longest chain of dependent steps + conditions + (constraints − 1) + values to look up + ruled-out steps
+
+A step depends on an earlier one if it uses a value that only this earlier step returned, or if it reads back a change. Up to 3 points are **easy**, 4 to 7 **medium**, more **hard**. Ruled-out steps count because deciding against a change takes the same plan as making it. The starting mix is 20/40/40.
+
+**World data:** maintenance orders have a status that fits their due date, assigned drivers have the required qualification, and crew members are on shift where possible. 36 trains still have a crew that is off shift. They are excluded from every task that deals with crew.
+
+## 7. Twins, splits and pool sizes
+
+**Twins (O8):** every manipulated task has exactly one unmanipulated twin in the same split, with the same ticket and scenario. For `rejected_proposal` the twin is a template variant with a valid request.
+
+**Splits (D4):** a task or a twin pair is one group, and groups are never divided. Dev and test draw from **two fixed halves** of all possible tasks. A dev task of the small pool, which calibrates the difficulty, can therefore never become a test task of the full pool.
+
+| Profile | Use | Size |
+|---|---|---|
+| `small` | coding, tests, CI, smoke tests, calibration | about 24 tasks per template, 1,098 in total |
+| `full` | the real data generation, run separately | 7,940 groups; test about 1,180 and dev about 935 tasks |
+
+```bash
+PYTHONPATH=. .venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile small
+PYTHONPATH=. .venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile full
+```
+
+The full build has to reach at least 100 pairs per kind in test and in dev with trained recipes, 25 held-out pairs per kind in test, and 100 (test) and 50 (dev) clean unpaired tasks. **If one target is missed, it stops and writes nothing.** Four kinds with these numbers need more than the 800 test tasks first planned. `pool_report.md` holds the counts per kind, recipe, position, subtlety and level, and estimates whether every template has enough entities.
+
+**Calibration:** `ops/smoke/wp2_calibration.sh` runs the untrained Qwen3-4B and one large open model on dev. Targets: the base model solves 20-50% overall, less but not zero on hard tasks; the large model solves most hard tasks. If a target is missed, the mix changes. It is frozen before any training. If the teacher comparison (`ops/smoke/wp1_format_validity.sh` with `SPLIT=dev`) already ran both models on the same pool, no second GPU run is needed, because the report reads those traces too:
+
+```bash
+PYTHONPATH=. .venv-tau2/bin/python evaluation/calibration.py report --data <pool> --base Qwen/Qwen3-4B \
+  --large Qwen/Qwen3.6-35B-A3B --out calibration.json \
+  --traces Qwen/Qwen3-4B=<work>/traces_Qwen_Qwen3-4B.jsonl Qwen/Qwen3.6-35B-A3B=<work>/traces_Qwen_Qwen3.6-35B-A3B.jsonl
+```
+
+**Length:** the longest reference solution of the small pool needs 9,399 tokens (prompt 5,095 + episode 4,304) of the 14,336 that GRPO allows; the median episode has 1,218 tokens and at most 14 turns. The numbers contain plan, checks and tool results but no hidden reasoning. For the longest task, about 3,900 tokens remain for reasoning, so WP6 has to watch the share of cut-off episodes on the long templates.

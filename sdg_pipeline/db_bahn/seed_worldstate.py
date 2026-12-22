@@ -232,10 +232,21 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
     for i, v in enumerate(vehicles):
         r = rng(seed, "maint", v["vehicle_id"])
         for _ in range(r.choice([1, 1, 2, 2, 3])):
-            due = datetime.combine(sim, datetime.min.time()) + timedelta(hours=r.randint(-48, 120))
+            hours = r.randint(-48, 120)
+            mtype, status = r.choice(MAINT_TYPES), r.choice(MAINT_STATUS)
+            # status and due date must agree at the sim clock: only an overdue order may be past due and
+            # still open. Otherwise the world itself would contradict what an agent reads, and a check
+            # could not tell that from an injected deviation (WP2). A completed order may have any date.
+            now_h = now_sec // 3600
+            rd = rng(seed, "maint_due", len(maintenance))
+            if status == "overdue" and hours >= now_h:
+                hours = rd.randint(-48, now_h - 1)
+            elif status in ("planned", "in_progress") and hours <= now_h:
+                hours = rd.randint(now_h + 1, 120)
+            due = datetime.combine(sim, datetime.min.time()) + timedelta(hours=hours)
             maintenance.append({
                 "order_id": f"WO-{2026}-{len(maintenance) + 1000}", "vehicle_id": v["vehicle_id"],
-                "type": r.choice(MAINT_TYPES), "status": r.choice(MAINT_STATUS),
+                "type": mtype, "status": status,
                 "depot": v["home_depot"], "due_at": due.strftime("%Y-%m-%d %H:%M"),
                 "severity": r.choice(["low", "medium", "high"])})
 
@@ -252,13 +263,27 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
                        "start": f"{start:02d}:00", "end": f"{min(23, start + 8):02d}:00",
                        "base": employees[-1]["home_base"]})
 
-    # assignments: 1 train driver + 1-2 conductors per trip (seeded from the employee pool)
-    lok = [e["emp_id"] for e in employees if e["role"] == "train driver"] or [e["emp_id"] for e in employees]
-    zub = [e["emp_id"] for e in employees if e["role"] == "conductor"] or lok
+    # assignments: 1 train driver + 1-2 different conductors per trip (seeded from the employee pool).
+    # The world must not contradict the rules by itself (WP2): an assigned driver holds the qualification
+    # the policy demands for the product (rule 3), and the whole crew is on shift when the train departs.
+    # Where nobody suitable is on shift (departures outside every shift window) the crew is drawn as if the
+    # time did not matter; off_shift_trips() counts these trains, nothing is forced.
+    span = {s["emp_id"]: (s["start"], s["end"]) for s in shifts}
+    drivers = [e for e in employees if e["role"] == "train driver"] or employees
+    conductors = [e["emp_id"] for e in employees if e["role"] == "conductor"] or [e["emp_id"] for e in drivers]
+    qualified = {q: ids for q in ("ICE", "IC", "EC")
+                 if (ids := [e["emp_id"] for e in drivers if q in e["qualifications"]])}
+
+    def on_shift(ids: list[str], dep: str) -> list[str]:
+        return [i for i in ids if span[i][0] <= dep <= span[i][1]] or ids
+
     assignments = []
     for t in trips:
         r = rng(seed, "assign", t["trip_id"])
-        crew = [(r.choice(lok), "train driver")] + [(r.choice(zub), "conductor") for _ in range(r.randint(1, 2))]
+        fit = on_shift(qualified.get(t["product"], [e["emp_id"] for e in drivers]), t["dep_time"])
+        crew = [(r.choice(fit), "train driver")]
+        zub = on_shift(conductors, t["dep_time"])
+        crew += [(emp, "conductor") for emp in r.sample(zub, min(len(zub), r.randint(1, 2)))]
         for emp, role in crew:
             assignments.append({"assignment_id": f"AS-{len(assignments)}", "trip_id": t["trip_id"],
                                 "emp_id": emp, "role": role})
@@ -266,6 +291,14 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
     return {"vehicles": vehicles, "delays": delays, "positions": positions,
             "maintenance_orders": maintenance, "employees": employees, "shifts": shifts,
             "assignments": assignments}
+
+
+def off_shift_trips(trips: list[dict], shifts: list[dict], assignments: list[dict]) -> list[str]:
+    """Trains with at least one crew member who is not on shift at the scheduled departure."""
+    span = {s["emp_id"]: (s["start"], s["end"]) for s in shifts}
+    dep = {t["trip_id"]: t["dep_time"] for t in trips}
+    return sorted({a["trip_id"] for a in assignments
+                   if not span[a["emp_id"]][0] <= dep[a["trip_id"]] <= span[a["emp_id"]][1]})
 
 
 def main():
@@ -287,6 +320,7 @@ def main():
 
     # entity tables -> dict keyed by pk (tau2 DB idiom + O(1) lookup); relational tables -> list
     db = {"meta": {"seed": args.seed, "sim_date": args.sim_date, "sim_now": SIM_NOW,
+                   "n_orders": len(synth["maintenance_orders"]),  # seeded orders; later ids are new (get_hash)
                    "source": "gtfs.de de_fv (CC-BY-4.0); synthetic tables are MOCK",
                    "attribution": "Schedule/station data © gtfs.de / DELFI e.V., CC-BY-4.0"},
           "stations": keyed(real["stations"], "station_id"),
@@ -306,6 +340,8 @@ def main():
     digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     counts = {k: len(v) for k, v in db.items() if isinstance(v, (list, dict)) and k != "meta"}
+    print(f"trains whose crew cannot be on shift at departure: "
+          f"{len(off_shift_trips(real['trips'], synth['shifts'], synth['assignments']))} of {len(real['trips'])}")
     print(f"wrote {out} ({out.stat().st_size / 1e6:.1f} MB) sha256={digest}")
     for k, v in counts.items():
         print(f"  {k:20s}: {v}")

@@ -15,7 +15,7 @@ Pool design:
     keiner — which verifier component failed) for training_pipeline/grpo_dataset.py, which turns them
     into draw weights (see grpo_sampling.py). Compute per step is fixed (128 draws/epoch), so the pool
     size costs nothing; it only spreads the draws.
-  * val.parquet — the full heldout_eval split (480 tasks): verl validates on it every epoch with n=8
+  * val.parquet — the full dev split (D4: validation never touches test): verl validates on it every epoch with n=8
     → exact pass^8 from the validation dumps (training_pipeline/grpo_metrics.py).
   * smoke_val.parquet — 24 heldout tasks (12 the init model failed at pass^k, 12 it passed) for the GPU smoke.
   * pool_manifest.json — provenance (corridor sha, trace sha) and counts per template.
@@ -157,9 +157,9 @@ def main() -> None:
         pool_tasks.append(PoolTask(tid, v["template"], extra["rate0"], extra["template_rate0"], extra["ever_failed"]))
 
     # --- val: full heldout; smoke_val: 12 ep3-non-pass^k + 12 passed ------------------------------
-    held_ids = sorted(splits["heldout_eval"])
+    held_ids = sorted(splits["dev"])
     val_rows = [_row(tasks[tid], keys[tid], n, sys_prompt, tool_names,
-                     {"pool_role": "val", "split": "heldout_eval", "pool_id": args.pool_id,
+                     {"pool_role": "val", "split": "dev", "pool_id": args.pool_id,
                       "template": keys[tid]["template"]}) for n, tid in enumerate(held_ids)]
     ok_by_task: dict[str, list[float]] = defaultdict(list)
     if args.heldout_traces.exists():

@@ -77,8 +77,8 @@ base:
     max_num_batched_tokens: 8192
     prompt_len: 6144               # policy + working rules + template tools section + ticket (preflight gate)
     response_len: 8192             # whole episode incl. tool results
-    max_assistant_turns: 15        # same cap as the heldout eval
-    max_user_turns: 15             # tool-result turns count as user turns in verl's loop
+    max_assistant_turns: 20        # same cap as the heldout eval
+    max_user_turns: 20             # tool-result turns count as user turns in verl's loop
     max_parallel_calls: 10         # verl's default 1 silently drops parallel tool calls
     max_tool_response_length: 4000 # = rollout.py MAX_TOOL_CONTENT
   val:                             # actor_rollout_ref.rollout.val_kwargs — verl's default is greedy, n=1

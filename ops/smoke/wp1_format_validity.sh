@@ -28,7 +28,7 @@
 # Inputs (env, all optional):
 #   WORK          work dir for venvs, data, logs and results          (default: ./wp1_smoke)
 #   TASKS_DIR     existing English pool (db.json, tasks.json, split_tasks.json, answer_keys.json);
-#                 without it the pool is generated on this node (CPU, roughly 40-90 min)
+#                 without it the pool is generated on this node (CPU, small profile, a few minutes)
 #   MODELS        space-separated models, in this order  (default: "Qwen/Qwen3.6-35B-A3B Qwen/Qwen3-4B")
 #   N_TASKS       tasks per model                                       (default: 30)
 #   SPLIT         bakeoff_dev or dev (dev exists in WP2 pools)          (default: bakeoff_dev); test is refused
@@ -87,11 +87,11 @@ command -v ninja >/dev/null || say "warning: ninja not found (looked in $VLLM_DI
 # --- 2. task pool + CPU checks --------------------------------------------------------------------
 export DB_BAHN_DATA="${TASKS_DIR:-$WORK/data}"
 if [ ! -f "$DB_BAHN_DATA/tasks.json" ]; then
-  say "[2/5] generating the English task pool into $DB_BAHN_DATA (CPU)"
+  say "[2/5] generating the small task pool into $DB_BAHN_DATA (CPU)"
   mkdir -p "$DB_BAHN_DATA"
   PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/seed_worldstate.py \
     --gtfs-dir data/raw/db_sandbox/gtfs_de_fv --out "$DB_BAHN_DATA/db.json" --seed 42 >>"$LOG" 2>&1 \
-  && PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/gen_tasks.py --seed 42 \
+  && PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile small \
     --out-dir "$DB_BAHN_DATA" >>"$LOG" 2>&1 || { say "pool generation failed (see $LOG)"; exit 1; }
 else
   say "[2/5] using the pool in $DB_BAHN_DATA"

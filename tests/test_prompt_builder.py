@@ -112,7 +112,7 @@ def test_policy_keeps_every_domain_rule_and_no_generic_behaviour_rule():
     from pathlib import Path
     pol = (Path(__file__).resolve().parents[1] / "sdg_pipeline/db_bahn/tau2_domain/policy.md").read_text()
     for domain_rule in ("search_employees", "never conclude from a truncated hit list", "never repeat the same",
-                        "TEMPORARY", 'role "train driver"', "ICE/IC/EC", "terminal status", "YYYY-MM-DD HH:MM",
+                        "repeated if its result", 'role "train driver"', "ICE/IC/EC", "terminal status", "YYYY-MM-DD HH:MM",
                         "write tool", "Make NO change", "do NOT do it again"):
         assert domain_rule in pol, domain_rule
     for generic in ("Plan in steps", "Replan when surprised", "Be concise", "Bundle independent", "Answer in English"):

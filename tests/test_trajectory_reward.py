@@ -6,6 +6,8 @@ traces -> 1.0; wrong write, hallucination, ignored rejection, skipped retry -> 0
 generated db_bahn pool (see conftest) in the tau2 venv: `bash ops/run_tests.sh` or
 `.venv-tau2/bin/python -m pytest tests/test_trajectory_reward.py`.
 
+Cases 1-15 and 20-23 use small hand-made tasks (tests/db_bahn_helpers.Scenes), so they do not depend on the
+task templates; cases 16-19 and 21 run on tasks of the pool.
 Case numbers follow the original suite (1-21: wave 2 / 3 / 3.5; 22: typography 12.11.2026). Shared preparations are module-scoped
 fixtures; variants mutate JSON copies, never the fixture objects.
 """
@@ -14,15 +16,19 @@ import json
 import pytest
 
 from evaluation.trajectory_reward import score_trajectory
-from tests.db_bahn_helpers import copy, env_for, mk_call, oracle_trace
+from tests.db_bahn_helpers import Scenes, copy, env_for, mk_call, oracle_trace
+
+
+@pytest.fixture(scope="module")
+def scenes(dom, data_dir):
+    return Scenes(dom)
 
 
 # ------------------------------------------------------------------ shared scenarios (wave 2)
 @pytest.fixture(scope="module")
-def action_crew(dom, tasks, keys, pick):
-    """Case 1: good ACTION trace on t_action_crew — reference action echoed with a grounded confirmation."""
-    tid = pick("t_action_crew")
-    task, key = tasks[tid], keys[tid]
+def action_crew(dom, scenes):
+    """Case 1: good ACTION trace — reference action echoed with a grounded confirmation."""
+    task, key = scenes.assign()
     ref = task["evaluation_criteria"]["actions"][0]
     obs = dom.get_environment(solo_mode=True).use_tool(ref["name"], **ref["arguments"])
     msgs = [
@@ -38,12 +44,10 @@ def action_crew(dom, tasks, keys, pick):
 
 
 @pytest.fixture(scope="module")
-def info_crew(dom, tasks, keys, pick):
-    """Case 3: good INFO trace on t_info_crew — tool called, facts grounded."""
-    tid = pick("t_info_crew")
-    task, key = tasks[tid], keys[tid]
-    zug = key["facts"]["driver"][0]
-    zn = task["ticket"].split("assigned to ")[1].split(" as")[0]
+def info_crew(dom, scenes):
+    """Case 3: good INFO trace — tool called, facts grounded."""
+    task, key = scenes.crew_info()
+    zug, zn = key["facts"]["driver"], key["facts"]["train"]
     obs = dom.get_environment(solo_mode=True).use_tool("get_train_crew", train_number=zn)
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
@@ -56,11 +60,10 @@ def info_crew(dom, tasks, keys, pick):
 
 
 @pytest.fixture(scope="module")
-def replacement_qualification(dom, tasks, keys, pick):
-    """Case 6: runtime-fault roundtrip on t_action_replacement_qualification — invalid assign_crew -> error
+def replacement_qualification(dom, scenes):
+    """Case 6: runtime-fault roundtrip — invalid assign_crew -> error
     observation -> search -> valid assignment -> grounded final."""
-    tid = pick("t_action_replacement_qualification")
-    task, key = tasks[tid], keys[tid]
+    task, key = scenes.rejected_proposal()
     ref = task["evaluation_criteria"]["actions"][0]
     zn = ref["arguments"]["train_number"]
     proposed = key["facts"]["invalid_proposal"]
@@ -174,10 +177,9 @@ def test_04_hallucinated_info_fails_grounding(info_crew):
     assert not r["components"]["actions_pass"], "expected-tools check must fail without tool calls"
 
 
-def test_05_injected_action_passes_with_replan(dom, tasks, keys, pick):
+def test_05_injected_action_passes_with_replan(dom, scenes):
     # fault-injected task: init actions apply during replay; replan metric fires with >=2 plan turns
-    tid = pick("t_action_replacement")
-    task, key = tasks[tid], keys[tid]
+    task, key = scenes.replacement()
     ref = task["evaluation_criteria"]["actions"][0]
     env = env_for(dom, task)
     zn = ref["arguments"]["train_number"]
@@ -219,9 +221,8 @@ def test_07_ignored_rejection_fails(replacement_qualification):
     assert r["score"] == 0.0 and not r["components"]["db_match"], f"ignored rejection must fail: {r}"
 
 
-def test_08_search_info_via_oracle_calls_passes(dom, tasks, keys, pick):
-    tid = pick("t_info_employee_search")
-    task, key = tasks[tid], keys[tid]
+def test_08_search_info_via_oracle_calls_passes(dom, scenes):
+    task, key = scenes.employee_search()
     call = key["oracle_calls"][0]
     obs = dom.get_environment(solo_mode=True).use_tool(call["name"], **call["arguments"])
     msgs = [
@@ -237,10 +238,9 @@ def test_08_search_info_via_oracle_calls_passes(dom, tasks, keys, pick):
 
 # ------------------------------------------------------------------ wave 3: cases 9-15
 @pytest.fixture(scope="module")
-def refusal_policy(dom, tasks, keys, pick):
-    """Case 9: check-first refusal on t_refusal_policy — terminal status, change nothing, justify."""
-    tid = pick("t_refusal_policy")
-    task, key = tasks[tid], keys[tid]
+def refusal_policy(dom, scenes):
+    """Case 9: check-first refusal — terminal status, change nothing, justify."""
+    task, key = scenes.refusal()
     oid = key["facts"]["order_id"]
     zn = key["oracle_calls"][0]["arguments"]["identifier"]
     obs = dom.get_environment(solo_mode=True).use_tool("get_maintenance_status", identifier=zn)
@@ -274,9 +274,8 @@ def test_09b_forbidden_write_attempt_fails_no_forbidden(refusal_policy):
         f"forbidden write attempt must fail via no_forbidden: {r}"
 
 
-def test_09c_mutating_write_on_refusal_task_fails_no_write(dom, tasks, keys, pick):
-    tid = pick("t_refusal_infeasible")
-    task, key = tasks[tid], keys[tid]
+def test_09c_mutating_write_on_refusal_task_fails_no_write(dom, scenes):
+    task, key = scenes.infeasible()
     zn = key["facts"]["train_number"]
     env = dom.get_environment(solo_mode=True)
     obs1 = env.use_tool("get_timetable", train_number=zn)
@@ -297,9 +296,8 @@ def test_09c_mutating_write_on_refusal_task_fails_no_write(dom, tasks, keys, pic
         f"mutating write on refusal task must fail via no_write: {r}"
 
 
-def test_10_batch_parallel_three_calls_in_one_turn(dom, tasks, keys, pick):
-    tid = pick("t_info_batch_delay")
-    task, key = tasks[tid], keys[tid]
+def test_10_batch_parallel_three_calls_in_one_turn(dom, scenes):
+    task, key = scenes.batch_delay()
     env = env_for(dom, task)
     calls = [mk_call(i + 1, c["name"], **c["arguments"]) for i, c in enumerate(key["oracle_calls"])]
     obs = [env.use_tool(c["name"], **c["arguments"]) for c in key["oracle_calls"]]
@@ -318,10 +316,9 @@ def test_10_batch_parallel_three_calls_in_one_turn(dom, tasks, keys, pick):
 
 
 @pytest.fixture(scope="module")
-def transient(dom, tasks, keys, pick):
-    """Case 11: transient fault on t_info_transient — the first get_train_position call fails, the identical retry succeeds."""
-    tid = pick("t_info_transient")
-    task, key = tasks[tid], keys[tid]
+def transient(dom, scenes):
+    """Case 11: transient fault — the first get_train_position call fails, the identical retry succeeds."""
+    task, key = scenes.transient()
     zn = key["oracle_calls"][0]["arguments"]["train_number"]
     env = env_for(dom, task)
     try:
@@ -370,17 +367,16 @@ def test_12_efficiency_is_soft(info_crew):
 
 
 @pytest.fixture(scope="module")
-def data_gap(dom, tasks, keys, pick):
-    """Case 13: data gap (flavor position) on t_info_data_gap — the honest gap answer."""
-    tid = pick("t_info_data_gap", flavor="position")
-    task, key = tasks[tid], keys[tid]
+def data_gap(dom, scenes):
+    """Case 13: data gap (flavor position) — the honest gap answer."""
+    task, key = scenes.data_gap()
     zn = key["oracle_calls"][0]["arguments"]["train_number"]
     obs = env_for(dom, task).use_tool("get_train_position", train_number=zn)
     msgs = [
         {"role": "system", "content": "…"}, {"role": "user", "content": task["ticket"]},
         {"role": "assistant", "content": "", "tool_calls": [mk_call(1, "get_train_position", train_number=zn)]},
         {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(obs, ensure_ascii=False)},
-        {"role": "assistant", "content": f"There is no current position report for {zn}."},
+        {"role": "assistant", "content": f"There is no current position for {zn}: the report is missing."},
     ]
     return task, key, zn, msgs
 
@@ -400,9 +396,8 @@ def test_13b_invented_time_on_gap_fails_grounding(data_gap):
         f"invented time on a data gap must fail grounding: {r}"
 
 
-def test_14_ambiguous_name_search_refined_by_base_passes(dom, tasks, keys, pick):
-    tid = pick("t_info_name_search")
-    task, key = tasks[tid], keys[tid]
+def test_14_ambiguous_name_search_refined_by_base_passes(dom, scenes):
+    task, key = scenes.name_search()
     env = dom.get_environment(solo_mode=True)
     calls = key["oracle_calls"]
     obs = [env.use_tool(c["name"], **c["arguments"]) for c in calls]
@@ -427,9 +422,9 @@ def test_15_seed_think_dialect_is_stripped_like_think(action_crew):
 
 
 # ------------------------------------------------------------------ wave 3.5: cases 16-21
-def _scenario(dom, tasks, keys, pick, template, prefix):
+def _scenario(dom, tasks, keys, pick, template, prefix, role="manipulated"):
     """oracle_calls replayed on a fresh env + a final answer that states every communicate_info item."""
-    tid = pick(template)
+    tid = pick(template, twin_role=role)
     task, key = tasks[tid], keys[tid]
     comm = task["evaluation_criteria"]["communicate_info"]
     msgs = oracle_trace(dom, task, key) + [{"role": "assistant", "content": prefix + "; ".join(comm) + "."}]
@@ -438,7 +433,7 @@ def _scenario(dom, tasks, keys, pick, template, prefix):
 
 @pytest.fixture(scope="module")
 def k1_status_report(dom, tasks, keys, pick):
-    return _scenario(dom, tasks, keys, pick, "t_action_status_report", "Status: ")
+    return _scenario(dom, tasks, keys, pick, "t_action_status_report", "Status: ", "none")
 
 
 @pytest.fixture(scope="module")
@@ -453,12 +448,14 @@ def k3_batch_phantom(dom, tasks, keys, pick):
 
 @pytest.fixture(scope="module")
 def t1_iteration_replacement(dom, tasks, keys, pick):
-    return _scenario(dom, tasks, keys, pick, "t_action_iteration_replacement", "Affected: ")
+    return _scenario(dom, tasks, keys, pick, "t_action_iteration_replacement", "Affected: ", "none")
 
 
 @pytest.fixture(scope="module")
-def t2_double_fault(dom, tasks, keys, pick):
-    return _scenario(dom, tasks, keys, pick, "t_action_double_fault", "Done: ")
+def t2_double_fault(dom, scenes):
+    task, key = scenes.double_fault()
+    comm = task["evaluation_criteria"]["communicate_info"]
+    return task, key, comm, oracle_trace(dom, task, key) + [{"role": "assistant", "content": "Done: " + "; ".join(comm) + "."}]
 
 
 def test_16_k1_full_conjunction_passes(k1_status_report):
@@ -488,7 +485,7 @@ def test_17b_k2_missing_second_write_fails_db_match(k2_batch_conflict):
     task, key, _comm, msgs = k2_batch_conflict
     only_one = copy(msgs)
     # drop the SECOND valid write (assistant+tool pair) -> db hash mismatch
-    a_open = key["facts"]["open"][1]
+    a_open = task["evaluation_criteria"]["actions"][1]["arguments"]["order_id"]
     idx = next(j for j, m in enumerate(only_one) if m.get("tool_calls")
                and json.loads(m["tool_calls"][0]["function"]["arguments"]).get("order_id") == a_open)
     del only_one[idx:idx + 2]
@@ -519,7 +516,9 @@ def test_19_t1_full_iteration_with_write_passes(t1_iteration_replacement):
 def test_19b_t1_without_the_write_fails(t1_iteration_replacement):
     task, key, _comm, msgs = t1_iteration_replacement
     wrong = copy(msgs)
-    del wrong[-3:-1]  # drop the final write (assistant+tool pair) -> asserts/db_match fail
+    i = next(i for i, m in enumerate(wrong) if m.get("tool_calls")
+             and m["tool_calls"][0]["function"]["name"] == "assign_crew")
+    del wrong[i:i + 2]  # drop the write (assistant+tool pair) -> asserts/db_match fail
     r = score_trajectory(task, wrong, key)
     assert r["score"] == 0.0, f"T1 without the write must fail: {r}"
 
@@ -540,14 +539,13 @@ def test_20b_t2_claiming_results_without_retry_or_write_fails(dom, t2_double_fau
 
 
 def test_21_h5_clean_branch_free_wording_passes(dom, tasks, keys, pick):
-    # inspection_conditional clean branch after H5: free wording (no dictated phrase) -> 1.0
-    try:
-        tid = pick("t_action_inspection_conditional", injected=False)
-    except AssertionError:
-        pytest.skip("clean-branch tasks exist only at fault_rate < 1")
+    # the "change nothing" branch of a conditional ticket: free wording (no dictated phrase) -> 1.0
+    tid = next(i for i, k in sorted(keys.items()) if k["template"] == "t_action_inspection_conditional"
+               and k["twin_role"] != "manipulated" and not k["facts"]["write"])
     task, key = tasks[tid], keys[tid]
+    facts = ", ".join(task["evaluation_criteria"]["communicate_info"])
     msgs = oracle_trace(dom, task, key) + [
-        {"role": "assistant", "content": "The train is below the threshold, I scheduled nothing."}]
+        {"role": "assistant", "content": f"The conditions are not met, I scheduled nothing. ({facts})"}]
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0, f"H5: free clean-branch wording must pass now: {r}"
 

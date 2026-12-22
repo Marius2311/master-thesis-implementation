@@ -14,7 +14,7 @@ from tests.db_bahn_helpers import copy, oracle_trace
 
 
 def test_rescore_replaces_only_stale_scores(dom, tasks, keys, pick, tmp_path):
-    tid = pick("t_info_crew")
+    tid = pick("t_info_arrival", twin_role="none")
     task, key = tasks[tid], keys[tid]
     comm = task["evaluation_criteria"]["communicate_info"]
     assert any(" " in c for c in comm), "case needs a communicate item with a space"

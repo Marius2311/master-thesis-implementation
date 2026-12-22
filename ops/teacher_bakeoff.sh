@@ -13,7 +13,7 @@ source ops/lib/hw_profile.sh   # HW_* flags of the hardware profile (HW_PROFILE,
 REPO=$(pwd)
 COMPOSE="docker compose -f docker/docker-compose.yml"
 TAU2PY=${TAU2PY:-$REPO/.venv-tau2/bin/python}
-N_TASKS=12; K=1; MAX_TURNS=8; MAXTOK=2048; EVAL_TIMEOUT=1500; HEALTH_TIMEOUT=900
+N_TASKS=12; K=1; MAX_TURNS=20; MAXTOK=2048; EVAL_TIMEOUT=1500; HEALTH_TIMEOUT=900
 BAKEOFF_DOC=${BAKEOFF_DOC:-data/generated/sdg/teacher-bakeoff.md}   # results table, next to the traces it aggregates
 mkdir -p logs data/generated
 

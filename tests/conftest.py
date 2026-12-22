@@ -12,7 +12,7 @@ import json
 import pytest
 
 REGEN_HINT = ("generate them first: python3 sdg_pipeline/db_bahn/seed_worldstate.py --seed 42 && "
-              "PYTHONPATH=. .venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42")
+              "PYTHONPATH=. .venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile small")
 
 
 @pytest.fixture(scope="session")
