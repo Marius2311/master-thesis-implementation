@@ -342,7 +342,7 @@ def revision_missing(tr: Trace, turn: int, dev: dict, key: dict, calls: list[tup
 
 def _tools_of(tr: Trace, turn: int, numbers: set) -> set[str]:
     """All tools named in the steps with these numbers. A step should name one (the parser reports the others as a
-    format error), but a second call that such a step announces is not a departure from the plan."""
+    format error), but a second call that such a step announces does not deviate from the plan."""
     plan = next((v.steps for v in reversed(tr.plan_versions) if v.turn <= turn), [])
     named = [t for s in plan if s.number in numbers for t in _TOOL_RE.findall(s.action)]
     return set(named) if len(named) > len({s.number for s in plan if s.number in numbers}) else set()

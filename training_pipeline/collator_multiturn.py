@@ -25,11 +25,25 @@ The cut is computed in MESSAGE space, never in token space: Qwen renders role:"t
 `<|im_start|>user\n<tool_response>`, so scanning token ids for the user header would count tool results as
 user turns — and would collapse the rule to "only the very last turn" on every db_bahn trace.
 
+MASKED STEPS (message key "mask", written by data_pipeline/build_sft_variants.py; docs/training-data.md)
+Some steps of a demonstration must be seen but not imitated: the model learns to notice and repair them, not to make
+them (the masking of STeP, arXiv 2505.20023). An assistant message can therefore carry
+    {"mask": {"calls": [0, 2]}}         these tool calls (counted from 0) give no loss; the rest of the turn does
+    {"mask": {"all_but_checks": true}}  only the <check> tags of the turn give loss, because they judge the step before
+The masked text stays in the input. The key never reaches the chat template.
+
+`tools` (function schemas) must be the ones the model gets at inference: the template renders them into the system turn.
+
 build_masked_labels(tokenizer, messages) -> (input_ids, labels) with labels=-100 off assistant spans.
 TrajSFTCollator: pads a batch of pre-tokenized {input_ids, labels} for the HF Trainer.
 """
 
+import re
+
 import torch
+
+_CHECK_RE = re.compile(r"<check\b[^>]*>.*?</check>", re.S)
+_CALL_RE = re.compile(r"<tool_call>.*?</tool_call>", re.S)
 
 
 def _assistant_header_ids(tokenizer) -> list[int]:
@@ -37,8 +51,12 @@ def _assistant_header_ids(tokenizer) -> list[int]:
     return tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
 
 
-def _render_ids(tokenizer, messages: list[dict]) -> list[int]:
-    enc = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=False)
+def _clean(messages: list[dict]) -> list[dict]:
+    return [{k: v for k, v in m.items() if k != "mask"} for m in messages]
+
+
+def _render_ids(tokenizer, messages: list[dict], tools: list[dict] | None = None) -> list[int]:
+    enc = tokenizer.apply_chat_template(_clean(messages), tools=tools, tokenize=True, add_generation_prompt=False)
     if not isinstance(enc, list):                  # transformers 5.x BatchEncoding (UserDict, not dict)
         enc = enc["input_ids"]
     if enc and isinstance(enc[0], list):           # batched shape [1, seq]
@@ -46,7 +64,47 @@ def _render_ids(tokenizer, messages: list[dict]) -> list[int]:
     return [int(x) for x in enc]
 
 
-def context_cut(tokenizer, messages: list[dict], full_ids: list[int]) -> int:
+def masked_spans(text: str, messages: list[dict]) -> list[tuple[int, int]]:
+    """Character spans of the rendered conversation that a "mask" key takes out of the loss."""
+    header, spans, pos = "<|im_start|>assistant\n", [], 0
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        start = text.index(header, pos) + len(header)
+        end = pos = text.index("<|im_end|>", start) + len("<|im_end|>")
+        mask = m.get("mask") or {}
+        if not mask:
+            continue
+        # the reasoning may quote a tag or a call; only the visible part counts
+        visible = text.find("</think>", start, end)
+        visible = start if visible < 0 else visible + len("</think>")
+        if mask.get("all_but_checks"):
+            at = start
+            for c in _CHECK_RE.finditer(text, visible, end):
+                spans.append((at, c.start()))
+                at = c.end()
+            spans.append((at, end))
+        if mask.get("calls"):
+            calls = list(_CALL_RE.finditer(text, visible, end))
+            if len(calls) != len(m.get("tool_calls") or []):
+                raise ValueError(f"masked_spans: {len(calls)} rendered calls for {len(m.get('tool_calls') or [])} in the message")
+            spans += [calls[i].span() for i in mask["calls"]]
+    return spans
+
+
+def _masked_tokens(tokenizer, messages: list[dict], tools: list[dict] | None, input_ids: list[int]) -> set[int]:
+    """Indices of the tokens that begin in a masked span (a token can cover "</check>" and the line break after it)."""
+    if not any(m.get("mask") for m in messages):
+        return set()
+    text = tokenizer.apply_chat_template(_clean(messages), tools=tools, tokenize=False, add_generation_prompt=False)
+    enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    if list(enc["input_ids"]) != input_ids:
+        raise ValueError("masked steps: the rendered text and the rendered ids differ")
+    spans = masked_spans(text, messages)
+    return {k for k, (a, _) in enumerate(enc["offset_mapping"]) if any(s <= a < e for s, e in spans)}
+
+
+def context_cut(tokenizer, messages: list[dict], full_ids: list[int], tools: list[dict] | None = None) -> int:
     """Token index where the last real user turn ends; assistant spans before it are context (think-less).
     0 if the conversation has no user message at all (-> train everything).
 
@@ -56,7 +114,7 @@ def context_cut(tokenizer, messages: list[dict], full_ids: list[int]) -> int:
     lastq = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
     if lastq < 0:
         return 0
-    prefix = _render_ids(tokenizer, messages[:lastq + 1])
+    prefix = _render_ids(tokenizer, messages[:lastq + 1], tools)
     if full_ids[:len(prefix)] != prefix:
         raise ValueError("context_cut: chat template is not prefix-stable for this record — "
                          "the message-space cut would land on the wrong token")
@@ -64,14 +122,16 @@ def context_cut(tokenizer, messages: list[dict], full_ids: list[int]) -> int:
 
 
 def build_masked_labels(tokenizer, messages: list[dict], max_len: int | None = None,
-                        final_turns_only: bool = True):
+                        final_turns_only: bool = True, tools: list[dict] | None = None):
     """Tokenize a full conversation and return (input_ids, labels) with only assistant-generated tokens
     (content + tool_call, through the closing <|im_end|>) contributing to the loss.
 
     final_turns_only=True additionally masks assistant turns BEFORE the last user message (context turns,
-    which the template renders without their <think> block). See the module docstring."""
-    input_ids = _render_ids(tokenizer, messages)
-    cut = context_cut(tokenizer, messages, input_ids) if final_turns_only else 0
+    which the template renders without their <think> block). A "mask" key takes single steps out of the loss.
+    See the module docstring."""
+    input_ids = _render_ids(tokenizer, messages, tools)
+    cut = context_cut(tokenizer, messages, input_ids, tools) if final_turns_only else 0
+    off = _masked_tokens(tokenizer, messages, tools, input_ids)
     if max_len:
         input_ids = input_ids[:max_len]
     im_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
@@ -88,7 +148,8 @@ def build_masked_labels(tokenizer, messages: list[dict], max_len: int | None = N
             end = min(j, n - 1)                 # include the <|im_end|> that closes the turn
             if i >= cut:                        # context turns (before the last user msg) stay masked
                 for k in range(i + h, end + 1):
-                    labels[k] = input_ids[k]
+                    if k not in off:
+                        labels[k] = input_ids[k]
             i = end + 1
         else:
             i += 1
@@ -113,6 +174,41 @@ class TrajSFTCollator:
             attn.append([1] * len(ids) + [0] * padn)
         return {"input_ids": torch.tensor(input_ids), "labels": torch.tensor(labels),
                 "attention_mask": torch.tensor(attn)}
+
+
+def _selftest_masked_steps(tok):
+    """A wrong step stays in the input but gives no loss; its check and the correction do."""
+    def call(i, order):
+        return {"id": f"c{i}", "type": "function", "function": {"name": "close_order", "arguments": {"order": order}}}
+
+    tools = [{"type": "function", "function": {"name": "close_order", "description": "Closes an order.",
+                                               "parameters": {"type": "object", "properties": {"order": {"type": "string"}}}}}]
+    think = '<think>\nQuoting <check step="9">ok</check> and <tool_call>x</tool_call> here.\n</think>\n\n'
+    msgs = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Close A1 and A2."},
+        {"role": "assistant", "content": think + "<plan>FIRSTPLAN</plan>", "tool_calls": [call(1, "A1"), call(2, "ALTERED")]},
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+        {"role": "tool", "tool_call_id": "c2", "content": "{}"},
+        {"role": "assistant", "content": think + '<check step="1">ok</check>\n<check step="2">deviation: REASON</check>\n'
+                                                 "<revise>WRONGPLAN</revise>", "tool_calls": [call(3, "MISTAKE")]},
+        {"role": "tool", "tool_call_id": "c3", "content": '{"error": "x"}'},
+        {"role": "assistant", "content": '<check step="3">deviation: failure</check> RIGHTPLAN', "tool_calls": [call(4, "A2")]},
+        {"role": "tool", "tool_call_id": "c4", "content": "{}"},
+        {"role": "assistant", "content": '<check step="4">ok</check>\nDONE'},
+    ]
+    plain_ids, plain = build_masked_labels(tok, msgs, tools=tools)
+    msgs[2]["mask"], msgs[5]["mask"] = {"calls": [1]}, {"all_but_checks": True}
+    ids, labels = build_masked_labels(tok, msgs, tools=tools)
+    assert ids == plain_ids, "a mask must not change what the model sees"
+    assert "Closes an order." in tok.decode(ids), "the tools must be rendered"
+    trained = tok.decode([i for i, l in zip(ids, labels) if l != -100])
+    for text in ("FIRSTPLAN", '"A1"', "REASON", "deviation: failure", "RIGHTPLAN", '"A2"', "DONE", '<check step="1">ok</check>'):
+        assert text in trained, f"{text} must be trained"
+    for text in ("ALTERED", "WRONGPLAN", "MISTAKE"):
+        assert text in tok.decode(ids) and text not in trained, f"{text} must be seen but not trained"
+        assert text in tok.decode([i for i, l in zip(plain_ids, plain) if l != -100]), "without the mask it would be"
+    assert trained.count("Quoting") == 1, "the reasoning of the mistake must be masked, that of the altered call not"
 
 
 def _selftest():
@@ -163,6 +259,8 @@ def _selftest():
     d_ids2, d_lab2 = build_masked_labels(tok, dlg, final_turns_only=False)
     assert "ANTWORT A" in tok.decode([i for i, l in zip(d_ids2, d_lab2) if l != -100]), \
         "without the flag the think-less context turn WOULD be trained (that is the bug we fix)"
+
+    _selftest_masked_steps(tok)
 
     print(f"collator self-test OK — trained {frac:.0%} of tokens (assistant+tool_call only); "
           f"user/tool-obs/system masked; db_bahn unaffected by final_turns_only; "

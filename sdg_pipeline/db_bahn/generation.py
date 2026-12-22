@@ -149,6 +149,9 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
         res = ro.run_rollout(task, key, make_call(), left, args.rollout_timeout_s, resume_messages=prefix,
                              native=native, gate=gate)
         usage.update(res.get("usage") or {})
+        # HTTP 4xx (e.g. the context is full) belongs to this run; anything else means the server is gone
+        if res["finish_reason"].startswith("teacher_error") and "HTTP 4" not in res["finish_reason"]:
+            raise ro.ServerUnavailable(res["finish_reason"])
         why = usable(res, key)
         if not ro.accepted(res) and not why:
             why = ["degenerate"]

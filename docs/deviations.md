@@ -60,7 +60,7 @@ An unplanned action ("departure" until 22 Dec 2026) is an action of the agent th
 
 **The model must never be trained to produce the error.** The turn with the altered call also holds the check of the previous step, so only the call is excluded, not the turn:
 
-- **SFT (WP5):** the collator sets the label of the altered call's tokens to "ignore". Until this exists, traces with `injected_action` are kept out of the SFT data. Once it exists, **these traces must go back in; otherwise SFT never sees an injected unplanned action** and the comparison with RL is unfair.
+- **SFT (WP5):** the collator sets the label of the altered call's tokens to "ignore"; everything else in the turn is trained (`docs/training-data.md` §4). These traces are part of every SFT variant.
 - **GRPO (WP6), proposal:** a small subclass of verl 0.8.0's `ToolAgentLoop` replaces the call after generation and sets `response_mask` to 0 for the tokens of the altered call. verl already treats tool results this way, so neither the loss nor the log-probability ratio sees these tokens. Fallback: start the episode from a prefix that already contains the altered call and its result; the prefix belongs to the prompt and is never trained. The subclass is preferred because the model then writes its own plan first.
 
 ## 3. Labels (answer key)

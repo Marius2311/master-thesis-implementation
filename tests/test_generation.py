@@ -266,6 +266,32 @@ def test_a_run_goes_on_once_after_a_message_with_only_a_revision(tasks, keys, pa
     assert sum(m["role"] == "user" for m in res["messages"]) == 2 and res["score"]["score"] == 0.0
 
 
+def test_a_failing_server_leaves_the_task_open(tasks, keys, pair):
+    from sdg_pipeline.db_bahn.rollout import ServerUnavailable
+
+    def solve(error):
+        def call(messages, tools):
+            raise error
+        return solve_generation(tasks[pair[1]], keys[pair[1]], lambda temp_bump=0.0: call, ARGS, {})
+    with pytest.raises(ServerUnavailable):
+        solve(ConnectionError("refused"))
+    res = solve(RuntimeError("HTTP 400: maximum context length"))      # the run is to blame, not the server
+    assert res["recovery_mode"] == "failed" and res["generation"]["segments"] == ARGS.gen_segments
+
+
+def test_mixed_order_gives_whole_pairs_of_every_template(keys):
+    from collections import Counter
+
+    from sdg_pipeline.db_bahn.rollout import mixed_order
+    order = mixed_order(list(keys), keys)
+    assert sorted(order) == sorted(keys) and order == mixed_order(list(keys)[::-1], keys)
+    first = mixed_order(list(keys), keys, 60)
+    assert 60 <= len(first) <= 61 and first == order[:len(first)]
+    pairs = Counter(keys[t]["pair_id"] for t in first if keys[t].get("pair_id"))
+    assert set(pairs.values()) == {2}
+    assert len({keys[t]["template"] for t in first}) >= 30
+
+
 def test_generation_refuses_the_test_split_and_evaluations(tmp_path):
     r = subprocess.run([sys.executable, "sdg_pipeline/db_bahn/rollout.py", "--generation", "--split", "test",
                         "--output", str(tmp_path / "x.jsonl")], capture_output=True, text=True,
