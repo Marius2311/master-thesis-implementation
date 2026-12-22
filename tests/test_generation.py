@@ -14,7 +14,8 @@ from evaluation.label_check import usable  # noqa: E402
 from sdg_pipeline.db_bahn.generation import solve_generation  # noqa: E402
 from sdg_pipeline.db_bahn.rollout import make_oracle  # noqa: E402
 
-ARGS = Namespace(turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120, native_tools=False)
+ARGS = Namespace(free_runs=0, mistake_tries=0, turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120,
+                 native_tools=False)
 
 
 @pytest.fixture(scope="module")
@@ -65,8 +66,8 @@ def _last(keys, tid):
 def test_a_good_run_is_kept_as_it_is(tasks, keys, pair):
     for tid in pair:
         t, res = _solve(tasks, keys, tid, lambda turn, n, text: text)
-        assert res["generation"] == {"segments": 1, "continued": 0, "restarts": 0, "turns_rejected": {},
-                                     "usable": True, "why_not": []}
+        assert res["generation"] == {"free": 0, "segments": 1, "continued": 0, "restarts": 0, "recovery": 0, "clean": 0,
+                                     "best": 0, "turns_rejected": {}, "usable": True, "why_not": []}
         assert res["recovery_mode"] == "direct"
 
 
@@ -137,6 +138,132 @@ def test_every_oracle_trace_passes_the_gate(tasks, keys):
         t, res = _solve(tasks, keys, tid, lambda turn, n, text: text)
         assert res["generation"]["usable"] and not res["generation"]["turns_rejected"], (tid, res["generation"])
         assert parse_trace(res["messages"]).format_valid and not usable(res, k)
+
+
+# --- every rollout is kept, and a mistake of the teacher gets its own branch --------------------------------------
+class Clumsy(Teacher):
+    """Garbles its call at turn 1 the first time, which the domain answers with an error; afterwards it reports the
+    error, revises the plan and goes on. `broken`: that many samples of the turn after the mistake have no readable check."""
+
+    def __init__(self, task, key, broken=0, react=True):
+        super().__init__(task, key, None)
+        self.broken, self.react = broken, react
+
+    def make_call(self, temp_bump=0.0):
+        self.segments += 1
+
+        def call(messages, tools):
+            done = [m for m in messages if m["role"] == "assistant"]
+            turn = len(done)
+            slipped = turn > 1 and "bogus" in json.dumps(done[1])
+            oracle, texts = make_oracle(self.task, self.key), []
+            for _ in range(turn + 1):
+                texts.append(oracle(messages, tools)[0])
+            at = ("slipped" if slipped else "", turn)
+            self.seen[at] = n = self.seen.get(at, 0) + 1
+            if turn == 1 and n == 1:
+                head, body = texts[1].split("<tool_call>")
+                c = json.loads(body.split("</tool_call>")[0])
+                c["arguments"] = {k: "bogus" for k in c["arguments"]}
+                return f"{head}<tool_call>\n{json.dumps(c)}\n</tool_call>", [], "stop"
+            if slipped and turn == 2:
+                steps = texts[0].split("</plan>")[0].splitlines()[2:]
+                moved = "\n".join(f"{int(x.split('.')[0]) + 1}.{x.split('.', 1)[1]}" for x in steps)
+                verdict = "deviation: failure - the call was refused" if self.react else "ok"
+                text = f'<check step="2">{verdict}</check>\n<revise from="3">\n{moved}\n</revise>\n' \
+                       + texts[1][texts[1].index("<tool_call>"):]
+                return text.replace("<check", "<chk") if n <= self.broken else text, [], "stop"
+            if slipped:
+                return texts[turn - 1].replace(f'step="{turn - 1}"', f'step="{turn}"'), [], "stop"
+            return texts[turn], [], "stop"
+        return call
+
+
+def _clumsy(tasks, keys, tid, **kw):
+    over = {k: kw.pop(k) for k in list(kw) if k in vars(ARGS)}
+    t = Clumsy(tasks[tid], keys[tid], **kw)
+    return t, solve_generation(tasks[tid], keys[tid], t.make_call,
+                               Namespace(**{**vars(ARGS), "free_runs": 2, "mistake_tries": 2, **over}), {})
+
+
+def _types(a):
+    return [s["type"] for s in a["self_caused"]]
+
+
+def test_a_recovered_mistake_is_used_and_gets_a_twin_without_it(tasks, keys, pair):
+    t, res = _clumsy(tasks, keys, pair[1])
+    kinds = [(a["kind"], _types(a), a["why_not"]) for a in res["attempts"]]
+    assert kinds == [("free", ["own_error"], []), ("clean", [], [])]
+    assert res["attempts"][0]["self_caused"] == [{"turn": 1, "type": "own_error", "reported": True, "revised": True}]
+    assert res["attempts"][1]["parent"] == 0 and res["generation"]["best"] == 0
+    # the branch shares everything before the mistake, and no system prompt is stored twice
+    cut = res["attempts"][1]["resumed_at"]
+    assert res["attempts"][1]["messages"][:cut - 1] == res["attempts"][0]["messages"][:cut - 1]
+    assert res["messages"][1:] == res["attempts"][0]["messages"]
+
+
+def test_a_mistake_the_search_went_around_is_continued_afterwards(tasks, keys, pair):
+    # no sample after the mistake is readable, so the search goes back before it and never sees it again
+    t, res = _clumsy(tasks, keys, pair[1], free_runs=0, broken=1 + ARGS.turn_resamples)
+    assert [a["kind"] for a in res["attempts"]] == ["gated", "gated", "recovery"]
+    failed, main, branch = res["attempts"]
+    assert failed["why_not"] and len(failed["rejected"]) == 1 + ARGS.turn_resamples
+    assert "<chk" in failed["rejected"][0]["content"] and failed["rejected"][0]["turn"] == 2
+    assert not main["why_not"] and not main["self_caused"] and res["generation"]["best"] == 1
+    assert not branch["why_not"] and _types(branch) == ["own_error"] and branch["parent"] == 0
+    assert "bogus" in json.dumps(branch["messages"]) and "bogus" not in json.dumps(res["messages"])
+
+
+def test_a_mistake_nobody_reports_is_kept_but_not_usable(tasks, keys, pair):
+    t, res = _clumsy(tasks, keys, pair[1], react=False, gen_segments=1, mistake_tries=0, free_runs=1)
+    free = res["attempts"][0]
+    assert free["solved"] and "error_marked_ok" in free["why_not"]       # what a filter by outcome alone would take
+    assert free["self_caused"][0]["reported"] is False
+
+
+def test_free_runs_stop_at_the_first_solved_one(tasks, keys, pair):
+    end = _last(keys, pair[1])
+    t, res = _solve(tasks, keys, pair[1], lambda turn, n, text:
+                    "MA-99999 did it." if turn == end and n == 1 else text, free_runs=3)
+    assert [(a["kind"], a["solved"]) for a in res["attempts"]] == [("free", False), ("free", True)]
+    assert res["generation"]["segments"] == 0 and res["generation"]["usable"]
+
+
+def test_the_training_data_mode_samples_a_bare_revision_again(tasks, keys, pair):
+    tid = pair[0]
+    at = keys[tid]["deviations"][0]["detect_oracle_step"]
+    t, res = _solve(tasks, keys, tid, lambda turn, n, text:
+                    text.split("<tool_call>")[0] if turn == at and n == 1 else text)
+    assert res["generation"]["usable"] and res["generation"]["turns_rejected"] == {"revision_without_call": 1}
+    assert "continued_after_revision" not in res
+
+
+def test_a_run_goes_on_once_after_a_message_with_only_a_revision(tasks, keys, pair):
+    from agent_format.spec import CONTINUE_MESSAGE
+    from sdg_pipeline.db_bahn.rollout import run_rollout
+    tid = pair[0]
+    at = keys[tid]["deviations"][0]["detect_oracle_step"]
+
+    def teacher(times):
+        def call(messages, tools):
+            bare = sum(m["role"] == "user" for m in messages) - 1
+            n = sum(m["role"] == "assistant" for m in messages) - bare
+            oracle = make_oracle(tasks[tid], keys[tid])
+            for _ in range(n):
+                oracle(messages, tools)
+            text, calls, fr = oracle(messages, tools)
+            if n == at and bare < times:
+                return text.split("<tool_call>")[0], calls, fr
+            return text[text.index("<tool_call>"):] if n == at else text, calls, fr
+        return call
+    res = run_rollout(tasks[tid], keys[tid], teacher(1), 20, 120)
+    assert res["continued_after_revision"] and "continued_after_plan" not in res
+    assert [m["content"] for m in res["messages"] if m["role"] == "user"][1:] == [CONTINUE_MESSAGE]
+    assert res["score"]["score"] == 1.0
+    assert "revision_without_call" in {e.code for e in parse_trace(res["messages"]).format_errors}
+    assert "format_invalid" in usable(res, keys[tid])
+    res = run_rollout(tasks[tid], keys[tid], teacher(9), 20, 120)      # a second time it ends
+    assert sum(m["role"] == "user" for m in res["messages"]) == 2 and res["score"]["score"] == 0.0
 
 
 def test_generation_refuses_the_test_split_and_evaluations(tmp_path):

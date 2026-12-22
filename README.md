@@ -398,7 +398,7 @@ sdg_pipeline/db_bahn/            grounded synthesis
 ├── gen_templates.py             ┐ the 45 templates
 ├── gen_templates_long.py        ┘ (long: 5-10 dependent steps)
 ├── deviations.py                deviation recipes, labels, twins and their independent check
-├── action_injection.py          departures: the harness alters the agent's call
+├── action_injection.py          unplanned actions: the harness alters the agent's call
 ├── rollout.py                   rollouts vs the real tools
 ├── bakeoff_summary.py           teacher comparison table
 └── tau2_domain/                 13 tools, policy.md, world data model

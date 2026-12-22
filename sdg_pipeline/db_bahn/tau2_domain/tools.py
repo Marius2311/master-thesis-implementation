@@ -53,7 +53,7 @@ HHMM_RE = re.compile(r"^\d{2}:\d{2}$")
 #   value_corrupt        fields of one entity in the result are set to plausible but wrong values
 #   drop_hit             one hit is missing from the rows of a search result, the hit count is unchanged
 #   write_not_saved      the write is confirmed, but the record stays as it was
-# (Departures are no environment deviations: the harness alters the agent's own call, action_injection.py.)
+# (Unplanned actions are no environment deviations: the harness alters the agent's own call, action_injection.py.)
 DEVIATION_RECIPES = ("transient", "permission_denied", "missing_prerequisite", "malformed_response",
                      "entity_swap", "value_corrupt", "drop_hit", "write_not_saved")
 

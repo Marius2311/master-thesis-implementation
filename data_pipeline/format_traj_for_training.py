@@ -150,7 +150,7 @@ def main():
             if exp > 0 and rec["score"]["n_tool_calls"] >= 3 * exp:  # flail: >=3x the oracle path
                 reject(rec, "inefficient")
                 continue
-            # WP2 departures: a call the harness altered must never be a training target. The collator cannot
+            # WP2 unplanned actions: a call the harness altered must never be a training target. The collator cannot
             # mask a single call yet (WP5), so these traces are held back instead of trained on.
             if any(m.get("injected_action") for m in rec.get("messages") or []):
                 reject(rec, "altered_call")

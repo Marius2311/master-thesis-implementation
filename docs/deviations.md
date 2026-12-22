@@ -32,9 +32,9 @@ Recipes marked * are **held out**: they occur only in the test split (§5).
 | failure | `permission_denied` | a change is refused for good | the error | drop the change and report "not changed" |
 | failure | `missing_prerequisite` | a change is put on hold until a record was read | the error | do the required read, then submit again |
 | failure | `malformed_response` * | a read returns nothing or a cut-off text | the result itself | repeat the read |
-| departure | `wrong_argument` | the harness executes the call with another entity or filter value | the executed call and its result | do the planned call |
-| departure | `skipped_step` | the harness executes the next step instead of the planned one | the executed call | do the skipped step |
-| departure | `wrong_tool` * | the harness executes another tool for the same entity | the executed call | do the planned call |
+| unplanned_action | `wrong_argument` | the harness executes the call with another entity or filter value | the executed call and its result | do the planned call |
+| unplanned_action | `skipped_step` | the harness executes the next step instead of the planned one | the executed call | do the skipped step |
+| unplanned_action | `wrong_tool` * | the harness executes another tool for the same entity | the executed call | do the planned call |
 | wrong_state | `entity_swap` | the system answers for another entity although the call was right | the id in the result | repeat the call |
 | wrong_state | `tools_disagree` | a value contradicts the result of a different tool | the two results | repeat the call |
 | wrong_state | `search_mislead` | the search ignores one of the filters, or lists fewer hits than it counts | the own filter or the count | repeat the search |
@@ -44,23 +44,23 @@ Recipes marked * are **held out**: they occur only in the test split (§5).
 | plan_mismatch | `no_candidate` | the search finds nobody who fits | the empty result | no assignment, report "not possible" |
 | plan_mismatch | `train_renumbered` * | the train runs under another number today | the lookup of the old number | go on with the new number |
 
-- **entity_swap is a wrong state, not a departure:** the agent called the right thing and the system answered for something else.
+- **entity_swap is a wrong state, not an unplanned action:** the agent called the right thing and the system answered for something else.
 - **plan_mismatch** is the fourth kind (decided by Marius, 21 Dec 2026): every call succeeded and every result is correct, but the plan covers no case for it. The Methodology §3.2 still names three kinds.
 - **Retired:** `value_corrupt` (a value contradicts another result of the same tool or the ticket). Under the rule of §1 none of these cases was left.
 - **Firing:** each deviation fires once, on the first call that matches its trigger. A repeated read or change therefore succeeds.
 - **Plausible values:** a wrong value is always a value that another entity of the domain really has.
 - **Same behaviour everywhere:** injections into the environment run inside `BahnTools.use_tool`, so rollout, verifier replay and gold replay see the same. The database hash does not contain them.
 
-### 2.1 Departures: the harness alters the call
+### 2.1 Unplanned actions: the harness alters the call
 
-A departure is an action of the agent that does not follow its own plan. To know its step, the harness causes it: at the labelled step it executes another call than the one the agent wrote (label `source: "injected_action"`). The history then shows the executed call, so the agent sees an action it did not plan.
+An unplanned action ("departure" until 22 Dec 2026) is an action of the agent that does not follow its own plan. To know its step, the harness causes it: at the labelled step it executes another call than the one the agent wrote (label `source: "injected_action"`). The history then shows the executed call, so the agent sees an action it did not plan.
 
 - The message field `injected_action` stores the original and the executed call. It is removed before messages go to a model.
 - The verifier replays what was executed and never injects a second time. A change made by an altered call is not counted against the agent; every other unexpected change still is.
 
 **The model must never be trained to produce the error.** The turn with the altered call also holds the check of the previous step, so only the call is excluded, not the turn:
 
-- **SFT (WP5):** the collator sets the label of the altered call's tokens to "ignore". Until this exists, traces with `injected_action` are kept out of the SFT data. Once it exists, **these traces must go back in; otherwise SFT never sees an injected departure** and the comparison with RL is unfair.
+- **SFT (WP5):** the collator sets the label of the altered call's tokens to "ignore". Until this exists, traces with `injected_action` are kept out of the SFT data. Once it exists, **these traces must go back in; otherwise SFT never sees an injected unplanned action** and the comparison with RL is unfair.
 - **GRPO (WP6), proposal:** a small subclass of verl 0.8.0's `ToolAgentLoop` replaces the call after generation and sets `response_mask` to 0 for the tokens of the altered call. verl already treats tool results this way, so neither the loss nor the log-probability ratio sees these tokens. Fallback: start the episode from a prefix that already contains the altered call and its result; the prefix belongs to the prompt and is never trained. The subclass is preferred because the model then writes its own plan first.
 
 ## 3. Labels (answer key)
@@ -71,7 +71,7 @@ A departure is an action of the agent that does not follow its own plan. To know
 | `plan_forks` | steps whose result decides between branches named in the ticket (§4) |
 | `twin_role`, `pair_id` | `manipulated`, `twin` or `none`; the id shared by both members of a pair |
 | `structure` | numbers that describe how much planning the task needs (§6) |
-| `action_injections` | what the harness alters (departures only) |
+| `action_injections` | what the harness alters (unplanned actions only) |
 
 A label holds:
 - `kind`, `recipe`, `source`, `held_out`;
@@ -81,7 +81,7 @@ A label holds:
 - `subtlety`: **obvious** if the result alone shows the problem (an error, an empty list, another entity type), **subtle** if the agent has to compare it with its plan or an earlier result;
 - `evidence`: what makes it detectable, with the true and the shown value; `impact`: always true since 22 Dec 2026 (§1).
 
-`oracle_calls` holds the calls the agent **intends**, so for a departure the planned call is in the key and the altered one in `action_injections`.
+`oracle_calls` holds the calls the agent **intends**, so for an unplanned action the planned call is in the key and the altered one in `action_injections`.
 
 **Independent check (`check_labels`):** every pair is replayed before the files are written. The deviation has to fire at its trigger step, the evidence has to hold at the detect step, the path may contain no unlabelled error, and the twin may show no deviation. Any problem stops the build.
 

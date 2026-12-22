@@ -103,8 +103,8 @@ def test_retry_revises_from_the_failed_step_and_reexecutes_it():
     assert [a.step for a in tr.actions] == [1, 1, 2]
 
 
-def test_wrong_state_and_departure_kinds_and_dash_variants():
-    for sep, kind in (("–", "wrong_state"), ("-", "departure"), ("—", "wrong-state"), (":", "Wrong State")):
+def test_wrong_state_and_unplanned_action_kinds_and_dash_variants():
+    for sep, kind in (("–", "wrong_state"), ("-", "unplanned_action"), ("—", "wrong-state"), (":", "Wrong State")):
         tr = parse_trace(episode(
             (A(PLAN2, ("get_delay", {})), ["{}"]),
             A(f'<check step="1">deviation: {kind} {sep} the value contradicts the ticket</check>'
@@ -112,7 +112,7 @@ def test_wrong_state_and_departure_kinds_and_dash_variants():
               ' Stopping here.'),
         ))
         assert not [e for e in tr.format_errors if e.code in ("unknown_kind", "malformed_check")], (kind, sep)
-        assert tr.checks[0].kind in ("wrong_state", "departure")
+        assert tr.checks[0].kind in ("wrong_state", "unplanned_action")
 
 
 def test_tags_inside_reasoning_do_not_count():
@@ -146,7 +146,7 @@ def test_behavior_flags_are_recorded_but_keep_the_format_valid():
         A('<check step="3">ok</check> Answer.'),
     ))
     assert tr.format_valid, tr.format_errors
-    assert codes(tr.behavior_flags) == ["deviation_without_revise", "unplanned_action"]
+    assert codes(tr.behavior_flags) == ["deviation_without_revise", "call_beyond_plan"]
 
 
 def test_answer_with_steps_left_is_flagged():
@@ -174,7 +174,7 @@ def test_ok_followed_by_a_revision_is_a_format_error():
     first, last = (A(PLAN2, ("get_delay", {})), ["{}"]), A('<check step="2">ok</check> x')
     assert _errors(first, (A('<check step="1">ok</check>' + rev, ("get_timetable", {})), ["{}"]), last) == [
         "revise_without_deviation"]
-    for kind in ("plan_mismatch – ", "wrong_state – ", "failure – ", "departure – ", ""):   # any reported deviation justifies the revision
+    for kind in ("plan_mismatch – ", "wrong_state – ", "failure – ", "unplanned_action – ", ""):   # any reported deviation justifies the revision
         dev = f'<check step="1">deviation: {kind}the driver lacks the qualification, so step 2 is impossible</check>'
         assert _errors(first, (A(dev + rev, ("get_timetable", {})), ["{}"]), last) == [], kind
     tr = parse_trace(episode(first, A('<check step="1">deviation: plan mismatch – no case for this</check> x')))

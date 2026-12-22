@@ -61,7 +61,7 @@ The prompt and every demonstration always name the kind, one of:
 | kind | meaning |
 |---|---|
 | `failure` | the tool returned an error or rejected the call |
-| `departure` | the action did not follow the plan |
+| `unplanned_action` | the executed action is not the planned one |
 | `wrong_state` | the call looked successful, but the result is wrong or contradicts what is known |
 | `plan_mismatch` | the result is correct, but the plan covers no case for it and has to change |
 
@@ -86,7 +86,7 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 
 | group | codes |
 |---|---|
-| plan | `missing_plan` (a tool call without a plan), `plan_without_action` (a plan, but no tool call in the whole episode), `plan_without_call` (the first message held only the plan, so the harness had to continue the run, §4), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering`, `malformed_for_each` (a "for each" step without exactly one tool), `several_calls_in_step`, `malformed_if` (an "if" step without exactly one call per case) |
+| plan | `missing_plan` (a tool call without a plan), `plan_without_action` (a plan, but no tool call in the whole episode), `plan_without_call` (the first message held only the plan, so the harness had to continue the run, §4), `revision_without_call` (the same for a later message with only checks and a new plan), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering`, `malformed_for_each` (a "for each" step without exactly one tool), `several_calls_in_step`, `malformed_if` (an "if" step without exactly one call per case) |
 | tags | `unclosed_tag` |
 | tool calls | `malformed_tool_call` (a call the model wrote but nobody could parse, so it was never executed) |
 | checks | `malformed_check` (incl. a deviation without a reason), `missing_check`, `check_wrong_step`, `duplicate_check` |
@@ -95,14 +95,14 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 
 A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid. A plan that is never acted on is not: it shows none of the behaviour the format is meant to record.
 
-Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`, `think_without_result`.
+Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `call_beyond_plan`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`, `think_without_result`.
 
 ## 4. How the verifier uses the format
 
 - `format_valid` and `n_format_errors` are reported for every episode (also as GRPO reward keys). They never gate the outcome (`score`). An invalid format sets `check_score` and `combined_reward` to 0 (O3, `docs/check-scoring.md`).
 - The `communicate` criterion is graded only on the answer text **outside** the format tags. An expectation in a plan is a guess written before the observation and can never pass for a reported fact.
 - An episode counts as solved only if it **ended with an answer** (component `completed`): its last message is a visible assistant turn without a tool call. Episodes cut off by the context limit, the turn limit, the timeout or the token limit of a turn are never solved, even if the database state is already right.
-- **A message with nothing but the plan does not end the episode.** Many agent loops take any message without a tool call as the final answer; here that would measure the harness, not the model (Qwen3.6-35B-A3B stopped this way in 117 of 288 runs and solved 81% of the runs it did start). `rollout.py` therefore answers once per run with "Please continue.", the same for every model and without a hint about the task or the format. The run can be solved, but stays format-invalid (`plan_without_call`) and is counted (`continued_after_plan`). In the training-data mode such a turn is sampled again instead. The GRPO loop (WP6) and the benchmark harnesses (WP7) need the same rule.
+- **A message with nothing but the plan does not end the episode.** Many agent loops take any message without a tool call as the final answer; here that would measure the harness, not the model (Qwen3.6-35B-A3B stopped this way in 117 of 288 runs and solved 81% of the runs it did start). `rollout.py` therefore answers once per run with "Please continue.", the same for every model and without a hint about the task or the format. The run can be solved, but stays format-invalid (`plan_without_call`) and is counted (`continued_after_plan`). In the training-data mode such a turn is sampled again instead. **The same holds for a message with nothing but checks and a revision** (agreed with Marius on 22 Dec 2026): it ended 105 of 288 runs of the untrained Qwen3-4B, 104 of them unsolved, and none of Qwen3.8-27B. It is also answered once per run, stays format-invalid (`revision_without_call`) and is counted separately (`continued_after_revision`). The GRPO loop (WP6) and the benchmark harnesses (WP7) need both rules.
 - Think blocks are stripped before parsing, so tags inside the reasoning do not count.
 
 ## 5. Prompt and rendering

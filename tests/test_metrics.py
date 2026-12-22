@@ -77,7 +77,7 @@ def test_adherence_compares_every_call_with_the_due_step():
     assert _follows([(READ, "{}", OK), (OTHER, "{}", OK)])[1] == "no"
 
 
-def test_two_calls_of_one_step_are_a_format_error_but_no_departure():
+def test_two_calls_of_one_step_are_a_format_error_but_no_unplanned_action():
     plan = [f"{READ['name']}(x=1), {READ2['name']}(y=2) | expect: v", WRITE, BACK]
     msgs = _episode([(READ, "{}", OK), (READ2, "{}", OK)], plan)
     calls = [(0, "get_a", {"x": 1}), (1, "get_b", {"y": 2})]
@@ -155,7 +155,7 @@ def test_a_revision_called_as_a_tool_and_then_written_is_not_missing():
 
 
 def test_two_deviations_in_one_report_ask_for_one_revision():
-    key = _task("manipulated", _label(), _label(1, kind="departure"))
+    key = _task("manipulated", _label(), _label(1, kind="unplanned_action"))
     m = _m(_row(_with(0, DEV, PATH[1:]), key))
     assert m["detection"][1] == 2 and m["revision_quality"][1] == 1
 
@@ -206,8 +206,8 @@ def test_over_correction_needs_a_twin_a_revision_and_a_failure():
 
 def test_kind_and_recipe_restrict_only_the_deviation_metrics():
     row = _row(CLEAN, _task("manipulated", _label(kind="failure", held_out=True)), solved=False)
-    assert _m(row, kind="failure")["detection"] == (0, 1) and _m(row, kind="departure")["detection"] == (0, 0)
-    assert _m(row, held_out=False)["detection"] == (0, 0) and _m(row, kind="departure")["task_success"] == (0, 1)
+    assert _m(row, kind="failure")["detection"] == (0, 1) and _m(row, kind="unplanned_action")["detection"] == (0, 0)
+    assert _m(row, held_out=False)["detection"] == (0, 0) and _m(row, kind="unplanned_action")["task_success"] == (0, 1)
 
 
 # --- the judge's answers ------------------------------------------------------------------------------------

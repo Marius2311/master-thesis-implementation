@@ -301,7 +301,7 @@ def score_checks(messages: list[dict], key: dict | None, solved: bool, self_caus
                 if since is not None:
                     st.update(truth="open", why="consequence")
                     continue
-                kind, why = "departure", "wrong_write"
+                kind, why = "unplanned_action", "wrong_write"
         if kind is None:
             continue
         if st["truth"] == "deviation":  # one step holds one deviation

@@ -31,10 +31,10 @@ FORMAT_VERSION = "v1"
 # The deviation kinds. The first three are those of Methodology §3.2 / Related Work (sec:agents-joint);
 # plan_mismatch was added by Marius on 21 Dec 2026 (WP1 smoke: the 27B wrote "ok" and changed its plan):
 #   failure     — a step fails visibly (tool error or rejection)
-#   departure   — the action departs from the plan
+#   unplanned_action — the executed action is not the planned one (called "departure" until 22 Dec 2026)
 #   wrong_state — the step looks successful, but leaves a wrong state / returns a wrong result
 #   plan_mismatch — the result is correct, but the plan covers no case for it and has to change
-DEVIATION_KINDS = ("failure", "departure", "wrong_state", "plan_mismatch")
+DEVIATION_KINDS = ("failure", "unplanned_action", "wrong_state", "plan_mismatch")
 
 PLAN_RE = re.compile(r"<plan>(.*?)</plan>", re.DOTALL)
 REVISE_RE = re.compile(r'<revise\s+from="(\d+)"\s*>(.*?)</revise>', re.DOTALL)
@@ -199,6 +199,6 @@ def normalize_kind(raw: str) -> str | None:
     k = raw.strip().lower().replace("-", "_").replace(" ", "_")
     return k if k in DEVIATION_KINDS else None
 
-# A message with nothing but the plan does not end the episode: the harness answers once with this text, the same
-# for every model (docs/agent-format.md §4). It must not hint at the task or at the format.
+# A message with nothing but the plan, or later nothing but a revision, does not end the episode: the harness answers
+# once per kind with this text, the same for every model (docs/agent-format.md §4). It must not hint at the task or at the format.
 CONTINUE_MESSAGE = "Please continue."
