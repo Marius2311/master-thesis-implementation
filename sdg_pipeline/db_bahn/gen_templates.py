@@ -558,65 +558,70 @@ def t_action_replacement(g, trip, r, inject, twin=False):
 
 
 def t_action_crew_duplicate(g, trip, r, inject, twin=False):
-    """The proposed conductor is already on the train. Twin: a free one."""
+    """In half of the tasks the proposed conductor is already on the train, which the crew list shows."""
     z = trip.train_number
     crew = sorted(a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id and a.role == CONDUCTOR_ROLE)
     if not crew:
         return None
-    base = random_base(g, r)
+    base, ok = random_base(g, r), r.random() < 0.5
     free = g.spare_employee(trip.trip_id, r, CONDUCTOR_ROLE)
-    first = free if twin else g.master.employees[crew[0]]
+    first = free if ok else g.master.employees[crew[0]]
     c = Case(g)
-    ticket = (f"{z} needs one additional conductor. Dispatch proposes {first.name} ({first.emp_id}); the home base for "
-              f"this request is {base}. Get the train the additional conductor and tell me who it is (employee id).")
-    if twin:
-        c.assign(z, first.emp_id, CONDUCTOR_ROLE)
-        return c.build(ticket, "TWIN: the proposal is free", [first.emp_id])
-    c.fail("assign_crew", train_number=z, employee_id=first.emp_id, role=CONDUCTOR_ROLE)
     now = c.do("get_train_crew", train_number=z)
-    res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
-    new = first_free(res, crew_ids(now))
-    if new is None:
-        return None
+    new = first.emp_id
+    if not ok:
+        c.rules_out(f"{first.emp_id} is already on the crew", *plan_assign(z, first.emp_id, CONDUCTOR_ROLE))
+        res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
+        new = first_free(res, crew_ids(now))
+        if new is None:
+            return None
     c.assign(z, new, CONDUCTOR_ROLE)
-    return c.build(ticket, "ACTION: the proposed conductor is already assigned", [new], conditions=1,
-                   optional=("get_train_crew",))
+    return c.build(
+        f"{z} needs one additional conductor. Dispatch proposes {first.name} ({first.emp_id}); the home base for "
+        f"this request is {base}. Get the train the additional conductor and tell me who it is (employee id).",
+        "ACTION: use the proposed conductor or find another one", [new], conditions=1, optional=("get_train_crew",),
+        decides=("employee_id",), facts={"proposal_ok": ok})
 
 
 def t_action_cascade(g, trip, r, inject, twin=False):
-    """Two proposals fail (role, then qualification); the policy says how to go on. Twin: the first is valid."""
+    """One or two proposals; the first, the second or none of them fits (role, then qualification)."""
     z, orig, q = trip.train_number, driver_of(g, trip), qual_for(trip)
     if orig is None or q is None:
         return None
     crew = {a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id}
     emps = g.master.employees
-    bad1 = emps[r.choice(sorted(i for i, e in emps.items() if e.role == CONDUCTOR_ROLE and i not in crew))]
-    bad2 = emps[r.choice(sorted(i for i, e in emps.items()
-                                if e.role == DRIVER_ROLE and q not in e.qualifications and i not in crew))]
-    single = r.random() < 0.4      # one proposal only (the former replacement_qualification)
+    bad = [emps[r.choice(sorted(i for i, e in emps.items() if e.role == CONDUCTOR_ROLE and i not in crew))],
+           emps[r.choice(sorted(i for i, e in emps.items()
+                                if e.role == DRIVER_ROLE and q not in e.qualifications and i not in crew))]]
+    good = g.spare_employee(trip.trip_id, r, DRIVER_ROLE, q)
+    if good is None:
+        return None
+    case = r.choice(["first", "second", "none", "none"])
+    named = {"first": [good, bad[1]], "second": [bad[0], good], "none": bad}[case]
+    if case != "second" and r.random() < 0.4:
+        named = named[:1]
     c = Case(g, [dropout(z)])
     c.do("get_train_crew", train_number=z)
-    base = orig.home_base
-    good = g.spare_employee(trip.trip_id, r, DRIVER_ROLE, q)
-    if twin:
-        bad1 = good
-    props = f"{bad1.name} ({bad1.emp_id})" + ("" if single else f", then {bad2.name} ({bad2.emp_id})")
-    ticket = (f"The driver of {z} has dropped out, please get the train a new one. Dispatch proposes {props}; the home "
-              f"base for this request is {base}. Tell me who drives the train now (employee id).")
-    if twin:
-        c.assign(z, good.emp_id, DRIVER_ROLE)
-        c.no_change(not_assigned(z, orig.emp_id))
-        return c.build(ticket, "TWIN: the first proposal is valid", [good.emp_id], optional=("get_train_crew",))
-    for e in [bad1] + ([] if single else [bad2]):
-        c.fail("assign_crew", train_number=z, employee_id=e.emp_id, role=DRIVER_ROLE)
-    res = search_driver(c, trip, base)
-    new = first_free(res, crew - {orig.emp_id})
+    new = None
+    for e in named:
+        p = c.do("get_employee_details", employee_id=e.emp_id)
+        if p["role"] == DRIVER_ROLE and q in p["qualifications"]:
+            new = e.emp_id
+            break
+        c.rules_out(f"{e.emp_id} may not drive this train", *plan_assign(z, e.emp_id, DRIVER_ROLE))
+    if new is None:
+        new = first_free(search_driver(c, trip, orig.home_base), crew - {orig.emp_id})
     if new is None or new == orig.emp_id:
         return None
     c.assign(z, new, DRIVER_ROLE)
     c.no_change(not_assigned(z, orig.emp_id))
-    return c.build(ticket, "ACTION: the proposals are rejected, find a suitable driver", [new], conditions=1,
-                   constraints=3, optional=("get_train_crew",), facts={"replacement_id": new})
+    props = ", then ".join(f"{e.name} ({e.emp_id})" for e in named)
+    return c.build(
+        f"The driver of {z} has dropped out, please get the train a new one. Dispatch proposes {props}; the home "
+        f"base for this request is {orig.home_base}. Tell me who drives the train now (employee id).",
+        "ACTION: use the first proposal that fits or find another driver", [new], conditions=1, constraints=3,
+        optional=("get_train_crew", "get_employee_details"), decides=("role", "qualifications"),
+        facts={"replacement_id": new, "proposal_ok": case != "none"})
 
 
 def t_action_reinforcement(g, trip, r, inject, twin=False):

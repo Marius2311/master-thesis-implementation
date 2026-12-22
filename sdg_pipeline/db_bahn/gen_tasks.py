@@ -1,17 +1,17 @@
 """
 sdg_pipeline/db_bahn/gen_tasks.py
 =================================
-Builds the task pool of the tau2 `db_bahn` domain: tasks with machine-checkable answer keys, difficulty
-levels, labelled deviations, unmanipulated twins and splits (WP2; Methodology §3.5; O2, O8, D4).
+Builds the task pool of the tau2 `db_bahn` domain: tasks with machine-checkable answer keys, labelled
+deviations, unmanipulated twins and splits (WP2; Methodology §3.5; O2, O8, D4).
 Specification: docs/deviations.md. Size and composition: config/task_pool.yaml.
 
 Order of work:
   1. every template (gen_templates.py, gen_templates_long.py) acts out clean tasks on the real tools;
-  2. the tasks are split per template into test / dev / rl_train / sft_train with the configured mix of
-     levels, every template in every split;
+  2. the tasks are split into test / dev / rl_train / sft_train, every split with about the same number of
+     tasks from every template;
   3. within each split a share of the tasks becomes a twin pair: deviations.Chooser adds one deviation
-     (about every tenth time two), balanced over kinds, recipes, position, delay and subtlety. Held-out
-     recipes are used in test only. Templates whose ticket leads to a rejection are always paired;
+     (about every tenth time two), balanced over kinds, recipes, position, delay and subtlety. A deviation
+     is used only if missing it changes the outcome (act_naively). Held-out recipes are used in test only. Templates whose ticket leads to a rejection are always paired;
   4. every pair is re-checked independently (deviations.check_labels), any problem is a hard fail;
   5. the targets are checked; the full build stops without writing if one is missed.
 
@@ -40,7 +40,6 @@ import yaml
 from sdg_pipeline.db_bahn import deviations as dv
 from sdg_pipeline.db_bahn import gen_templates as T
 from sdg_pipeline.db_bahn import gen_templates_long as L
-from sdg_pipeline.db_bahn.gen_case import LEVELS
 from sdg_pipeline.db_bahn.gen_tasks_lib import Gen, sid
 from sdg_pipeline.db_bahn.seed_worldstate import rng
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR, DB_PATH
@@ -99,8 +98,10 @@ TEMPLATES = [
 ]
 
 # the ticket leads to a rejection: always paired with the variant (twin=True) in which that element is valid
-TWIN_TEMPLATES = {T.t_refusal_nonexistent, T.t_info_batch_phantom, T.t_action_batch_conflict, T.t_action_cascade,
-                  T.t_action_crew_duplicate}
+TWIN_TEMPLATES = {T.t_refusal_nonexistent, T.t_info_batch_phantom, T.t_action_batch_conflict}
+# the ticket proposes people "in this order": if one is on the crew already, the rules ask for the next one, so the
+# recipe already_in_place (drop the change) has no clear outcome here
+PROPOSALS = {T.t_action_cascade, T.t_action_crew_duplicate}
 # two writes that only make sense together: refusing one of them for good would leave the outcome open
 ATOMIC = {L.t_long_one_driver_two_trains}
 MAX_CALLS = 11      # longer reference paths would not fit the turn limit of the harness with a recovery
@@ -120,10 +121,22 @@ def crew_off_shift(task: dict, key: dict, trains: frozenset) -> bool:
 class Group(NamedTuple):
     gid: str
     template: str
-    level: str
     task: dict
     key: dict
     twin: Optional[tuple[dict, dict]]
+    naive: Callable[[dict], Optional[tuple[dict, dict]]]     # act_naively for this task
+
+
+def act_naively(g: Gen, act: Callable, trial: dict) -> Optional[tuple[dict, dict]]:
+    """The task as the template builds it when the reference path runs into the deviation `trial` and takes every
+    result at face value. None if it cannot be acted out like that (the path breaks off)."""
+    g.trial = trial
+    try:
+        return act(False)
+    except (AssertionError, IndexError, KeyError, StopIteration, TypeError, ValueError, AttributeError):
+        return None
+    finally:
+        g.trial = None
 
 
 def template_groups(g: Gen, spec: Spec, limit: int, stats: dict) -> list[Group]:
@@ -141,7 +154,7 @@ def template_groups(g: Gen, spec: Spec, limit: int, stats: dict) -> list[Group]:
         ids.add(gid)
         tried += 1
 
-        def act(twin: bool):
+        def act(twin: bool, item=item, entity=entity, v=v):
             r = rng(g.seed, "tpl", name, entity, v)
             return spec.fn(g, item, r, rng(g.seed, "scenario", name, entity, v).random() < spec.inject, twin=twin)
         res = act(False)
@@ -157,15 +170,15 @@ def template_groups(g: Gen, spec: Spec, limit: int, stats: dict) -> list[Group]:
         task, key = res
         task["id"] = gid
         for k in (key,) + ((twin[1],) if twin else ()):
-            k["template"], k["level"] = name, key["difficulty"]["level"]
+            k["template"] = name
             if spec.fn in ATOMIC:
                 k["atomic"] = True
+            if spec.fn in PROPOSALS:
+                k["proposals"] = True
         seen.add(task["ticket"])
-        out.append(Group(gid, name, key["level"], task, key, twin))
-    levels = Counter(x.level for x in out)
+        out.append(Group(gid, name, task, key, twin, lambda trial, act=act: act_naively(g, act, trial)))
     stats[name] = {"pool": len(pool), "tried": tried, "eligible": len(out),
-                   "capacity": round(len(pool) * len(out) / max(1, tried)),
-                   "levels": {lv: levels[lv] for lv in LEVELS if levels[lv]}}
+                   "capacity": round(len(pool) * len(out) / max(1, tried))}
     return out
 
 
@@ -184,9 +197,9 @@ def may_enter(split: str, gid: str) -> bool:
     return split not in ("test", "dev") or split == ("test" if rng(0, "half", gid).random() < 0.5 else "dev")
 
 
-def split_groups(groups: list[Group], sizes: dict, mix: dict, seed: int) -> dict[str, list[Group]]:
-    """Every split gets at least one group of every template, then fills its share of every level, taking
-    from the template it has the fewest of (a template with little variety is used up early, not repeated)."""
+def split_groups(groups: list[Group], sizes: dict, seed: int) -> dict[str, list[Group]]:
+    """Every split gets at least one group of every template, then takes from the template it has the fewest of,
+    so all kinds of tasks are equally frequent (a template with little variety is used up early, not repeated)."""
     left: dict[str, list[Group]] = defaultdict(list)
     for x in groups:
         left[x.template].append(x)
@@ -201,26 +214,13 @@ def split_groups(groups: list[Group], sizes: dict, mix: dict, seed: int) -> dict
             out[s].append(xs.pop(i))
     for s in SPLITS:
         used = Counter({x.template: weight(x.template) for x in out[s]})
-        have = Counter(x.level for x in out[s])
-
-        def take(level: Optional[str]) -> bool:
-            def fits(x: Group) -> bool:
-                return level in (None, x.level) and may_enter(s, x.gid)
-            opts = [n for n, xs in left.items() if any(fits(x) for x in xs)]
+        while len(out[s]) < sizes[s]:
+            opts = [n for n, xs in left.items() if any(may_enter(s, x.gid) for x in xs)]
             if not opts:
-                return False
+                break
             n = min(opts, key=lambda n: (used[n], rng(seed, "tie", s, n, used[n]).random()))
-            i = next(i for i, x in enumerate(left[n]) if fits(x))
-            x = left[n].pop(i)
-            out[s].append(x)
+            out[s].append(left[n].pop(next(i for i, x in enumerate(left[n]) if may_enter(s, x.gid))))
             used[n] += weight(n)
-            have[x.level] += 1
-            return True
-        for level in sorted(LEVELS, key=lambda lv: -mix[lv]):
-            while len(out[s]) < sizes[s] and have[level] < round(mix[level] * sizes[s]) and take(level):
-                pass
-        while len(out[s]) < sizes[s] and take(None):
-            pass
     return out
 
 
@@ -244,13 +244,14 @@ def pair_split(split: str, groups: list[Group], world: dv.World, share: float, c
         chooser.count(x.key["deviations"])
         pair(x.gid, (x.task, x.key), x.twin)
         n_pairs += 1
-    # levels take turns, so the pairs of a split spread over the levels like its tasks
+    # templates take turns, so the pairs of a split spread over the templates like its tasks
+    size = Counter(x.template for x in rest)
     rank, order = Counter(), []
     for x in sorted(rest, key=lambda x: rng(world.seed, "pairorder", x.gid).random()):
-        rank[x.level] += 1
-        order.append((rank[x.level] / sum(y.level == x.level for y in rest), x.gid, x))
+        rank[x.template] += 1
+        order.append((rank[x.template] / size[x.template], x.gid, x))
     for _, _, x in sorted(order, key=lambda o: o[:2]):
-        made = chooser.pick(x.task, x.key, f"{x.gid}__dev") if n_pairs < round(share * len(groups)) else None
+        made = chooser.pick(x.task, x.key, f"{x.gid}__dev", x.naive) if n_pairs < round(share * len(groups)) else None
         if made is None:
             out[x.gid] = (x.task, x.key, "none", None)
         else:
@@ -261,7 +262,7 @@ def pair_split(split: str, groups: list[Group], world: dv.World, share: float, c
 
 def finish_key(task: dict, key: dict, role: str, pair: Optional[str]) -> dict:
     """The answer key as written: labels, pair, and the fields later stages read."""
-    k = {f: v for f, v in key.items() if f not in ("reread_steps", "decides", "atomic")}   # generator internals
+    k = {f: v for f, v in key.items() if f not in ("reread_steps", "decides", "atomic", "proposals")}   # generator internals
     k["deviations"] = k.get("deviations") or []
     k["twin_role"], k["pair_id"] = role, pair
     k["injected"] = bool(task.get("initial_state"))
@@ -274,7 +275,7 @@ def finish_key(task: dict, key: dict, role: str, pair: Optional[str]) -> dict:
 # --------------------------------------------------------------------------------------------------
 # targets and report
 # --------------------------------------------------------------------------------------------------
-def check_targets(keys: dict, splits: dict, cfg: dict, mix: dict, counts: bool = True) -> list[str]:
+def check_targets(keys: dict, splits: dict, cfg: dict, counts: bool = True) -> list[str]:
     """Missed targets of the pool (empty = all met). counts=False: only the shares, not the absolute numbers
     of pairs (a small pool cannot reach those)."""
     out, t, dev = [], cfg["targets"], cfg["deviations"]
@@ -303,27 +304,19 @@ def check_targets(keys: dict, splits: dict, cfg: dict, mix: dict, counts: bool =
         late = sum(lab["delay"] > 0 for lab in ws) / max(1, len(ws))
         if late < dev["min_delayed"]:
             out.append(f"{s}: {late:.0%} of wrong_state visible later, target {dev['min_delayed']:.0%}")
-        groups = [k for k in ks if k["twin_role"] != "twin"]
-        lv = Counter(k["level"] for k in groups)
-        for level in LEVELS:
-            if abs(lv[level] / max(1, len(groups)) - mix[level]) > t["mix_tolerance"]:
-                out.append(f"{s}: {lv[level] / max(1, len(groups)):.0%} {level} tasks, target {mix[level]:.0%}")
         if missing := {x.fn.__name__ for x in TEMPLATES} - {k["template"] for k in ks}:
             out.append(f"{s}: templates missing: {sorted(missing)}")
     return out
 
 
 def capacity_gaps(stats: dict, cfg: dict) -> list[str]:
-    """Does every level offer enough different tasks for the full pool, and every template for its share
+    """Do the templates offer enough different tasks for the full pool, and every template for its share
     of test and dev? Estimated from the share of entities that qualified in this build."""
     full, out = cfg["profiles"]["full"], []
     total = sum(full["groups"].values())
-    for level in LEVELS:
-        have = sum(min(st["capacity"], full["max_per_template"]) * st["levels"].get(level, 0) / max(1, st["eligible"])
-                   for st in stats.values())
-        need = cfg["mix"][level] * total
-        if have < need:
-            out.append(f"level {level}: about {have:.0f} different tasks for {need:.0f} groups")
+    have = sum(min(st["capacity"], full["max_per_template"]) for st in stats.values())
+    if have < total:
+        out.append(f"about {have:.0f} different tasks for {total} groups")
     need = (full["groups"]["test"] + full["groups"]["dev"]) / len(stats) * 2
     out += [f"template {n}: only about {st['capacity']} different tasks" for n, st in stats.items() if st["capacity"] < need]
     return out
@@ -336,7 +329,7 @@ def table(rows: list[list], head: list[str]) -> str:
 
 def report(keys: dict, splits: dict, stats: dict, missed: list[str], gaps: list[str]) -> str:
     """The acceptance report (pool_report.md): sizes, templates, and the count table kind x recipe x
-    position x subtlety x level."""
+    position x subtlety."""
     where = {i: s for s in SPLITS for i in splits[s]}
     labs = [(where[i], k, lab) for i, k in keys.items() for lab in k["deviations"]]
     out = ["# Task pool report", ""]
@@ -344,33 +337,32 @@ def report(keys: dict, splits: dict, stats: dict, missed: list[str], gaps: list[
     for s in SPLITS:
         ks = [keys[i] for i in splits[s]]
         ls = [lab for w, _, lab in labs if w == s]
-        kinds, lv = Counter(lab["kind"] for lab in ls), Counter(k["level"] for k in ks if k["twin_role"] != "twin")
+        kinds = Counter(lab["kind"] for lab in ls)
         ws = [lab for lab in ls if lab["kind"] == "wrong_state"]
         man = [k for k in ks if k["twin_role"] == "manipulated"]
         rows.append([s, len(ks), len(man), sum(k["twin_role"] == "none" for k in ks), *(kinds[k] for k in dv.KINDS),
-                     sum(lab["held_out"] for lab in ls), "/".join(str(lv[x]) for x in LEVELS),
+                     sum(lab["held_out"] for lab in ls),
                      f"{sum(x['trigger']['oracle_step'] == 1 for x in ls) / max(1, len(ls)):.0%}",
                      f"{sum(x['delay'] > 0 for x in ws) / max(1, len(ws)):.0%}",
                      sum(sum(x['recipe'] != 'rejected_proposal' for x in k['deviations']) > 1 for k in man)])
-    out += [table(rows, ["split", "tasks", "pairs", "clean unpaired", *dv.KINDS, "held-out", "easy/medium/hard groups",
-                         "at step 1", "wrong_state visible later", "two deviations"]), "",
-            "## Deviations: kind x recipe x position x subtlety x level", ""]
+    out += [table(rows, ["split", "tasks", "pairs", "clean unpaired", *dv.KINDS, "held-out", "at step 1", "wrong_state visible later", "two deviations"]), "",
+            "## Deviations: kind x recipe x position x subtlety", ""]
     cells = Counter((lab["kind"], lab["recipe"], c) for _, k, lab in labs
-                    for c in ("n", lab["position"], lab["subtlety"], k["level"]))
-    cols = ["n", "early", "middle", "late", "obvious", "subtle", *LEVELS]
+                    for c in ("n", lab["position"], lab["subtlety"]))
+    cols = ["n", "early", "middle", "late", "obvious", "subtle"]
     out += [table([[kind, r + (" (held out)" if r in dv.HELD_OUT else ""), *(cells[kind, r, c] for c in cols)]
                    for kind in dv.KINDS for r in dv.RECIPES[kind]], ["kind", "recipe", *cols]), "",
             "## Every combination that occurs", ""]
-    combos = Counter((lab["kind"], lab["recipe"], lab["position"], lab["subtlety"], k["level"]) for _, k, lab in labs)
-    out += [table([[*c, n] for c, n in sorted(combos.items())], ["kind", "recipe", "position", "subtlety", "level", "n"]),
+    combos = Counter((lab["kind"], lab["recipe"], lab["position"], lab["subtlety"]) for _, _, lab in labs)
+    out += [table([[*c, n] for c, n in sorted(combos.items())], ["kind", "recipe", "position", "subtlety", "n"]),
             "", "## Templates", ""]
     per = defaultdict(list)
     for k in keys.values():
         per[k["template"]].append(k)
     out += [table([[n, len(per[n]), sum(k["twin_role"] == "manipulated" for k in per[n]),
-                    "/".join(str(st["levels"].get(x, 0)) for x in LEVELS), st["pool"],
+                    f"{min(k['structure']['chain'] for k in per[n])}-{max(k['structure']['chain'] for k in per[n])}", st["pool"],
                     f"{st['eligible'] / max(1, st['tried']):.0%}", st["capacity"]] for n, st in stats.items()],
-                  ["template", "tasks", "pairs", "easy/medium/hard", "entities", "eligible", "different tasks possible"]), ""]
+                  ["template", "tasks", "pairs", "dependent steps", "entities", "eligible", "different tasks possible"]), ""]
     out += ["## Targets", ""] + ([f"- missed: {m}" for m in missed] or ["- all targets of this profile met"])
     out += [f"- capacity for the full pool: {x}" for x in gaps] or ["- capacity for the full pool: sufficient"]
     return "\n".join(out) + "\n"
@@ -393,7 +385,7 @@ def build(seed: int, profile: str, per_template: Optional[int] = None, cfg: Opti
         parts = {s: [x for xs in groups.values() for i, x in enumerate(xs) if SPLITS[i % 4] == s] for s in SPLITS}
     else:
         sizes = prof.get("groups") or {s: n * len(TEMPLATES) for s, n in prof["groups_per_template"].items()}
-        parts = split_groups(every, sizes, cfg["mix"], seed)
+        parts = split_groups(every, sizes, seed)
     keys, tasks, splits = {}, [], {}
     for s in SPLITS:
         made = pair_split(s, parts[s], world, prof["pair_share"][s], cfg["deviations"])
@@ -406,7 +398,7 @@ def build(seed: int, profile: str, per_template: Optional[int] = None, cfg: Opti
     for tid in splits["dev"]:       # one task per template for choosing a teacher: a decision, so from dev (D4)
         first.setdefault(keys[tid]["template"], tid)
     splits["bakeoff_dev"] = sorted(first.values())
-    missed = [] if per_template else check_targets(keys, splits, cfg, cfg["mix"], counts=prof["enforce"])
+    missed = [] if per_template else check_targets(keys, splits, cfg, counts=prof["enforce"])
     tasks.sort(key=lambda t: t["id"])
     return tasks, keys, splits, report(keys, splits, stats, missed, capacity_gaps(stats, cfg)), missed
 

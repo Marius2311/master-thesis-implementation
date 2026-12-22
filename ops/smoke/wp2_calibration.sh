@@ -7,10 +7,10 @@
 # HW_PROFILE=h100.
 #
 # Question: how many tasks do the untrained base model and one large open model solve? Reports success and
-# format validity per template, level and deviation kind, clean against manipulated tasks.
-# Targets: base model 20-50% overall, lower but not 0% on hard tasks; the large model solves most hard tasks.
-# If a target is missed, change `mix` in config/task_pool.yaml, rebuild and run again. FREEZE the mix before
-# any training. Only the DEV split is used: evaluation/calibration.py refuses every other task.
+# format validity per template and deviation kind, clean against manipulated tasks.
+# Targets: base model 20-50% overall; the large model solves most tasks and no template stays unsolved.
+# If a target is missed, look at the templates behind it, change them, rebuild and run again. FREEZE the pool
+# before any training. Only the DEV split is used: evaluation/calibration.py refuses every other task.
 #
 # Both models get the same prompt, tools, limits and decoding (D3). Numbers are for calibrating, never
 # thesis results.

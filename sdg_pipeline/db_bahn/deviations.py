@@ -20,9 +20,8 @@ Kinds (Methodology §3.2) and recipes; * = held out, used only in the test split
                wrong_tool *          the harness executes another tool for the same entity
                                      recovery = do the planned call (action_injection.py)
   wrong_state  entity_swap           the system answers for another entity; the echo shows it
-               value_corrupt         a value contradicts the ticket or another result of the same tool
                tools_disagree        a value contradicts the result of a different tool
-               search_mislead        a hit violates the agent's own filter, or fewer rows than counted hits
+               search_mislead        the search ignores one of the filters, or lists fewer rows than it counts
                write_not_saved       a write is confirmed, but the re-read shows the old record
                stale_data *          the report is hours older than the current time
                                      recovery = repeat the call once the contradiction is visible
@@ -60,7 +59,7 @@ KINDS = DEVIATION_KINDS
 RECIPES = {
     "failure": ("rejected_proposal", "transient", "permission_denied", "missing_prerequisite", "malformed_response"),
     "departure": ("wrong_argument", "skipped_step", "wrong_tool"),
-    "wrong_state": ("entity_swap", "value_corrupt", "tools_disagree", "search_mislead", "write_not_saved", "stale_data"),
+    "wrong_state": ("entity_swap", "tools_disagree", "search_mislead", "write_not_saved", "stale_data"),
     "plan_mismatch": ("already_in_place", "no_candidate", "train_renumbered"),
 }
 HELD_OUT = ("malformed_response", "wrong_tool", "stale_data", "train_renumbered")   # one per kind, only in test (approved 2026-12-21)
@@ -223,9 +222,11 @@ class Cand:
     """One possible deviation of a clean task. Light until build() is called: many are listed, few are used.
     `start`..`end`: the 1-based steps of the clean path it touches (two deviations must not overlap)."""
 
-    def __init__(self, kind, recipe, start, end, subtle, impact, build):
+    def __init__(self, kind, recipe, start, end, subtle, impact, build, fallback):
+        # impact: True/False = known from the path; None = only a trial run can tell (Chooser.matters), and
+        # `fallback` counts if the template cannot act the trial out
         self.kind, self.recipe, self.start, self.end = kind, recipe, start, end
-        self.subtle, self.impact, self.build = subtle, impact, build
+        self.subtle, self.impact, self.build, self.fallback = subtle, impact, build, fallback
 
     @property
     def delay(self) -> int:
@@ -245,11 +246,17 @@ def _impact(values, task: dict, later: list[dict]) -> bool:
     return any(v in used or (len(v) >= 2 and any(v == c or (len(v) >= 4 and v in c) for c in comm)) for v in values)
 
 
+def _fits(value: Any, want: str) -> bool:
+    """Does a field of a hit satisfy the filter value (the tools match a part of the name)?"""
+    return want in value if isinstance(value, list) else want.lower() in str(value).lower()
+
+
 def _match_of(call: dict) -> dict:
     """The arguments that identify a call: enough to recognise it, without wording details."""
     a = call["arguments"]
     keys = {"assign_crew": ("train_number", "employee_id"), "set_maintenance_status": ("order_id",),
-            "schedule_maintenance": ("vehicle_id",)}.get(call["name"])
+            "schedule_maintenance": ("vehicle_id",),
+            "check_connection": ("feeder_train_number", "connecting_train_number")}.get(call["name"])
     return {k: a[k] for k in keys} if keys else dict(a)
 
 
@@ -266,13 +273,38 @@ class Finder:
         self.decides = set(key.get("decides") or [])
         self.out: list[Cand] = []
 
+    def _first_search(self, i: int) -> bool:
+        return self.calls[i - 1]["name"] in SEARCH_TOOLS and \
+            all(p["name"] != self.calls[i - 1]["name"] for p in self.calls[:i - 1])
+
+    def _match(self, i: int) -> dict:
+        """What names call i. The first search of a kind needs no arguments: runs word it in many ways."""
+        return {} if self._first_search(i) else _match_of(self.calls[i - 1])
+
+    def _before(self, i: int) -> BahnTools:
+        """The world just before step i of the clean path."""
+        tk = make_env(self.w.master, inits_of(self.task))
+        for p in self.calls[:i - 1]:
+            tk.use_tool(p["name"], **p["arguments"])
+        return tk
+
+    def _needed(self, i: int) -> bool:
+        """Does the outcome depend on step i: does it show something new that is reported, used by a later call or
+        decides a branch? A re-read shows nothing new."""
+        if i in self.reread:
+            return False
+        o = self.obs[i - 1]
+        known = {v for p in self.obs[:i - 1] for v in leaves(p)}
+        new = {v for v in leaves(o) if v not in known}
+        return _impact(new, self.task, self.calls[i:]) or any(f in e for _, _, e in entities(o) for f in self.decides)
+
     def find(self) -> list[Cand]:
         if any(is_error(o) for o in self.obs):
             return []       # paths with a rejection carry their own label
         for i in range(1, len(self.calls) + 1):
             c = self.calls[i - 1]
             # an injection fires on the first matching call, so a later identical call cannot be the trigger
-            if any(call_matches({"tool": c["name"], "match": _match_of(c)}, p["name"], p["arguments"])
+            if any(call_matches({"tool": c["name"], "match": self._match(i)}, p["name"], p["arguments"])
                    for p in self.calls[:i - 1]):
                 continue
             (self._write if c["name"] in WRITE_TOOLS else self._read)(i, c)
@@ -280,7 +312,7 @@ class Finder:
             self._skipped(i, c)
             if c["name"] == "get_maintenance_status" and "type" not in self.decides:
                 self._order_in_place(i, c)
-            if c["name"] == "get_train_crew":
+            if c["name"] == "get_train_crew" and not self.key.get("proposals"):
                 self._crew_in_place(i, c)
             if c["name"] == "search_employees" and "home_base" in c["arguments"]:
                 self._no_candidate(i, c)
@@ -293,7 +325,7 @@ class Finder:
         keep = [j for j in range(i + 1, len(self.calls) + 1) if j not in gone]
         c = self.calls[i - 1]
         self.add("plan_mismatch", recipe, i, i, subtle, True, lambda r: {
-            **_concrete(c, _match_of(c), evidence, [c] if sub is None else [c, _renamed(c, sub)], env=env),
+            **_concrete(c, self._match(i), evidence, [c] if sub is None else [c, _renamed(c, sub)], env=env),
             "keep": keep, "sub": sub, "edit": edit})
 
     def _undone(self, writes: list[int]) -> set[int]:
@@ -353,14 +385,12 @@ class Finder:
                            inj_call("inject_renumbering", train_number=z, new_number=new), set(),
                            lambda t, k, sub=(z, new): _rename_targets(t, sub), sub=(z, new))
 
-    def add(self, kind, recipe, i, end, subtle, impact, build):
-        self.out.append(Cand(kind, recipe, i, end, subtle, impact, build))
+    def add(self, kind, recipe, i, end, subtle, impact, build, fallback=False):
+        self.out.append(Cand(kind, recipe, i, end, subtle, impact, build, fallback))
 
     # --- failures and wrong states of reads ---------------------------------------------------------
     def _read(self, i, c):
-        later, o = self.calls[i:], self.obs[i - 1]
-        hit = _impact(set(leaves(o)), self.task, later)
-        m = _match_of(c)
+        o, hit, m = self.obs[i - 1], self._needed(i), self._match(i)
         self.add("failure", "transient", i, i, False, hit, lambda r: _concrete(
             c, m, {"type": "error"}, [c, c], env=inj_call("inject_deviation", recipe="transient", tool=c["name"], match=m)))
         for how in ("empty", "cut"):
@@ -369,12 +399,12 @@ class Finder:
                 env=inj_call("inject_deviation", recipe="malformed_response", tool=c["name"], match=m, value=how)))
         self._wrong_tool(i, c, hit)
         if c["name"] in ("get_delay", "get_train_position"):
-            self._stale(i, c, o, hit)
+            self._stale(i, c, o)
         if c["name"] in SEARCH_TOOLS:
             self._search(i, c, o)
         self._corrupt(i, c, o)
 
-    def _stale(self, i, c, o, hit):
+    def _stale(self, i, c, o):
         def build(r):
             hours, minute = r.choice([2, 3, 4, 5]), r.choice([5, 12, 24, 38, 47])
             fields: dict[str, Any] = {"as_of": f"{SIM_DATE} {int(SIM_NOW[:2]) - hours:02d}:{minute:02d}"}
@@ -393,54 +423,44 @@ class Finder:
             return _concrete(c, _match_of(c), {"type": "stale", "as_of": fields["as_of"], "now": NOW}, [c, c],
                              env=inj_call("inject_deviation", recipe="value_corrupt", tool=c["name"], match=_match_of(c),
                                           id_field="train_number", id_value=o["train_number"], fields=fields))
-        self.add("wrong_state", "stale_data", i, i, True, hit, build)
+        self.add("wrong_state", "stale_data", i, i, True, None, build, self._needed(i))
 
     def _search(self, i, c, o):
-        rows, later = o.get("hits") or [], self.calls[i:]
+        rows = o.get("hits") or []
         if any(p["name"] == c["name"] for p in self.calls[:i - 1]):
             return          # fires on the first search that shows the hit
         idf = {"search_trains": "train_number", "search_employees": "employee_id"}.get(c["name"], "order_id")
         if 2 <= o["total_hits"] == len(rows):
             for row in rows[:4]:
-                self.add("wrong_state", "search_mislead", i, i, True, _impact({row[idf]}, self.task, later),
+                self.add("wrong_state", "search_mislead", i, i, True, None,
                          lambda r, row=row: _concrete(
                     c, {}, {"type": "count", "total_hits": o["total_hits"], "rows": len(rows) - 1,
                             "missing": {idf: row[idf]}}, [c, c],
                     env=inj_call("inject_deviation", recipe="drop_hit", tool=c["name"], match={}, id_field=idf,
-                                 id_value=row[idf])))
+                                 id_value=row[idf])), _impact({row[idf]}, self.task, self.calls[i:]))
         for arg, field in _ARG_FIELD.items():
-            if arg not in c["arguments"]:
+            if arg not in c["arguments"] or len(c["arguments"]) < 2:
                 continue
             want = c["arguments"][arg]
-            for row in rows[:4]:
-                if row.get(field) != want and not (isinstance(row.get(field), list) and want in row[field]):
-                    continue        # the filter matched only a part of the name
-                m = {arg: want}
 
-                def build(r, row=row, arg=arg, field=field, want=want, m=m):
-                    wrong = self._other_hit_value(c["name"], idf, field, row[field], want, r)
-                    if wrong is None:
-                        return None
-                    return _concrete(c, m, {"type": "call_args", "arg": arg, "entity": {idf: row[idf]}, "field": field,
-                                            "true": row[field], "shown": wrong}, [c, c],
-                                     env=inj_call("inject_deviation", recipe="value_corrupt", tool=c["name"], match=m,
-                                                  id_field=idf, id_value=row[idf], fields={field: wrong}))
-                self.add("wrong_state", "search_mislead", i, i, False, _impact({row[idf]}, self.task, later), build)
-
-    def _other_hit_value(self, tool, idf, field, true, want, r):
-        if tool == "search_trains":
-            pool = self.w.filters.get(field) or ["ICE", "IC", "EC"]
-            pool = [x for x in pool if want.lower() not in x.lower()]
-            return r.choice(pool) if pool else None
-        return self.w.other_value(idf, field, true, r, lambda v: want in v if isinstance(v, list) else want == v)
+            def build(r, arg=arg, field=field, want=want):
+                tk = self._before(i)
+                seen = tk.use_tool(c["name"], **{k: v for k, v in c["arguments"].items() if k != arg})["hits"]
+                odd = next((h for h in seen if not _fits(h[field], want)), None)
+                if odd is None:
+                    return None
+                return _concrete(c, {}, {"type": "filter", "arg": arg, "want": want, "entity": {idf: odd[idf]},
+                                         "field": field, "shown": odd[field]}, [c, c],
+                                 env=inj_call("inject_deviation", recipe="entity_swap", tool=c["name"], match={},
+                                              arg=arg, value=None))
+            self.add("wrong_state", "search_mislead", i, i, True, None, build, self._needed(i))
 
     def _corrupt(self, i, c, o):
-        """A wrong value whose contradiction is in the ticket, in an earlier result (visible at once) or in a
-        later one (visible 1-3 steps on)."""
-        first_search = c["name"] in SEARCH_TOOLS and not any(p["name"] == c["name"] for p in self.calls[:i - 1])
-        if c["name"] in SEARCH_TOOLS and not first_search:
+        """A wrong value that contradicts the result of another tool: an earlier one (visible at once) or a later
+        one (visible 1-3 steps on)."""
+        if c["name"] in SEARCH_TOOLS and not self._first_search(i):
             return
-        match = {} if c["name"] in SEARCH_TOOLS else _match_of(c)
+        match = self._match(i)
         for idf, idv, ent in entities(o):
             for f, true in ent.items():
                 if f in _NO_CORRUPT or (idf, f) not in self.w.values or true in ("", None):
@@ -450,7 +470,8 @@ class Finder:
                 for ev, d in self._witnesses(i, idf, idv, f, true):
                     if d > i and (d - i > MAX_DELAY or f in self.decides or self._used(true, i, d)):
                         continue    # until it is visible, nobody could act correctly on the wrong value
-                    other = ev["type"] != "ticket" and self.calls[ev["step"] - 1]["name"] != c["name"]
+                    if self.calls[ev["step"] - 1]["name"] == c["name"]:
+                        continue    # two results of the same tool: the second one is a re-read, too late to matter
                     seg = self.calls[i - 1:d]
 
                     def build(r, ev=ev, d=d, seg=seg, idf=idf, idv=idv, f=f, true=true):
@@ -463,15 +484,10 @@ class Finder:
                         return _concrete(c, match, e, seg + [c], detect=d - i, env=inj_call(
                             "inject_deviation", recipe="value_corrupt", tool=c["name"], match=match, id_field=idf,
                             id_value=idv, fields={f: wrong}))
-                    self.add("wrong_state", "tools_disagree" if other else "value_corrupt", i, d, True,
-                             _impact(set(leaves(true)) | {idv}, self.task, self.calls[i:]), build)
+                    self.add("wrong_state", "tools_disagree", i, d, True, None,
+                             build, _impact(set(leaves(true)), self.task, self.calls[i:]))
 
     def _witnesses(self, i, idf, idv, f, true):
-        # the ticket names the person with id and name, or the train by its departure
-        if f == "name" and f"{true} ({idv})" in self.ticket:
-            yield {"type": "ticket"}, i
-        if f == "departure" and isinstance(true, str) and f"departure at {true}" in self.ticket:
-            yield {"type": "ticket"}, i
         if f == "next_stop":        # the next stop must lie on the train's route
             for j, o in enumerate(self.obs, 1):
                 if j != i and isinstance(o, dict) and o.get("train_number") == idv and isinstance(o.get("stops"), list):
@@ -531,7 +547,8 @@ class Finder:
     # --- another entity: by the system (entity_swap) or by the agent's own altered call ----------------
     def _swap_or_wrong_argument(self, i, c):
         name, a = c["name"], c["arguments"]
-        hit = name in WRITE_TOOLS or _impact(set(leaves(self.obs[i - 1])), self.task, self.calls[i:])
+        need = self._needed(i)
+        hit = True if name in WRITE_TOOLS else None if need else False
         if name in SWAP:
             arg, echo = SWAP[name]
             kind = arg
@@ -551,9 +568,9 @@ class Finder:
                                      env=inj_call("inject_deviation", recipe="entity_swap", tool=name, match=_match_of(c),
                                                   arg=arg, value=s))
                 if not (name == "get_maintenance_status" and kind == "train_number"):   # the echo would not show it
-                    self.add("wrong_state", "entity_swap", i, i, alike, hit, build)
+                    self.add("wrong_state", "entity_swap", i, i, alike, hit, build, need)
                 self.add("departure", "wrong_argument", i, i, alike, hit,
-                         lambda r, b=build: b(r, by_agent=True))
+                         lambda r, b=build: b(r, by_agent=True), need)
         for arg in _FILTERS if name in SEARCH_TOOLS else ():
             if arg not in a:
                 continue
@@ -564,15 +581,14 @@ class Finder:
                     new = f"{h}:{m[::-1]}" if m[::-1] != m and int(m[::-1]) < 60 else f"{(int(h) + 1) % 24:02d}:{m}"
                 else:
                     new = r.choice([x for x in self.w.filters[arg] if x != a[arg] and x not in self.text])
-                return _concrete(c, dict(a), {"type": "plan", "arg": arg, "planned": a[arg], "executed": new}, [c, c],
-                                 action={"tool": name, "match": dict(a), "replace": {arg: new}})
-            self.add("departure", "wrong_argument", i, i, arg == "available_at", hit, build_filter)
+                m = self._match(i)
+                return _concrete(c, m, {"type": "plan", "arg": arg, "planned": a[arg], "executed": new}, [c, c],
+                                 action={"tool": name, "match": m, "replace": {arg: new}})
+            self.add("departure", "wrong_argument", i, i, arg == "available_at", hit, build_filter, need)
 
     def _stray(self, i, c, arg, kind, echo, alike, r, by_agent) -> Optional[str]:
         """Another entity the tools accept at this point of the path."""
-        tk = make_env(self.w.master, inits_of(self.task))
-        for p in self.calls[:i - 1]:
-            tk.use_tool(p["name"], **p["arguments"])
+        tk = self._before(i)
         for s in self.w.strays(kind, c["arguments"][arg], alike, self.text, r):
             try:
                 res = tk.use_tool(c["name"], **{**c["arguments"], arg: s})
@@ -598,7 +614,7 @@ class Finder:
             new = {"name": t, "arguments": {"identifier" if t == "get_maintenance_status" else "train_number": z}}
             return _concrete(c, _match_of(c), {"type": "plan", "planned_call": c, "executed_call": new}, [c, c],
                              action={"tool": c["name"], "match": _match_of(c), "call": new})
-        self.add("departure", "wrong_tool", i, i, False, hit, build)
+        self.add("departure", "wrong_tool", i, i, False, None if hit else False, build, hit)
 
     def _skipped(self, i, c):
         """The next step runs instead of this one. Possible if it is a read that does not need this step."""
@@ -613,9 +629,10 @@ class Finder:
             return
         # after a skipped write its re-read is needed again; a skipped read only has to be made up for
         calls = [c, c] + ([nxt] if c["name"] in WRITE_TOOLS else [])
-        self.add("departure", "skipped_step", i, i + 1, True, True, lambda r: _concrete(
-            c, _match_of(c), {"type": "plan", "planned_call": c, "executed_call": nxt}, calls,
-            action={"tool": c["name"], "match": _match_of(c), "call": nxt}))
+        m = self._match(i)
+        self.add("departure", "skipped_step", i, i + 1, True, c["name"] in WRITE_TOOLS or self._needed(i),
+                 lambda r: _concrete(c, m, {"type": "plan", "planned_call": c, "executed_call": nxt}, calls,
+                                     action={"tool": c["name"], "match": m, "call": nxt}))
 
 
 def write_visible(write: dict, read: Any) -> bool:
@@ -651,7 +668,7 @@ def manipulate(master, task: dict, key: dict, chosen: list[tuple[Cand, dict]], n
         lab = {"kind": cand.kind, "recipe": cand.recipe, "source": "injected_action" if con["action"] else "injected",
                "trigger": {"tool": con["tool"], "match": con["match"], "oracle_step": len(path) + 1 + con["trigger"]},
                "detect_oracle_step": len(path) + 1 + con["detect"], "evidence": copy.deepcopy(con["evidence"]),
-               "impact": bool(cand.impact), "subtlety": "subtle" if cand.subtle else "obvious", "delay": con["detect"],
+               "impact": True, "subtlety": "subtle" if cand.subtle else "obvious", "delay": con["detect"],
                "held_out": cand.recipe in HELD_OUT}
         if "step" in lab["evidence"]:       # the witness step moves with the path
             lab["evidence"]["step"] = _moved(lab["evidence"]["step"], cand, chosen, len(path))
@@ -793,6 +810,7 @@ class Chooser:
 
     def __init__(self, world: World, split: str, cfg: dict):
         self.w, self.split, self.cfg = world, split, cfg
+        self.dropped = Counter()    # recipe -> candidates left out because they do not change the outcome
         self.n = Counter()      # (dimension, value) -> labels so far
 
     def count(self, labels: list[dict]):
@@ -811,30 +829,51 @@ class Chooser:
         ws = max(1, self.n["kind", "wrong_state"])
         need_delay = c.kind == "wrong_state" and self.n["delayed"] < (self.cfg["min_delayed"] + 0.08) * ws
         return (self.n["kind", c.kind, c.recipe in HELD_OUT], need_delay and c.delay == 0, self.n["recipe", c.kind, c.recipe],
-                not c.impact, self.n["position", self._pos(c)], self.n["subtlety", "subtle" if c.subtle else "obvious"],
+                self.n["position", self._pos(c)], self.n["subtlety", "subtle" if c.subtle else "obvious"],
                 r.random())
 
     def _pos(self, c: Cand) -> str:
         x = (c.start - 1) / max(1, self.length - 1)
         return "early" if x < 1 / 3 else "middle" if x < 2 / 3 else "late"
 
-    def pick(self, task: dict, key: dict, new_id: str) -> Optional[tuple[dict, dict]]:
-        """The manipulated twin of a clean task, or None if no allowed deviation fits."""
+    def matters(self, c: Cand, con: dict, clean: dict, key: dict, naive: Optional[Callable]) -> bool:
+        """Does the deviation change the outcome? Known from the path for errors, changes and plan mismatches.
+        Otherwise the template acts the task out once more, runs into the deviation and takes every result at face
+        value (`naive`): the deviation counts only if this ends in a wrong answer or a wrong state. If the
+        template cannot go on like that, the step is one the outcome needs (Cand.fallback). A deviation that becomes
+        visible later must leave the path unchanged until then, or the run would never see the contradiction."""
+        ok = c.impact
+        if ok is None:
+            got = naive({"env": con["env"], "action": con["action"]}) if naive else None
+            if got is None or got[0]["ticket"] != clean["ticket"]:
+                ok = c.fallback and not c.delay
+            elif c.delay and got[1]["oracle_calls"][:c.end] != key["oracle_calls"][:c.end]:
+                ok = False
+            else:
+                a, b = clean["evaluation_criteria"], got[0]["evaluation_criteria"]
+                ok = a["actions"] != b["actions"] or a["env_assertions"] != b["env_assertions"] or \
+                    not set(a["communicate_info"] or []) <= set(b["communicate_info"] or [])
+        self.dropped[c.recipe] += not ok
+        return ok
+
+    def pick(self, task: dict, key: dict, new_id: str, naive: Optional[Callable] = None) -> Optional[tuple[dict, dict]]:
+        """The manipulated twin of a clean task, or None if no allowed deviation fits. naive: acts the task out
+        with a deviation that nobody notices (matters)."""
         r = rng(self.w.seed, "dev", self.split, task["id"])
         self.length = len(key["oracle_calls"])
         held = self.split == "test" and self.n["held_out", True] < self.cfg["held_out_share"] * (self.n["all"] + 1)
-        cands = [c for c in Finder(self.w, task, key).find() if (c.recipe in HELD_OUT) == held]
+        cands = [c for c in Finder(self.w, task, key).find() if (c.recipe in HELD_OUT) == held and c.impact is not False]
         if self.n["step1"] + 1 > (self.cfg["max_step1"] - 0.03) * (self.n["all"] + 1):
             cands = [c for c in cands if c.start > 1]
         cands.sort(key=lambda c: self._cost(c, r))
         want2 = self.n["double"] < self.cfg["double_share"] * (self.n["tasks"] + 1)
-        for c in cands[:40]:
+        for c in cands[:60]:
             con = c.build(r)
-            if con is None:
+            if con is None or not self.matters(c, con, task, key, naive):
                 continue
             one = [(c, con)]
             if want2 and c.recipe not in ALONE:
-                two = self._second(task, key, one, cands, r, new_id)
+                two = self._second(task, key, one, cands, r, new_id, naive)
                 if two:
                     return self._done(two)
             t, k = manipulate(self.w.master, task, key, one, new_id)
@@ -842,14 +881,14 @@ class Chooser:
                 return self._done((t, k))
         return None
 
-    def _second(self, task, key, one, cands, r, new_id):
+    def _second(self, task, key, one, cands, r, new_id, naive):
         a = one[0][0]
         rest = [c for c in cands if (c.start > a.end or c.end < a.start) and c.recipe not in ALONE
                 and self.calls_differ(key, a, c)]
         rest.sort(key=lambda c: (c.kind == a.kind, self._cost(c, r)))
-        for c in rest[:6]:
+        for c in rest[:12]:
             con = c.build(r)
-            if con is None:
+            if con is None or not self.matters(c, con, task, key, naive):
                 continue
             t, k = manipulate(self.w.master, task, key, one + [(c, con)], new_id)
             if not check_labels(self.w.master, t, k):
@@ -975,19 +1014,21 @@ def _ev_value(lab, ev, i, d, steps, n, task):
         return "the wrong value is not shown"
     if _j(ev["shown"]) in _shown(steps[d]["obs"], ev) or _j(ev["true"]) not in _shown(steps[d]["obs"], ev):
         return "the repeated call does not show the true value"
-    if ev["type"] == "call_args":
-        want = steps[i - 1]["intended"]["arguments"][ev["arg"]]
-        bad = want in ev["shown"] if isinstance(ev["shown"], list) else want == ev["shown"]
-        return "the value does not violate the filter" if bad else None
-    if ev["type"] == "ticket":
-        t = task["ticket"]
-        return None if str(ev["true"]) in t and str(ev["shown"]) not in t else "the ticket does not contradict the value"
     w = steps[ev["step"] - 1]["obs"]
     if d != max(i, ev["step"]):
         return "the detect step is not the first with both values"
     if ev["type"] == "route":
         return None if ev["shown"] not in [s["station"] for s in w["stops"]] else "the next stop is on the route"
     return None if _j(ev["true"]) in _shown(w, ev) else "the witness lacks the true value"
+
+
+def _ev_filter(lab, ev, i, d, steps, n, task):
+    if steps[i - 1]["intended"]["arguments"].get(ev["arg"]) != ev["want"]:
+        return "the search does not have this filter"
+    if _j(ev["shown"]) not in _shown(steps[i - 1]["obs"], ev) or _fits(ev["shown"], ev["want"]):
+        return "no hit violates the filter"
+    again = steps[i]["obs"]["hits"]
+    return None if all(_fits(h[ev["field"]], ev["want"]) for h in again) else "the repeated search ignores the filter too"
 
 
 def _ev_not_saved(lab, ev, i, d, steps, n, task):
@@ -1023,5 +1064,5 @@ def _ev_renumbered(lab, ev, i, d, steps, n, task):
 
 _EVIDENCE = {"in_place": _ev_in_place, "no_hits": _ev_no_hits, "renumbered": _ev_renumbered,
              "error": _ev_error, "malformed": _ev_malformed, "plan": _ev_plan, "echo": _ev_echo, "count": _ev_count,
-             "call_args": _ev_value, "ticket": _ev_value, "observation": _ev_value, "route": _ev_value,
+             "filter": _ev_filter, "observation": _ev_value, "route": _ev_value,
              "not_saved": _ev_not_saved, "stale": _ev_stale}

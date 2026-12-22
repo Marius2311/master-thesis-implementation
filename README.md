@@ -84,7 +84,7 @@ flowchart TD
   Search pages at 10 hits, `mitarbeiter_suchen` resolves ambiguous names, `anschluss_pruefen` does
   transfer-time math; injectable faults include data gaps and **transient errors** (retry mandated
   by policy, never hinted in the ticket).
-- **45 task templates** (easy/medium/hard) with **by-construction answer keys** — INFO + ACTION + **REFUSAL** (correct
+- **45 task templates** with **by-construction answer keys** — INFO + ACTION + **REFUSAL** (correct
   answer: change nothing, justify), batch/parallel tickets, iteration-over-hits, aggregation,
   cascades, Umlauf ambiguity, >10-hit refinement. Tickets state goals and anchors, **not
   tool-by-tool recipes**. ~43 % carry faults (`state` / `runtime` / `state+runtime` / `transient`).
@@ -394,7 +394,7 @@ sdg_pipeline/db_bahn/            grounded synthesis
 ├── seed_worldstate.py           GTFS + seeded tables -> frozen db.json
 ├── gen_tasks.py                 template registry, answer keys, splits
 ├── gen_tasks_lib.py             eligibility pools + ticket building blocks
-├── gen_case.py                  acts out a reference solution, derives the difficulty level
+├── gen_case.py                  acts out a reference solution, describes its structure
 ├── gen_templates.py             ┐ the 45 templates
 ├── gen_templates_long.py        ┘ (long: 5-10 dependent steps)
 ├── deviations.py                deviation recipes, labels, twins and their independent check

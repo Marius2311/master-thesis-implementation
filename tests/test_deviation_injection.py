@@ -90,3 +90,25 @@ def test_unknown_recipe_or_tool_is_rejected():
         env.tools.inject_deviation("teleport", "get_delay", {})
     with pytest.raises(ValueError):
         env.tools.inject_deviation("entity_swap", "rebook_passengers", {})
+
+
+def test_another_wording_of_the_same_search_still_meets_the_deviation():
+    """The search tools accept a part of a station or depot name, so a run that asks for "Innsbruck" must not slip
+    past a deviation on "Innsbruck Hauptbahnhof". Ids stay exact, and another station does not match."""
+    from sdg_pipeline.db_bahn.action_injection import call_matches
+    spec = {"tool": "search_trains", "match": {"destination": "Innsbruck Hauptbahnhof"}}
+    assert call_matches(spec, "search_trains", {"destination": "Innsbruck"})
+    assert call_matches(spec, "search_trains", {"destination": "innsbruck hauptbahnhof ", "product": "ICE"})
+    assert not call_matches(spec, "search_trains", {"destination": "Kufstein"})
+    assert not call_matches(spec, "search_trains", {"origin": "Innsbruck"})
+    assert not call_matches({"tool": "get_delay", "match": {"train_number": "ICE 10"}}, "get_delay", {"train_number": "ICE 1"})
+
+
+def test_an_ignored_filter_shows_hits_that_do_not_fit_once():
+    env = get_environment(solo_mode=True)
+    base = sorted({e.home_base for e in env.tools.db.employees.values()})[-1]
+    args = {"role": "conductor", "home_base": base}
+    clean = env.use_tool("search_employees", **args)
+    bad = _env({"recipe": "entity_swap", "tool": "search_employees", "match": {}, "arg": "home_base", "value": None})
+    assert any(h["home_base"] != base for h in bad.use_tool("search_employees", **args)["hits"])
+    assert bad.use_tool("search_employees", **args) == clean

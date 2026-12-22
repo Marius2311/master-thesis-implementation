@@ -32,8 +32,20 @@ from typing import Any, Optional
 MARK = "injected_action"
 
 
+# the search tools accept a part of these names, so "Innsbruck" is the same request as "Innsbruck Hauptbahnhof"
+_PART_OF_NAME = ("origin", "destination", "home_base", "depot", "name")
+
+
 def call_matches(spec: dict, name: str, args: dict) -> bool:
-    return spec["tool"] == name and all(str(args.get(k, "")).strip() == str(v) for k, v in spec["match"].items())
+    """Does the call (name, args) match `spec`? Other wordings of the same request count, otherwise a run would
+    pass a deviation without meeting it."""
+    if spec["tool"] != name:
+        return False
+    for k, v in spec["match"].items():
+        got, want = str(args.get(k, "")).strip().lower(), str(v).lower()
+        if got != want and not (got and k in _PART_OF_NAME and got in want):
+            return False
+    return True
 
 
 def altered_call(spec: dict, name: str, args: dict) -> dict:

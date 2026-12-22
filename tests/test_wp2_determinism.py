@@ -1,7 +1,7 @@
 """WP2: the generator regenerates byte-identically (CLAUDE.md hard rule 3).
 
 Two runs in separate processes, with different hash seeds, on a few templates that cover every way a pair is
-made (rejected proposal with a template twin, injected deviations, plan mismatches) must write identical files.
+made (rejection with a template twin, injected deviations, plan mismatches) must write identical files.
 CI and the acceptance of WP2 compare two complete small builds the same way."""
 
 import shutil

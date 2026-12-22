@@ -176,14 +176,14 @@ Rules for all work packages:
 - *Acceptance:* parser unit tests on hand-written traces (incl. malformed ones); a format-validity metric.
 - *GPU smoke:* teacher and base Qwen3-4B on 30 dev tasks; format validity is reported.
 
-**WP2 – Task generator: templates, difficulty, deviations, twins, splits (G3, G4, G7; O2, O8)** – specification: `docs/deviations.md`
-- 45 templates that need a plan, with levels easy/medium/hard by explicit rules (mix 20/40/40) and tickets that do not give away the method.
+**WP2 – Task generator: templates, deviations, twins, splits (G3, G4, G7; O2, O8)** – specification: `docs/deviations.md`
+- 45 templates that need a plan, all about equally frequent in every split (no difficulty levels since 22 Dec 2026), and tickets that do not give away the method.
 - Four deviation kinds with 17 recipes, varied in position, subtlety and delay; one held-out recipe per kind, only in test.
 - Every manipulated task has exactly one twin in the same split; dev and test draw from fixed halves of all tasks.
 - Departures are caused by the harness, which alters the agent's call. The altered call is marked and must be excluded from every loss.
 - Steps where a condition of the ticket rules out a branch carry `plan_forks` instead of a fixed label; the right verdict depends on the agent's plan.
 - Two pool sizes (`config/task_pool.yaml`): `small` for coding, tests, CI and calibration; `full` for the real data generation, which fails if a target is missed.
-- *Acceptance:* tests for detectability, replay, quotas, levels, held-out recipes only in test, no hints; the reference agent solves every task; byte-identical regeneration.
+- *Acceptance:* tests for detectability, replay, quotas, held-out recipes only in test, no hints; the reference agent solves every task; byte-identical regeneration.
 - *GPU:* `ops/smoke/wp2_calibration.sh` (dev only). The mix is frozen before any training.
 
 **WP3 – Verifier: check scoring and self-caused labels (G2, G4; D7)**

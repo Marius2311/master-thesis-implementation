@@ -1,8 +1,7 @@
 # Size and composition of the db_bahn task pool (sdg_pipeline/db_bahn/gen_tasks.py; docs/deviations.md §5-§7).
-# A GROUP is one task or one twin pair. The difficulty mix and thresholds are starting values: calibrate them
-# on dev (ops/smoke/wp2_calibration.sh), then freeze them before any training.
-
-mix: {easy: 0.2, medium: 0.4, hard: 0.4}     # share of the groups in every split
+# A GROUP is one task or one twin pair. Every split holds about the same number of groups from every template
+# (docs/deviations.md §6). Check the success of the base model on dev (ops/smoke/wp2_calibration.sh), then freeze
+# the pool before any training.
 
 deviations:
   max_step1: 0.40          # at most this share of the labels at step 1
@@ -26,4 +25,3 @@ targets:                   # of the full pool
   pairs_per_kind: {test: 100, dev: 100}      # pairs with a trained recipe of the kind
   held_out_pairs_per_kind: 25                # test only; reported pooled as the main result
   clean_groups: {test: 100, dev: 50}         # unpaired tasks without a deviation
-  mix_tolerance: 0.05
