@@ -33,7 +33,7 @@ MIX_CHAT="data/final/sft_mix_chat_${LABEL}.jsonl"
 MIX_VAL="data/final/sft_mix_val_${LABEL}.jsonl"
 MANIFEST="data/final/sft_mix_${LABEL}.manifest.json"
 BEFORE="data/generated/eval/db_traces_heldout_before.jsonl"
-EXPECTED=$(python3 -c 'import json;print(len(json.load(open("data/raw/db_sandbox/split_tasks.json"))["heldout_eval"]))')
+EXPECTED=$(python3 -c 'import json;print(len(json.load(open("data/raw/db_sandbox/split_tasks.json"))["dev"]))')
 mkdir -p logs
 
 eval_ok() {  # vorhanden + >= EXPECTED Zeilen + jede Zeile parst

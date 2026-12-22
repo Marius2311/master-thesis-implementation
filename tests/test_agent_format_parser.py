@@ -389,3 +389,16 @@ def test_deviation_followed_by_the_final_answer_needs_no_revision():
         A('<check step="1">deviation: failure – the train does not exist</check> ICE 9 not found.'),
     ))
     assert tr.format_valid and "deviation_without_revise" not in codes(tr.behavior_flags)
+
+
+def test_results_belong_to_the_calls_of_their_own_turn():
+    """The harness numbers calls per turn, so the same id returns in every turn of an episode."""
+    def turn(text, value):
+        return [{"role": "assistant", "content": text, "tool_calls": [
+                    {"id": "n00000000", "type": "function", "function": {"name": "get_item", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "n00000000", "content": value}]
+    msgs = [*turn("<plan>\n1. get_item() | expect: a\n2. get_item() | expect: b\n</plan>", '{"error": "locked"}'),
+            *turn('<check step="1">ok</check>', '{"b": 1}'),
+            {"role": "assistant", "content": '<check step="2">ok</check>\ndone'}]
+    acts = parse_trace(msgs).actions
+    assert [(a.observation, a.error) for a in acts] == [('{"error": "locked"}', True), ('{"b": 1}', False)]

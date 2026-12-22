@@ -3,7 +3,7 @@
 The custom domain was translated from German to English in WP0 (decision D1, implementation brief §4)
 to avoid a language confound with the English public benchmarks. This page lists every renamed
 identifier and value. It is **generated** from `sdg_pipeline/db_bahn/translation_map.py`, which the
-code and the equivalence test (`tests/test_translation_equivalence.py`) use — edit the module, not
+code and the WP0 equivalence test (retired in WP2; see git history) use — edit the module, not
 this page, and regenerate with `python3 sdg_pipeline/db_bahn/translation_map.py --glossary`.
 
 **Not translated (proper names):** station names, depot names, employee names, headsigns, vehicle

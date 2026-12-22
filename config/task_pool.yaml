@@ -1,0 +1,29 @@
+# Size and composition of the db_bahn task pool (sdg_pipeline/db_bahn/gen_tasks.py; docs/deviations.md §5-§7).
+# A GROUP is one task or one twin pair. The difficulty mix and thresholds are starting values: calibrate them
+# on dev (ops/smoke/wp2_calibration.sh), then freeze them before any training.
+
+mix: {easy: 0.2, medium: 0.4, hard: 0.4}     # share of the groups in every split
+
+deviations:
+  max_step1: 0.40          # at most this share of the labels at step 1
+  min_delayed: 0.20        # at least this share of wrong_state becomes visible 1-3 steps after its trigger
+  double_share: 0.10       # share of the manipulated tasks with two independent deviations
+  held_out_share: 0.20     # share of the test labels from held-out recipes (never used in other splits)
+
+profiles:
+  small:                   # while coding, for the tests and for CI: about 24 tasks per template
+    groups_per_template: {test: 4, dev: 4, rl_train: 3, sft_train: 5}
+    pair_share: {test: 0.7, dev: 0.6, rl_train: 0.4, sft_train: 0.4}
+    max_per_template: 24   # eligible tasks generated per template to choose from
+    enforce: false         # targets below are only reported
+  full:                    # the real data generation, run separately
+    groups: {test: 640, dev: 500, rl_train: 900, sft_train: 5900}
+    pair_share: {test: 0.84, dev: 0.87, rl_train: 0.35, sft_train: 0.35}
+    max_per_template: 420
+    enforce: true          # the build fails if a target is missed
+
+targets:                   # of the full pool
+  pairs_per_kind: {test: 100, dev: 100}      # pairs with a trained recipe of the kind
+  held_out_pairs_per_kind: 25                # test only; reported pooled as the main result
+  clean_groups: {test: 100, dev: 50}         # unpaired tasks without a deviation
+  mix_tolerance: 0.05

@@ -8,6 +8,8 @@ Entity tables are dicts keyed by pk; relational tables are lists.
 Requires the tau2 (Python 3.12) venv — only imported in the tau2 context.
 """
 
+import hashlib
+import json
 from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field, PrivateAttr
@@ -113,13 +115,44 @@ class Assignment(BaseModel):
 class BahnDB(DB):
     """Frozen railway world-state (real gtfs.de de_fv seed + synthetic seeded tables)."""
 
-    # Wave 3: pending transient-fault counters {tool_name: remaining_failures}, set via
-    # inject_transient_fault. PrivateAttr on purpose: NOT part of model_dump(), so the
-    # verifier's db_match/no_write hash comparison stays blind to consumed counters and
-    # db.json serialization is unchanged. model_copy(deep=True) carries it (pydantic v2).
-    _transient: Dict[str, int] = PrivateAttr(default_factory=dict)
+    # WP2: pending injected deviations (inject_deviation; Methodology §3.5 "deviations at known steps").
+    # PrivateAttr: not part of the dump, so the DB hash cannot see whether one has fired.
+    _deviations: List[dict] = PrivateAttr(default_factory=list)
+
+    # WP2, plan_mismatch: old -> new number of trains that run under another number today (inject_renumbering)
+    _renumbered: Dict[str, str] = PrivateAttr(default_factory=dict)
 
     meta: dict = Field(default_factory=dict)
+
+    def get_hash(self) -> str:
+        """Hash of the state the tools can change. New orders and assignments count by CONTENT, not by their
+        generated id or position: ids come from the table length, so two independent writes in either order
+        are the same outcome. The static world (timetable, staff, vehicles) cannot change and is left out."""
+        n_orders = int(self.meta.get("n_orders", 0))
+        rows = []
+        for o in self.maintenance_orders.values():
+            d = o.model_dump()
+            if int(o.order_id.rsplit("-", 1)[1]) >= 1000 + n_orders:
+                d["order_id"] = "new"
+            rows.append(json.dumps(d, sort_keys=True))
+        state = [sorted(rows), sorted(f"{a.trip_id}|{a.emp_id}|{a.role}" for a in self.assignments),
+                 [(d.trip_id, d.seq, d.delay_sec, d.cause) for d in self.delays], [p.trip_id for p in self.positions]]
+        return hashlib.sha256(json.dumps(state).encode()).hexdigest()
+
+    def replay_copy(self) -> "BahnDB":
+        """A copy for generation and replay that duplicates only what tools.py mutates — maintenance
+        orders and delays at row level, the assignment and position lists — and shares the static world
+        (stations, lines, trips, vehicles, employees, schedule, shifts). A full deep copy takes ~0.9 s,
+        this one a few ms. Pending injections start empty. Byte-identical pools with either copy are
+        checked by tests/test_wp2_pool.py::test_replay_copy_isolates_every_mutation."""
+        db = self.model_copy()
+        db.maintenance_orders = {k: o.model_copy() for k, o in self.maintenance_orders.items()}
+        db.delays = [d.model_copy() for d in self.delays]
+        db.assignments = list(self.assignments)
+        db.positions = list(self.positions)
+        db._deviations = []
+        db._renumbered = {}
+        return db
     stations: Dict[str, Station] = Field(default_factory=dict)
     lines: Dict[str, Line] = Field(default_factory=dict)
     trips: Dict[str, Trip] = Field(default_factory=dict)

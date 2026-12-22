@@ -10,7 +10,7 @@ Gates:
   init        init model dir exists, config fingerprint == config (identical for every 4B merge)
   weights     sha256_16 over the init model's *.safetensors == paths.init_weights_fingerprint (= ep3)
   pool        parquets + manifest exist; manifest corridor sha == corridor file; row counts; roles;
-              train ⊂ rl_train, val ⊂ heldout_eval, train ∩ val = ∅; tools_kwargs cover all tools
+              train ⊂ rl_train, val ⊂ dev, train ∩ val = ∅; tools_kwargs cover all tools
   registry    grpo_tool_config.yaml names == live tau2 env tools (13/13)
   flags       grpo_config.flag_checks: dataloader workers, turn/parallel caps, val sampling, dataset +
               run dir wired, no repetition_penalty; KL -> ref micro-batch, cosine horizon, raw log-probs,
@@ -248,9 +248,9 @@ def main() -> int:
     roles_v = {e.get("pool_role") for e in val["extra_info"]}
     gate("pool", roles_t == {"train"} and "train" not in roles_v and not any("ledger_dir" in e for e in val["extra_info"]),
          f"roles train={roles_t} val={roles_v}, val carries no ledger_dir")
-    gate("pool", set(t_ids) <= set(splits["rl_train"]) and set(v_ids) <= set(splits["heldout_eval"])
+    gate("pool", set(t_ids) <= set(splits["rl_train"]) and set(v_ids) <= set(splits["dev"])
          and not (set(t_ids) & set(v_ids)),
-         f"train ⊂ rl_train, val ⊂ heldout_eval, overlap {len(set(t_ids) & set(v_ids))}")
+         f"train ⊂ rl_train, val ⊂ dev, overlap {len(set(t_ids) & set(v_ids))}")
     for col in ("rate0", "template_rate0", "ever_failed", "template", "signal"):
         if not all(col in e for e in train["extra_info"]):
             gate("pool", False, f"extra_info.{col} missing in train rows")

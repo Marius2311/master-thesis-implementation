@@ -59,8 +59,10 @@ try:  # soft dep: eval-metric tracking is opt-in (--mlflow); absence must never 
 except ImportError:
     mlflow = None
 
+from sdg_pipeline.db_bahn.action_injection import MARK, ActionInjector, intended_calls, strip_marks
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
+from agent_format.parser import turn_results
 from agent_format.prompt import build_system_prompt
 from agent_format.spec import TOOL_MARKUP_RE
 from data_pipeline.common import load_config
@@ -109,7 +111,7 @@ def to_wire(messages: list[dict]) -> list[dict]:
     `reasoning` + `reasoning_content`; Harmony reads only `reasoning`, the Muse template only `reasoning_content`.
     The records keep the canonical inline form — this copy only goes over the wire."""
     out = []
-    for m in messages:
+    for m in strip_marks(messages):
         if m.get("role") == "assistant":
             think, rest = extract_think(m.get("content") or "")
             if think:
@@ -130,7 +132,7 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
         # (vLLM 400s on tools without --enable-auto-tool-choice — exactly the server dependency we avoid).
         # NATIVE (--native-tools): `tools` + tool_choice auto, the server's parsers split calls and reasoning;
         # no `strict` on the tools -> vLLM applies no grammar (same freedom as prompt mode).
-        payload = {"model": cfg["model"], "messages": to_wire(messages) if native else messages,
+        payload = {"model": cfg["model"], "messages": to_wire(messages) if native else strip_marks(messages),
                    "temperature": cfg["temperature"], "max_tokens": cfg["max_tokens"],
                    # top_k/min_p are vLLM protocol extensions (accepted at the top level)
                    "top_p": cfg["top_p"], "top_k": cfg["top_k"], "min_p": cfg["min_p"],
@@ -198,6 +200,14 @@ def anthropic_tools(tools: list[dict]) -> list[dict]:
             for t in tools]
 
 
+def _raw_with_executed(message: dict, blocks: list) -> list:
+    """The raw blocks of a turn; a call the harness altered (WP2 departure) is shown as executed, so the API
+    model sees the same history as every other model. Thinking blocks stay untouched (they are signed)."""
+    done = {k["call_id"]: k["executed"] for k in message.get(MARK) or []}
+    return [{"type": "tool_use", "id": b.id, "name": done[b.id]["name"], "input": done[b.id]["arguments"]}
+            if done and getattr(b, "type", None) == "tool_use" and b.id in done else b for b in blocks]
+
+
 def to_anthropic(messages: list[dict], raw_turns: list) -> tuple[list[dict], list[dict]]:
     """Canonical messages -> (system blocks, Anthropic messages). Assistant turn i is replayed from raw_turns[i] —
     the exact blocks the API returned (signed thinking included, never rebuilt from the canonical text); the tool
@@ -213,7 +223,7 @@ def to_anthropic(messages: list[dict], raw_turns: list) -> tuple[list[dict], lis
         elif role == "assistant":
             if n_asst >= len(raw_turns):
                 raise RuntimeError("anthropic: assistant turn without raw response blocks — no faithful replay")
-            out.append({"role": "assistant", "content": raw_turns[n_asst]})
+            out.append({"role": "assistant", "content": _raw_with_executed(m, raw_turns[n_asst])})
             n_asst += 1
         elif role == "tool":
             block = {"type": "tool_result", "tool_use_id": m.get("tool_call_id"), "content": m.get("content") or ""}
@@ -480,11 +490,49 @@ def _oracle_step(n: int, name: str, args: dict) -> str:
     return f"{n}. {name}({arg_s}) | expect: {_ORACLE_EXPECT.get(name, 'a result')}"
 
 
+def _oracle_reason(lab: dict) -> str:
+    """One-line reason for a labelled deviation, from its evidence (sdg_pipeline/db_bahn/deviations.py)."""
+    ev = lab.get("evidence") or {}
+    t = ev.get("type")
+    if t == "error":
+        return str(ev.get("message", "the call failed"))[:160]
+    if t == "malformed":
+        return "the response cannot be used"
+    if t == "plan":
+        if "arg" in ev:
+            return f"the call used {ev['arg']} {ev['executed']}, the plan says {ev['planned']}"
+        return f"{ev['executed_call']['name']} was called, the plan says {ev['planned_call']['name']}"
+    if t == "echo":
+        return f"the result is for {ev['got']}, not for {ev['requested']}"
+    if t == "count":
+        return f"{ev['total_hits']} hits are counted but only {ev['rows']} are listed"
+    if t == "call_args":
+        return f"{ev['field']} {ev['shown']} contradicts the requested {ev['arg']}"
+    if t == "ticket":
+        return f"{ev['field']} {ev['shown']} contradicts the request"
+    if t == "route":
+        return f"next stop {ev['shown']} is not on the train's route"
+    if t == "observation":
+        return f"{ev['field']} {ev['shown']} contradicts {ev['true']} from another step"
+    if t == "not_saved":
+        return "the record does not show the change"
+    if t == "in_place":
+        return "the requested change is already in place"
+    if t == "no_hits":
+        return "nobody matches, so nobody can be assigned"
+    if t == "renumbered":
+        return f"{ev['old']} runs as {ev['new']} today"
+    if t == "stale":
+        return f"the report is from {ev['as_of']}, it is {ev['now']} now"
+    return "the result contradicts the expectation"
+
+
 def make_oracle(task: dict, key: dict, broken: bool = False):
     """Scripted teacher in the agent format (agent_format/, O1): a plan of the answer key's `oracle_calls`
     (the exact valid path) with expected observations, one <tool_call> TEXT block per step (exercises the
-    parser), a check after every result — a scripted rejection or transient error gets a `failure`
-    deviation and a revision that restates the remaining steps — then a grounded final answer.
+    parser), a check after every result — at each labelled deviation (answer key `deviations`, WP2) and
+    at any error result a `deviation: <kind>` verdict and a revision that restates the remaining steps
+    (the recovery included) — then a grounded final answer.
     A smoke instrument, not training data: it plans the scripted failing calls too, since it cannot know
     them in advance. broken=True answers without tools and invents an employee (must score 0)."""
     crit = task.get("evaluation_criteria") or {}
@@ -493,6 +541,19 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
     path = [(c["name"], c["arguments"]) for c in (key.get("oracle_calls") or [])]
     comm = crit.get("communicate_info") or []
     state = {"i": 0}
+    # a result that rules out a planned step: until then the plan follows the branch the ticket names first
+    breaks = {b["oracle_step"]: b for b in key.get("plan_forks") or []}
+    breaks.update({lab["detect_oracle_step"]: lab for lab in key.get("deviations") or [] if lab["kind"] == "plan_mismatch"})
+
+    def plan_from(i: int) -> list[tuple]:
+        """The plan behind step i as an agent can write it at that point."""
+        b = min((s for s in breaks if s > i), default=None)
+        if b is None:
+            return path[i:]
+        return path[i:b] + [(c["name"], c["arguments"]) for c in breaks[b]["planned"]]
+
+    # step -> label, at the step where the deviation becomes detectable (not where it was triggered)
+    at_detect = {lab["detect_oracle_step"]: lab for lab in key.get("deviations") or []}
 
     def tool_block(name, args):
         return f"<tool_call>\n{json.dumps({'name': name, 'arguments': args}, ensure_ascii=False)}\n</tool_call>"
@@ -502,15 +563,19 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
             return (f"Max Muster (MA-99999) is recorded as responsible. {' '.join(comm)}", [], "stop")
         i = state["i"]
         if i == 0:
-            head = "<plan>\n" + "\n".join(_oracle_step(n + 1, *c) for n, c in enumerate(path)) + "\n</plan>\n"
+            head = "<plan>\n" + "\n".join(_oracle_step(n + 1, *c) for n, c in enumerate(plan_from(0))) + "\n</plan>\n"
         else:  # check the step executed in the previous turn (its result is the last message)
             last = (messages[-1].get("content") or "") if messages and messages[-1].get("role") == "tool" else ""
-            if last.lstrip().startswith('{"error"'):
-                reason = json.loads(last).get("error", "error")[:160]
-                head = f'<check step="{i}">deviation: failure – {reason}</check>\n'
+            lab = at_detect.get(i)
+            if lab is None and last.lstrip().startswith('{"error"'):
+                lab = {"kind": "failure", "evidence": {"type": "error",
+                                                       "message": json.loads(last).get("error", "error")}}
+            if lab is not None or i in breaks:
+                why = f'{lab["kind"]} – {_oracle_reason(lab)}' if lab is not None else f'plan_mismatch – {breaks[i]["reason"]}'
+                head = f'<check step="{i}">deviation: {why}</check>\n'
                 if i < len(path):
                     head += (f'<revise from="{i + 1}">\n' + "\n".join(
-                        _oracle_step(n + 1, *path[n]) for n in range(i, len(path))) + "\n</revise>\n")
+                        _oracle_step(i + 1 + n, *c) for n, c in enumerate(plan_from(i))) + "\n</revise>\n")
             else:
                 head = f'<check step="{i}">ok</check>\n'
         if i < len(path):
@@ -541,6 +606,9 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     inits = (task.get("initial_state") or {}).get("initialization_actions") or []
     if inits:
         env.run_env_function_calls([EnvFunctionCall.model_validate(a) for a in inits])
+    # WP2 departures: the harness executes another call than the agent wrote at a labelled step. A resumed
+    # prefix already holds its altered calls (as executed), so they are replayed and not altered again.
+    injector = ActionInjector(key.get("action_injections"), resume_messages)
     tools = openai_tools(env)
     if resume_messages is None:
         messages = [{"role": "system", "content": system_prompt(env, native)},
@@ -548,11 +616,10 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     else:
         messages = [dict(m) for m in resume_messages]  # continue from the verified prefix
         # reconstruct env state: replay the prefix's tool calls (order-faithful)
-        obs_by_id = {m.get("tool_call_id"): (m.get("content") or "")
-                     for m in messages if m.get("role") == "tool"}
-        for m in messages:
+        for i, m in enumerate(messages):
             if m.get("role") != "assistant":
                 continue
+            results = turn_results(messages, i)
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function", {})
                 raw = fn.get("arguments")
@@ -571,7 +638,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
                     # a call the ORIGINAL rollout also failed mutated nothing -> harmless. But if
                     # the recorded observation (matched by tool_call_id) was a success, the replay
                     # diverged -> the branch would continue on a WRONG env state; surface it.
-                    orig_obs = obs_by_id.get(tc.get("id"), "")
+                    orig_obs = results.get(tc.get("id"), "")
                     if not orig_obs.startswith('{"error"'):
                         print(f"warning: prefix replay diverged on {fn.get('name', '')} for task "
                               f"{task.get('id')}: {type(e).__name__}: {e}")
@@ -606,6 +673,8 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
                      "content": (f"<think>\n{think}\n</think>\n\n" if think else "") + clean}
         if calls:
             assistant["tool_calls"] = calls
+        if calls and fr not in ("length", "refusal"):
+            injector.apply(assistant)
         messages.append(assistant)
         if fr == "length":  # wave 3: a turn that hit the token cap is almost always a think loop
             finish = "truncated"
@@ -650,16 +719,11 @@ def _agent_calls(messages: list) -> list:
     for i, m in enumerate(messages):
         if m.get("role") != "assistant":
             continue
-        for tc in m.get("tool_calls") or []:
-            fn = tc.get("function", {})
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {}
+        for name, args in intended_calls(m):   # a call the harness altered counts as the agent wrote it
             # observation for this call is the next tool message after this assistant turn
             obs_idx = next((j for j in range(i + 1, len(messages))
                             if messages[j].get("role") == "tool"), i)
-            out.append((fn.get("name", ""), args, obs_idx))
+            out.append((name, args, obs_idx))
     return out
 
 
@@ -875,7 +939,7 @@ def main():
                          "for ALL tasks, then sample 1, ... -> an aborted run (e.g. API balance) leaves r complete "
                          "rounds over every task (clean pass^r via eval_report --max-sample r); RESUME fills the rest")
     ap.add_argument("--concurrency", type=int, default=4)
-    ap.add_argument("--max-turns", type=int, default=10)
+    ap.add_argument("--max-turns", type=int, default=20)
     ap.add_argument("--max-regen", type=int, default=2, help="re-sample a failed rollout up to N times "
                                                             "(0 = single shot, for evals)")
     ap.add_argument("--branch-on-fail", action="store_true",
@@ -1097,7 +1161,7 @@ def main():
                              "error": "rollout_exception"}}
         sc, fault = res["score"], key.get("fault", "none")
         rec = {"task_id": tid, "sample_idx": s, "split": args.split, "teacher": teacher_label,
-               "template": key["template"], "injected": key["injected"], "fault": fault,
+               "template": key["template"], "level": key.get("level"), "injected": key["injected"], "fault": fault,
                "expected_calls": key.get("expected_calls", 0),  # wave 3: for the >=3x filter
                "n_branch_attempts": res.get("n_branch_attempts", 0),
                "recovery_mode": res.get("recovery_mode", "direct"),

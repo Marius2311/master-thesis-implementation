@@ -1,14 +1,8 @@
 """
 sdg_pipeline/db_bahn/gen_tasks_lib.py
 =====================================
-Shared infrastructure for the task generator: vocab constants, the Gen eligibility-pool builder and
-the task/answer-key building blocks used by every template in gen_templates_easy/hard/wave3.py.
-
-Determinism across the WP0 translation (implementation brief §6, WP0): every random draw, every pool
-ordering and every combo key is derived from the LEGACY (German) strings via
-translation_map.legacy(), and the rng salt literals in the templates are the legacy template names.
-So the English pool holds exactly the same entities, fault rolls and splits as the German pool at
-commit ce44439. These legacy strings are seed material only and are never shown to the agent.
+Shared infrastructure of the task generator: vocabulary, the entity pools of the templates (Gen) and the
+task/answer-key building blocks. All orders and draws are seeded (CLAUDE.md hard rule 3).
 """
 
 import random
@@ -21,7 +15,6 @@ from sdg_pipeline.db_bahn.seed_worldstate import rng
 from sdg_pipeline.db_bahn.tau2_domain.data_model import BahnDB
 from sdg_pipeline.db_bahn.tau2_domain.tools import (
     DRIVER_ROLE, MAX_HITS, QUALIFIED_PRODUCTS, TERMINAL_STATUS, BahnTools)
-from sdg_pipeline.db_bahn.translation_map import legacy
 
 # DELIBERATE SUBSETS of seed_worldstate.py's world vocab (NOT the same lists): these drive what
 # tasks INJECT/TARGET, the seed lists drive what exists in the frozen world. seed's extra entries
@@ -42,9 +35,11 @@ ConnectionPair = namedtuple("ConnectionPair", "key feeder conn station_id arr de
 VehPair = namedtuple("VehPair", "key vehicle_id trip_a trip_b")           # shared vehicle
 NameGroup = namedtuple("NameGroup", "key name emp_ids target_emp_id target_base")  # ambiguous name
 MixPair = namedtuple("MixPair", "key same trip_a trip_b vid_a vid_b")     # same/different vehicle
+TripPair = namedtuple("TripPair", "key trip_a trip_b")
+DepotPair = namedtuple("DepotPair", "key a b")
+Rescue = namedtuple("Rescue", "key feeder station destination")           # feeder -> trains starting at station
 
-# legacy direction tokens of StationGroup keys ("von"/"nach") -> the English search argument
-_DIRECTIONS = (("von", "origin", "origin_station"), ("nach", "destination", "dest_station"))
+_DIRECTIONS = (("from", "origin", "origin_station"), ("to", "destination", "dest_station"))
 # order-filter cutoffs covering the real due_at range (sim -48h..+120h = 2026-06-27..07-04)
 _CUTOFFS = ["2026-06-27 12:00", "2026-06-28", "2026-06-28 12:00", "2026-06-29",
             "2026-06-29 12:00", "2026-06-30", "2026-06-30 12:00", "2026-07-01",
@@ -64,8 +59,7 @@ def qual_for(trip) -> Optional[str]:
 
 
 def _order_key(prefix: str, status: str, depot: str, cutoff: str, sev: Optional[str]) -> str:
-    """Legacy combo key (seed material): German status/severity words, 'alle' for no severity."""
-    return f"{prefix}{legacy(status)}|{depot}|{cutoff}|{legacy(sev) if sev else 'alle'}"
+    return f"{prefix}{status}|{depot}|{cutoff}|{sev or 'all'}"
 
 
 # ---------------------------------------------------------------------------------------
@@ -77,10 +71,12 @@ class Gen:
         self.seed = seed
         self.tools = BahnTools(self.master)  # read-only eligibility queries on the master copy
         self._pool_cache: dict[str, list] = {}
+        # trains that depart outside every shift window: their crew is off shift, so crew tasks avoid them
+        self.off_shift = frozenset(off_shift_trains(self.master))
 
     def fresh(self) -> BahnTools:
         """Independent DB copy + toolkit (for fact computation / reference replay)."""
-        return BahnTools(self.master.model_copy(deep=True))
+        return BahnTools(self.master.replay_copy())  # copies what tools mutate (data_model.replay_copy)
 
     # eligibility pools (deterministic order)
     def pool(self, kind: str) -> list:
@@ -127,29 +123,6 @@ class Gen:
             drv = {a.trip_id for a in db.assignments if a.role == DRIVER_ROLE}
             return [t for t in self.pool("trips")
                     if t.trip_id in pos and t.vehicle_id in open_veh and t.trip_id in drv]
-        if kind == "trips_veh_overdue":
-            # exactly ONE overdue order among >=2 orders -> "find the one" is a real selection
-            ok = {v for v, os_ in self._veh_orders().items()
-                  if sum(o.status == "overdue" for o in os_) == 1 and len(os_) >= 2}
-            return self._rep_trip_per_vehicle(ok)
-        if kind == "trips_veh_conflict":
-            # >=1 completed (terminal -> rejection) and exactly ONE planned/overdue fallback;
-            # no in_progress orders (they would make "the open order" ambiguous / the write vacuous)
-            ok = {v for v, os_ in self._veh_orders().items()
-                  if any(o.status == TERMINAL_STATUS for o in os_)
-                  and sum(o.status in OPEN_STATUSES for o in os_) == 1
-                  and not any(o.status == "in_progress" for o in os_)}
-            return self._rep_trip_per_vehicle(ok)
-        if kind == "trips_veh_2open":
-            ok = {v for v, os_ in self._veh_orders().items()
-                  if sum(o.status in OPEN_STATUSES for o in os_) == 2}
-            return self._rep_trip_per_vehicle(ok)
-        if kind == "emp_filter_combos":
-            return self._emp_combos()
-        if kind == "order_filter_combos":
-            return self._order_combos()
-        if kind == "employees":  # lookup-by-ID template draws directly from staff
-            return sorted(self.master.employees.values(), key=lambda e: e.emp_id)
         # ------------------------------ wave-3 pools ---------------------------------------
         if kind == "trips_batch3":
             # deterministic disjoint 3-trip groups for batch/aggregation tickets
@@ -166,12 +139,12 @@ class Gen:
             out = []
             for st_id in sorted(self.master.stations):
                 lo = name_of[st_id].lower()
-                for legacy_dir, direction, attr in _DIRECTIONS:
+                for word, direction, attr in _DIRECTIONS:
                     hits = [t for t in self.pool("trips")
                             if lo in name_of.get(getattr(t, attr), getattr(t, attr)).lower()]
                     if 3 <= len(hits) <= 10:
                         hits.sort(key=lambda t: (t.dep_time, t.train_number))  # tool result order
-                        out.append(StationGroup(f"{legacy_dir}-{sid(name_of[st_id])}", direction,
+                        out.append(StationGroup(f"{word}-{sid(name_of[st_id])}", direction,
                                                 name_of[st_id],
                                                 tuple(t.train_number for t in hits)))
             return out
@@ -240,7 +213,55 @@ class Gen:
                             rep[vids[i]], rep[vids[i + 1]], vids[i], vids[i + 1])
                     for i in range(0, len(vids) - 1, 2)]
             return same + diff[:len(same)]
+        # ------------------------------ WP2 pools (long templates) -------------------------
+        if kind == "trip_pairs":
+            trips = list(self.pool("trips_driver"))
+            order = rng(self.seed, "pool_trip_pairs").sample(range(len(trips)), len(trips))
+            return [TripPair(f"{sid(trips[i].train_number)}+{sid(trips[j].train_number)}", trips[i], trips[j])
+                    for i, j in zip(order, order[1:] + order[:1])]
+        if kind == "lookalike_pairs":
+            # same product, two neighbouring digits swapped, different final stops
+            by = {t.train_number: t for t in self.pool("trips")}
+            out = {}
+            for z, t in sorted(by.items()):
+                p, k = z.split()
+                for a in range(len(k) - 1):
+                    w = f"{p} {k[:a]}{k[a + 1]}{k[a]}{k[a + 2:]}"
+                    if w > z and w in by and self.tools._station_name(by[w].dest_station) != \
+                            self.tools._station_name(t.dest_station):
+                        out[f"{sid(z)}+{sid(w)}"] = TripPair(f"{sid(z)}+{sid(w)}", t, by[w])
+            return [out[k] for k in sorted(out)]
+        if kind == "depot_pairs":
+            depots = sorted({v.home_depot for v in self.master.vehicles.values()})
+            return [DepotPair(f"{sid(a)}+{sid(b)}", a, b) for i, a in enumerate(depots) for b in depots[i + 1:]]
+        if kind == "rescue_triples":
+            return self._rescue_triples()
         raise ValueError(kind)
+
+    def _rescue_triples(self) -> list:
+        """(feeder, transfer station, destination) with at least two trains that start at the station towards
+        the destination after the feeder's planned arrival, the first within an hour."""
+        starts: dict[tuple, list] = {}
+        for t in self.pool("trips"):
+            starts.setdefault((t.origin_station, t.dest_station), []).append(t.dep_time)
+        by_origin: dict[str, list] = {}
+        for (o, d), deps in sorted(starts.items()):
+            by_origin.setdefault(o, []).append((d, sorted(deps)))
+        stops: dict[str, list] = {}
+        for s in self.master.schedule:
+            stops.setdefault(s.trip_id, []).append(s)
+        out = []
+        for f in self.pool("trips"):
+            ss = sorted(stops[f.trip_id], key=lambda s: s.seq)
+            route = {s.station_id for s in ss}
+            for s in ss[1:]:
+                for d, deps in by_origin.get(s.station_id, []):
+                    later = [x for x in deps if x > s.arr]
+                    if d in route or len(later) < 2 or self.tools._hhmm_diff(later[0], s.arr) > 60:
+                        continue
+                    st, de = self.tools._station_name(s.station_id), self.tools._station_name(d)
+                    out.append(Rescue(f"{sid(f.train_number)}+{sid(st)}+{sid(de)}", f, st, de))
+        return out
 
     def _veh_orders(self) -> dict[str, list]:
         m: dict[str, list] = {}
@@ -277,8 +298,7 @@ class Gen:
         times = ["04:15", "04:45", "05:15", "05:45", "06:15", "06:45",
                  "07:30", "20:45", "21:30", "22:15", "22:45", "23:00"]
         combos = []
-        # ordered by the LEGACY role name (seed material, see module doc)
-        for (role, base), emps in sorted(emp_by.items(), key=lambda kv: (legacy(kv[0][0]), kv[0][1])):
+        for (role, base), emps in sorted(emp_by.items()):
             for q in QUALS:
                 having_q = [e for e in emps if q in e.qualifications]
                 if not having_q:
@@ -287,7 +307,7 @@ class Gen:
                     hits = tuple(e.emp_id for e in having_q
                                  if (sh := shift_of.get(e.emp_id)) and sh.start <= um <= sh.end)
                     if 1 <= len(hits) <= 3:
-                        combos.append(EmpCombo(f"{legacy(role)}|{legacy(q)}|{base}|{um}",
+                        combos.append(EmpCombo(f"{role}|{q}|{base}|{um}",
                                                role, q, base, um, hits))
         return combos
 
@@ -391,10 +411,11 @@ class Gen:
         return self.master.employees[r.choice(cands)] if cands else None
 
 
-def tid(legacy_prefix: str, entity_sid: str, idx: int) -> str:
-    """LEGACY task id (prefix__entity__nr). gen_tasks.py sorts and shuffles splits on these ids and
-    renames them to English (translation_map.english_task_id) only when it writes the files."""
-    return f"{legacy_prefix}__{entity_sid}__{idx:03d}"
+def off_shift_trains(db: BahnDB) -> list[str]:
+    span = {s.emp_id: (s.start, s.end) for s in db.shifts}
+    trip = db.trips
+    return sorted({trip[a.trip_id].train_number for a in db.assignments
+                   if not span[a.emp_id][0] <= trip[a.trip_id].dep_time <= span[a.emp_id][1]})
 
 
 def inj_call(func_name: str, **arguments) -> dict:
@@ -440,35 +461,3 @@ def _apply(tk: BahnTools, injections: list[dict]) -> BahnTools:
     for c in injections:
         getattr(tk, c["func_name"])(**c["arguments"])
     return tk
-
-
-def _cause_comm(v: dict) -> list[str]:
-    return [v["cause"]] if v["delay_minutes"] > 0 else ["on time"]
-
-
-# ---------------------------------------------------------------------------------------
-# ticket-realism helpers. DEDICATED rng streams ("ticket"/"distraktor") — they never touch a
-# template's own draw stream, so task CONTENT stays byte-stable when a template adds phrasing variants.
-# ---------------------------------------------------------------------------------------
-# Distractor sentences must contain NO entity-pattern tokens (ids, times, train numbers,
-# dates): everything in the ticket lands in the grounding corpus and would weaken the
-# anti-hallucination check.
-DISTRACTORS = [
-    "Unrelated: the coffee machine in the break room is broken again, but we will sort that out internally.",
-    "The rumour mill is reporting all sorts of things about this again, but that does not belong here.",
-    "The handover from the early shift was a bit chaotic today, just so you know.",
-    "Please do not be surprised if the ticket system sent this request twice.",
-]
-
-
-def vary(g: Gen, tname: str, entity: str, variants: list, salt: str = "v"):
-    """Pick one ticket-phrasing variant, seeded on (seed, 'ticket', tname, entity, salt).
-    `tname` is the legacy rng salt of the template; the variant COUNT must stay fixed."""
-    return rng(g.seed, "ticket", tname, str(entity), salt).choice(variants)
-
-
-def maybe_distractor(g: Gen, tname: str, entity: str, p: float = 0.3) -> str:
-    """With prob p, one harmless distractor sentence to append to a ticket (else '')."""
-    r = rng(g.seed, "distraktor", tname, str(entity))
-    roll = r.random()
-    return (" " + r.choice(DISTRACTORS)) if roll < p else ""

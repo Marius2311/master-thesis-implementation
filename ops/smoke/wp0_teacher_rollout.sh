@@ -16,7 +16,7 @@
 # Inputs (env, all optional):
 #   WORK          work dir for venvs, data, logs and results    (default: ./wp0_smoke)
 #   TASKS_DIR     existing English pool (db.json, tasks.json, split_tasks.json, answer_keys.json);
-#                 without it the pool is generated on this node (CPU, roughly 40-90 min)
+#                 without it the pool is generated on this node (CPU, small profile, a few minutes)
 #   MODEL         teacher                                       (default: Qwen/Qwen3.6-35B-A3B, O6)
 #   N_TASKS       tasks to roll out                             (default: 20)
 #   HW_PROFILE    hardware profile, config/hardware/*.yaml      (default: generic)
@@ -71,19 +71,19 @@ command -v ninja >/dev/null || say "warning: ninja not found (looked in $VLLM_DI
 # --- 2. task pool ---------------------------------------------------------------------------------
 export DB_BAHN_DATA="${TASKS_DIR:-$WORK/data}"
 if [ ! -f "$DB_BAHN_DATA/tasks.json" ]; then
-  say "[2/5] generating the English task pool into $DB_BAHN_DATA (CPU)"
+  say "[2/5] generating the small task pool into $DB_BAHN_DATA (CPU)"
   mkdir -p "$DB_BAHN_DATA"
   PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/seed_worldstate.py \
     --gtfs-dir data/raw/db_sandbox/gtfs_de_fv --out "$DB_BAHN_DATA/db.json" --seed 42 >>"$LOG" 2>&1 \
-  && PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/gen_tasks.py --seed 42 \
+  && PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile small \
     --out-dir "$DB_BAHN_DATA" >>"$LOG" 2>&1 || { say "pool generation failed (see $LOG)"; exit 1; }
 else
   say "[2/5] using the pool in $DB_BAHN_DATA"
 fi
-# CPU acceptance checks on this exact pool (cheap): the domain is English, the pool equals the
-# translated legacy pool. Their verdicts go into the result file; a failure does not stop the smoke.
+# CPU acceptance check on this exact pool (cheap): the domain is English. (The legacy-equivalence test of
+# WP0 was retired in WP2, which changes the pool on purpose.) A failure does not stop the smoke.
 PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" -m pytest -q tests/test_english_domain.py \
-  tests/test_translation_equivalence.py >"$WORK/cpu_checks.txt" 2>&1
+  >"$WORK/cpu_checks.txt" 2>&1
 CPU_CHECKS_RC=$?
 
 # --- 3. serve the teacher (stopped by the trap whatever happens) ----------------------------------
@@ -120,7 +120,7 @@ rm -f "$WORK/traces.jsonl"
 PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py \
   --config config/pipeline_config.yaml --split bakeoff_dev --n-tasks "$N_TASKS" --stratify --k 1 \
   --model "$MODEL" --teacher-name wp0-smoke --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" \
-  --max-regen 0 --max-turns 14 --max-tokens-per-turn 3072 --concurrency 8 \
+  --max-regen 0 --max-turns 20 --max-tokens-per-turn 3072 --concurrency 8 \
   --rollout-timeout-s 1800 --output "$WORK/traces.jsonl" >>"$LOG" 2>&1
 ROLL_RC=$?
 T_DONE=$(date +%s)
