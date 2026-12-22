@@ -84,7 +84,7 @@ class Case:
         self.asserts: list[dict] = []
         self.rejected = False
         self.reread: list[int] = []      # 1-based steps that read back a change
-        self.breaks: list[dict] = []     # results that rule out planned steps (rules_out)
+        self.forks: list[dict] = []     # results that rule out planned steps (rules_out)
 
     def do(self, _tool: str, **args) -> Any:
         res = self.tk.use_tool(_tool, **args)
@@ -124,11 +124,12 @@ class Case:
         return res
 
     def rules_out(self, reason: str, *planned: dict, step: Optional[int] = None):
-        """The result of `step` (default: the last one) forces a change of the plan although the call succeeded (Marius, 2026-12-21: this is
-        a deviation, not an "ok"). `planned`: the calls that would have followed in a plan that takes the branch
-        the ticket names first; an id nobody can know yet is written as <...>. A plan that already fits needs no change, so WP3 scores these steps by the
-        consistency of verdict and revision, not by a fixed label (docs/deviations.md §4)."""
-        self.breaks.append({"oracle_step": step or len(self.calls), "reason": reason, "planned": list(planned)})
+        """The result of `step` (default: the last one) decides between branches the ticket announces, and it rules
+        out the one named first. `planned`: the calls that would have followed on that branch; an id nobody can
+        know yet is written as <...>. A plan that covers both cases stays as it is ("ok"); a plan that only has the
+        first one must change, which is a plan_mismatch (Marius, 2026-12-21). So this is no fixed label: the right
+        verdict depends on the agent's own plan (docs/deviations.md §4)."""
+        self.forks.append({"oracle_step": step or len(self.calls), "reason": reason, "planned": list(planned)})
 
     # --- frequent steps -----------------------------------------------------------------------
     def assign(self, z: str, emp_id: str, role: str):
@@ -164,7 +165,7 @@ class Case:
                     if t not in optional and t not in only_back]
         key = {"kind": "action" if action else ("refusal" if forbidden else "info"),
                "expected_tools": expected, "oracle_calls": self.calls, "reread_steps": self.reread,
-               "plan_breaks": self.breaks,
+               "plan_forks": self.forks,
                "decides": list(decides), "facts": facts or {},
                "difficulty": difficulty(ticket, self.calls, self.obs, conditions, constraints)}
         if forbidden:

@@ -69,6 +69,11 @@ class BahnTools(ToolKitBase):
     def use_tool(self, tool_name: str, **kwargs) -> Any:
         """Every tool call passes here (agent, rollout, verifier replay, tau2's runner), so an injected
         deviation behaves identically on every path. Without a pending deviation this is the plain call."""
+        for arg in ("train_number", "identifier", "feeder_train_number", "connecting_train_number"):
+            if new := self.db._renumbered.get(str(kwargs.get(arg) or "").strip().lower()):
+                if tool_name == "assign_crew":
+                    raise ValueError(f"Train '{kwargs[arg]}' runs as '{new}' today.")
+                return {"train_number": kwargs[arg].strip(), "status": "renumbered", "runs_today_as": new}
         dev = self._pending_deviation(tool_name, kwargs)
         for d in self.db._deviations:  # a prerequisite counts only once the hold was seen
             if d["recipe"] == "missing_prerequisite" and d["fired"] and _call_matches(d["until"], tool_name, kwargs):
@@ -580,6 +585,39 @@ class BahnTools(ToolKitBase):
         self.db.assignments = [a for a in self.db.assignments
                                if not (a.trip_id == t.trip_id and a.role == DRIVER_ROLE)]
         return len(self.db.assignments) < before
+
+    # The next four change the world itself (WP2, kind plan_mismatch): every result stays correct, but a plan made
+    # from the ticket alone no longer fits. They copy what replay_copy() shares before they change it.
+    def inject_existing_order(self, vehicle_id: str, maintenance_type: str, due_at: str) -> bool:
+        """The order a ticket asks for has been created already."""
+        self.schedule_maintenance(vehicle_id, maintenance_type, due_at)
+        return True
+
+    def inject_assignment(self, train_number: str, employee_id: str, role: str) -> bool:
+        """The assignment a ticket asks for has been made already."""
+        self.assign_crew(train_number, employee_id, role)
+        return True
+
+    def inject_no_candidate(self, **filters) -> bool:
+        """Nobody matches these search filters any more: everyone who did belongs to another home base now."""
+        shift = {s.emp_id: s for s in self.db.shifts}
+        want, at = filters["home_base"].lower(), filters.get("available_at")
+        other = next(b for b in sorted({e.home_base for e in self.db.employees.values()}) if want not in b.lower())
+        staff = dict(self.db.employees)
+        for i, e in staff.items():
+            if e.role == filters["role"] and want in e.home_base.lower() \
+                    and filters.get("qualification", None) in (None, *e.qualifications) \
+                    and (at is None or shift[i].start <= at <= shift[i].end):
+                staff[i] = e.model_copy(update={"home_base": other})
+        self.db.employees = staff
+        return True
+
+    def inject_renumbering(self, train_number: str, new_number: str) -> bool:
+        """The train runs under another number today; lookups of the old number say so."""
+        t = self._find_trip(train_number)
+        self.db.trips = {**self.db.trips, t.trip_id: t.model_copy(update={"train_number": new_number})}
+        self.db._renumbered = {**self.db._renumbered, train_number.lower(): new_number}
+        return True
 
     def inject_position_missing(self, train_number: str) -> bool:
         """Removes the position report of a train -> 'no_position_report'

@@ -119,6 +119,9 @@ class BahnDB(DB):
     # PrivateAttr: not part of the dump, so the DB hash cannot see whether one has fired.
     _deviations: List[dict] = PrivateAttr(default_factory=list)
 
+    # WP2, plan_mismatch: old -> new number of trains that run under another number today (inject_renumbering)
+    _renumbered: Dict[str, str] = PrivateAttr(default_factory=dict)
+
     meta: dict = Field(default_factory=dict)
 
     def get_hash(self) -> str:
@@ -148,6 +151,7 @@ class BahnDB(DB):
         db.assignments = list(self.assignments)
         db.positions = list(self.positions)
         db._deviations = []
+        db._renumbered = {}
         return db
     stations: Dict[str, Station] = Field(default_factory=dict)
     lines: Dict[str, Line] = Field(default_factory=dict)

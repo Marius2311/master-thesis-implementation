@@ -511,6 +511,12 @@ def _oracle_reason(lab: dict) -> str:
         return f"{ev['field']} {ev['shown']} contradicts {ev['true']} from another step"
     if t == "not_saved":
         return "the record does not show the change"
+    if t == "in_place":
+        return "the requested change is already in place"
+    if t == "no_hits":
+        return "nobody matches, so nobody can be assigned"
+    if t == "renumbered":
+        return f"{ev['old']} runs as {ev['new']} today"
     if t == "stale":
         return f"the report is from {ev['as_of']}, it is {ev['now']} now"
     return "the result contradicts the expectation"
@@ -531,7 +537,8 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
     comm = crit.get("communicate_info") or []
     state = {"i": 0}
     # a result that rules out a planned step: until then the plan follows the branch the ticket names first
-    breaks = {b["oracle_step"]: b for b in key.get("plan_breaks") or []}
+    breaks = {b["oracle_step"]: b for b in key.get("plan_forks") or []}
+    breaks.update({lab["detect_oracle_step"]: lab for lab in key.get("deviations") or [] if lab["kind"] == "plan_mismatch"})
 
     def plan_from(i: int) -> list[tuple]:
         """The plan behind step i as an agent can write it at that point."""
@@ -559,7 +566,7 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
                 lab = {"kind": "failure", "evidence": {"type": "error",
                                                        "message": json.loads(last).get("error", "error")}}
             if lab is not None or i in breaks:
-                why = f'{lab["kind"]} – {_oracle_reason(lab)}' if lab is not None else breaks[i]["reason"]
+                why = f'{lab["kind"]} – {_oracle_reason(lab)}' if lab is not None else f'plan_mismatch – {breaks[i]["reason"]}'
                 head = f'<check step="{i}">deviation: {why}</check>\n'
                 if i < len(path):
                     head += (f'<revise from="{i + 1}">\n' + "\n".join(

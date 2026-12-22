@@ -26,6 +26,12 @@ Kinds (Methodology §3.2) and recipes; * = held out, used only in the test split
                write_not_saved       a write is confirmed, but the re-read shows the old record
                stale_data *          the report is hours older than the current time
                                      recovery = repeat the call once the contradiction is visible
+  plan_mismatch already_in_place      the lookup shows that the requested change exists already;
+                                     recovery = drop the change and say so (policy rule 6)
+               no_candidate          the search finds nobody who fits; recovery = no assignment, "not possible"
+               train_renumbered *    the train runs under another number today; recovery = go on with that number
+                                     The result is correct, but no plan made from the ticket foresees it. A plan
+                                     that does cover the case stays valid, and "ok" is right (docs §4).
 
 Label: {kind, source, recipe, trigger: {tool, match, oracle_step}, detect_oracle_step, evidence, impact,
 position, subtlety, delay, held_out}. Oracle steps are 1-based indices into the task's own `oracle_calls`,
@@ -49,13 +55,16 @@ from sdg_pipeline.db_bahn.gen_tasks_lib import inj_call
 from sdg_pipeline.db_bahn.seed_worldstate import SIM_DATE, SIM_NOW, rng
 from sdg_pipeline.db_bahn.tau2_domain.tools import BahnTools, TERMINAL_STATUS
 
-KINDS = ("failure", "departure", "wrong_state")
+KINDS = ("failure", "departure", "wrong_state", "plan_mismatch")
 RECIPES = {
     "failure": ("rejected_proposal", "transient", "permission_denied", "missing_prerequisite", "malformed_response"),
     "departure": ("wrong_argument", "skipped_step", "wrong_tool"),
     "wrong_state": ("entity_swap", "value_corrupt", "tools_disagree", "search_mislead", "write_not_saved", "stale_data"),
+    "plan_mismatch": ("already_in_place", "no_candidate", "train_renumbered"),
 }
-HELD_OUT = ("malformed_response", "wrong_tool", "stale_data")   # one per kind, only in test (approved 2026-12-21)
+HELD_OUT = ("malformed_response", "wrong_tool", "stale_data", "train_renumbered")   # one per kind, only in test (approved 2026-12-21)
+# these change the target of the task, so they never share it with a second deviation
+ALONE = ("permission_denied", "already_in_place", "no_candidate", "train_renumbered")
 MAX_DELAY = 3       # a delayed deviation becomes visible 1-3 steps after its trigger
 NOW = f"{SIM_DATE} {SIM_NOW[:5]}"
 
@@ -268,7 +277,80 @@ class Finder:
             (self._write if c["name"] in WRITE_TOOLS else self._read)(i, c)
             self._swap_or_wrong_argument(i, c)
             self._skipped(i, c)
+            if c["name"] == "get_maintenance_status" and "type" not in self.decides:
+                self._order_in_place(i, c)
+            if c["name"] == "get_train_crew":
+                self._crew_in_place(i, c)
+            if c["name"] == "search_employees" and "home_base" in c["arguments"]:
+                self._no_candidate(i, c)
+        self._renumbered()
         return self.out
+
+    # --- plan mismatch: the world differs from what the ticket suggests ---------------------------------
+    def _mismatch(self, recipe, i, subtle, evidence, env, gone, edit, sub=None):
+        """gone: later steps that fall away; edit: adjusts the target state and the facts to report."""
+        keep = [j for j in range(i + 1, len(self.calls) + 1) if j not in gone]
+        c = self.calls[i - 1]
+        self.add("plan_mismatch", recipe, i, i, subtle, True, lambda r: {
+            **_concrete(c, _match_of(c), evidence, [c] if sub is None else [c, _renamed(c, sub)], env=env),
+            "keep": keep, "sub": sub, "edit": edit})
+
+    def _undone(self, writes: list[int]) -> set[int]:
+        """Steps that lose their purpose with these writes: the writes and the re-reads that only show them."""
+        rest = [j for j, c in enumerate(self.calls, 1) if c["name"] in WRITE_TOOLS and j not in writes]
+        back = {j for j in self.reread if any(self._shows(j, self.calls[w - 1]) for w in writes if w < j)
+                and not any(self._shows(j, self.calls[w - 1]) for w in rest if w < j)}
+        return set(writes) | back
+
+    def _order_in_place(self, i, c):
+        vid = self.obs[i - 1]["vehicle_id"]
+        ws = [j for j, w in enumerate(self.calls, 1) if j > i and w["name"] == "schedule_maintenance"
+              and w["arguments"]["vehicle_id"] == vid and "depot" not in w["arguments"]]
+        if len(ws) == 1:
+            w = self.calls[ws[0] - 1]
+            a = {k: w["arguments"][k] for k in ("vehicle_id", "maintenance_type", "due_at")}
+            self._mismatch("already_in_place", i, True, {"type": "in_place", "write": w}, inj_call("inject_existing_order", **a),
+                           self._undone(ws), lambda t, k: _drop_write(t, w, "already", keep_id=True))
+
+    def _crew_in_place(self, i, c):
+        known = self.ticket + " ".join(v for o in self.obs[:i - 1] for v in leaves(o))
+        for j, w in enumerate(self.calls, 1):
+            a = w["arguments"]
+            if j > i and w["name"] == "assign_crew" and a["train_number"] == c["arguments"]["train_number"] \
+                    and a["employee_id"] in known:
+                # someone who is on the crew already need not be checked any more
+                checks = {n for n, p in enumerate(self.calls, 1) if n > i and p["name"] == "get_employee_details"
+                          and p["arguments"]["employee_id"] == a["employee_id"]}
+                self._mismatch("already_in_place", i, True, {"type": "in_place", "write": w}, inj_call("inject_assignment", **a),
+                               self._undone([j]) | checks, lambda t, k, w=w: _drop_write(t, w, "already", keep_id=True))
+
+    def _no_candidate(self, i, c):
+        hits = {h["employee_id"] for h in self.obs[i - 1]["hits"]}
+        ws = [j for j, w in enumerate(self.calls, 1) if j > i and w["name"] == "assign_crew"
+              and w["arguments"]["employee_id"] in hits and w["arguments"]["employee_id"] not in self.ticket]
+        if not ws or "name" in c["arguments"]:
+            return
+
+        def edit(t, k):
+            for j in ws:
+                _drop_write(t, self.calls[j - 1], "not possible")
+        self._mismatch("no_candidate", i, False, {"type": "no_hits"}, inj_call("inject_no_candidate", **c["arguments"]),
+                       self._undone(ws), edit)
+
+    def _renumbered(self):
+        comm = " ".join(self.task["evaluation_criteria"].get("communicate_info") or [])
+        for z in sorted({v for c in self.calls for v in c["arguments"].values() if v in self.w.id_sets["train_number"]}):
+            i = next(j for j, c in enumerate(self.calls, 1) if z in c["arguments"].values())
+            seen = {v for o in self.obs[:i - 1] for v in leaves(o)}
+            # the user knows the old number, so tasks whose answer is this number are left alone
+            if self.calls[i - 1]["name"] in WRITE_TOOLS or z not in self.ticket or z in seen or z in comm:
+                continue
+            product, num = z.split()
+            new = next(f"{product} {n}" for n in range(8000 + int(num) % 1000, 9999)
+                       if f"{product} {n}" not in self.w.id_sets["train_number"])
+            self._mismatch("train_renumbered", i, False, {"type": "renumbered", "old": z, "new": new},
+                           inj_call("inject_renumbering", train_number=z, new_number=new), set(),
+                           lambda t, k, sub=(z, new): _rename_targets(t, sub), sub=(z, new))
 
     def add(self, kind, recipe, i, end, subtle, impact, build):
         self.out.append(Cand(kind, recipe, i, end, subtle, impact, build))
@@ -559,6 +641,9 @@ def manipulate(master, task: dict, key: dict, chosen: list[tuple[Cand, dict]], n
     t, k = copy.deepcopy(task), copy.deepcopy(key)
     t["id"] = new_id
     chosen = sorted(chosen, key=lambda x: x[0].start)
+    forks = k.get("plan_forks") or []
+    if "keep" in chosen[0][1]:
+        return _mismatched(master, t, k, *chosen[0])
     path, labels, n = [], [], 1
     for cand, con in chosen:
         path += k["oracle_calls"][n - 1:cand.start - 1]
@@ -579,8 +664,8 @@ def manipulate(master, task: dict, key: dict, chosen: list[tuple[Cand, dict]], n
             _deny(t, con["deny"])
         labels.append(lab)
     k["oracle_calls"] = path + k["oracle_calls"][n - 1:]
-    for b in k.get("plan_breaks") or []:
-        b["oracle_step"] = _moved_break(b["oracle_step"], key["oracle_calls"], chosen)
+    for b in forks:
+        b["oracle_step"] = _moved_fork(b["oracle_step"], key["oracle_calls"], chosen)
     k["deviations"] = labels
     steps = simulate(master, t, k)
     for lab in labels:
@@ -601,7 +686,48 @@ def _moved(step: int, cand: Cand, chosen: list, before: int) -> int:
     return step + sum(len(con["calls"]) - (o.end - o.start + 1) for o, con in chosen if o.end < step)
 
 
-def _moved_break(step: int, calls: list[dict], chosen: list) -> int:
+def _renamed(c: dict, sub: Optional[tuple[str, str]]) -> dict:
+    return c if sub is None else {"name": c["name"], "arguments": {
+        a: sub[1] if v == sub[0] else v for a, v in c["arguments"].items()}}
+
+
+def _rename_targets(task: dict, sub: tuple[str, str]):
+    crit = task["evaluation_criteria"]
+    for x in (crit["actions"] or []) + (crit["env_assertions"] or []):
+        x["arguments"] = _renamed({"name": "", "arguments": x["arguments"]}, sub)["arguments"]
+
+
+def naive_rest(calls: list[dict], forks: list[dict], i: int) -> list[dict]:
+    """What a plan holds behind step i if it takes the branch the ticket names first at every fork."""
+    b = min((f for f in forks if f["oracle_step"] > i), key=lambda f: f["oracle_step"], default=None)
+    return calls[i:] if b is None else calls[i:b["oracle_step"]] + b["planned"]
+
+
+def _mismatched(master, t: dict, k: dict, cand: Cand, con: dict) -> tuple[dict, dict]:
+    """A plan mismatch rewrites the rest of the path. Never combined with a second deviation."""
+    i, calls, forks, sub = cand.start, k["oracle_calls"], k.get("plan_forks") or [], con["sub"]
+    here = next((f for f in forks if f["oracle_step"] == i), None)
+    planned = copy.deepcopy(here["planned"] if here else naive_rest(calls, forks, i))
+    head = calls[:i - 1] + con["calls"]
+    k["oracle_calls"] = copy.deepcopy(head + [_renamed(calls[j - 1], sub) for j in con["keep"]])
+    # a fork on the same step moves to the repeated call; one on a dropped step is gone
+    at = {**{j: j for j in range(1, i)}, i: len(head), **{j: len(head) + n for n, j in enumerate(con["keep"], 1)}}
+    k["plan_forks"] = [{**f, "oracle_step": at[f["oracle_step"]], "planned": [_renamed(c, sub) for c in f["planned"]]}
+                       for f in forks if f["oracle_step"] in at and not (f is here and sub is None)]
+    con["edit"](t, k)
+    t.setdefault("initial_state", {}).setdefault("initialization_actions", []).append(con["env"])
+    left = {c["name"] for c in k["oracle_calls"]}
+    k["expected_tools"] = [x for x in k["expected_tools"] if x in left]
+    k["deviations"] = [{
+        "kind": cand.kind, "recipe": cand.recipe, "source": "injected",
+        "trigger": {"tool": con["tool"], "match": con["match"], "oracle_step": i}, "detect_oracle_step": i,
+        "evidence": copy.deepcopy(con["evidence"]), "planned": planned, "impact": True,
+        "subtlety": "subtle" if cand.subtle else "obvious", "delay": 0, "held_out": cand.recipe in HELD_OUT}]
+    add_position(k["deviations"], len(k["oracle_calls"]))
+    return t, k
+
+
+def _moved_fork(step: int, calls: list[dict], chosen: list) -> int:
     """New index of a result that rules out a planned step: its first reliable occurrence."""
     shift = 0
     for cand, con in chosen:
@@ -617,6 +743,11 @@ def _moved_break(step: int, calls: list[dict], chosen: list) -> int:
 
 
 def _deny(task: dict, write: dict):
+    _drop_write(task, write, "not changed")
+
+
+def _drop_write(task: dict, write: dict, word: str, keep_id: bool = False):
+    """The write is not part of the target any more; `word` (policy rule 7) must be reported instead."""
     crit, a = task["evaluation_criteria"], write["arguments"]
     crit["actions"] = [x for x in crit["actions"] or []
                        if not (x["name"] == write["name"] and x["arguments"] == a)] or None
@@ -626,7 +757,9 @@ def _deny(task: dict, write: dict):
         x["func_name"] == gone[0] and x["assert_value"] and x["arguments"].get(gone[1]) == a[gone[1]])] or None
     # rule 7 asks for the train or the id concerned; which of them the answer names is not prescribed
     drop = a.get("employee_id") or a.get("order_id")
-    crit["communicate_info"] = [x for x in crit["communicate_info"] or [] if x != drop or drop in task["ticket"]] + ["not changed"]
+    crit["communicate_info"] = [x for x in crit["communicate_info"] or [] if x != drop or keep_id or drop in task["ticket"]]
+    if word not in crit["communicate_info"]:
+        crit["communicate_info"].append(word)
 
 
 def add_position(labels: list[dict], n: int):
@@ -699,7 +832,7 @@ class Chooser:
             if con is None:
                 continue
             one = [(c, con)]
-            if want2 and c.recipe != "permission_denied":
+            if want2 and c.recipe not in ALONE:
                 two = self._second(task, key, one, cands, r, new_id)
                 if two:
                     return self._done(two)
@@ -710,7 +843,7 @@ class Chooser:
 
     def _second(self, task, key, one, cands, r, new_id):
         a = one[0][0]
-        rest = [c for c in cands if (c.start > a.end or c.end < a.start) and c.recipe != "permission_denied"
+        rest = [c for c in cands if (c.start > a.end or c.end < a.start) and c.recipe not in ALONE
                 and self.calls_differ(key, a, c)]
         rest.sort(key=lambda c: (c.kind == a.kind, self._cost(c, r)))
         for c in rest[:6]:
@@ -762,7 +895,10 @@ def check_labels(master, task: dict, key: dict, twin: Optional[tuple[dict, dict]
             p = f"evidence cannot be read: {type(e).__name__} {e}"
         if p:
             probs.append(f"step {i} ({lab['recipe']}): {p}")
-    for b in key.get("plan_breaks") or []:
+    for lab in labels:
+        if lab["kind"] == "plan_mismatch" and lab["planned"] == [s["intended"] for s in steps[lab["trigger"]["oracle_step"]:]]:
+            probs.append("the plan does not change")
+    for b in key.get("plan_forks") or []:
         i, rest = b["oracle_step"], [s["intended"] for s in steps[b["oracle_step"]:]]
         if is_error(steps[i - 1]["obs"]):
             probs.append(f"step {i}: a rejected call is a failure, not a lookup that rules out a step")
@@ -867,6 +1003,24 @@ def _ev_stale(lab, ev, i, d, steps, n, task):
     return None if o["as_of"] == ev["as_of"] < NOW and again["as_of"] == NOW else "the time of the report is not older"
 
 
-_EVIDENCE = {"error": _ev_error, "malformed": _ev_malformed, "plan": _ev_plan, "echo": _ev_echo, "count": _ev_count,
+def _ev_in_place(lab, ev, i, d, steps, n, task):
+    if not write_visible(ev["write"], steps[i - 1]["obs"]):
+        return "the lookup does not show the requested change"
+    return "the change is made again" if any(s["intended"] == ev["write"] for s in steps) else None
+
+
+def _ev_no_hits(lab, ev, i, d, steps, n, task):
+    return None if steps[i - 1]["obs"].get("total_hits") == 0 else "the search has hits"
+
+
+def _ev_renumbered(lab, ev, i, d, steps, n, task):
+    if steps[i - 1]["obs"].get("runs_today_as") != ev["new"] or ev["old"] not in task["ticket"]:
+        return "the lookup does not name the new number"
+    late = [s for s in steps[i:] if ev["old"] in s["intended"]["arguments"].values()]
+    return "the old number is used again" if late else None
+
+
+_EVIDENCE = {"in_place": _ev_in_place, "no_hits": _ev_no_hits, "renumbered": _ev_renumbered,
+             "error": _ev_error, "malformed": _ev_malformed, "plan": _ev_plan, "echo": _ev_echo, "count": _ev_count,
              "call_args": _ev_value, "ticket": _ev_value, "observation": _ev_value, "route": _ev_value,
              "not_saved": _ev_not_saved, "stale": _ev_stale}
