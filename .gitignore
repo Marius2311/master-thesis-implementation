@@ -83,6 +83,7 @@ docs/*
 !docs/agent-format.md
 !docs/deviations.md
 !docs/check-scoring.md
+!docs/metrics.md
 
 # Docker
 docker/*.tar
@@ -96,4 +97,5 @@ docker/*.tar
 # work dirs of the GPU scripts
 wp0_smoke/
 wp1_smoke/
+wp4_smoke/
 wp2_calibration/
