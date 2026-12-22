@@ -49,6 +49,8 @@ export PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR
 LOG="$WORK/generate.log"
 FAILED=""
 say() { echo "== $(date '+%d %b %H:%M') $*" | tee -a "$LOG"; }
+# the model's name, also for a folder of the Hugging Face cache (.../models--Qwen--Qwen3-4B/snapshots/<hash>/)
+label() { local s; s=$(echo "$1" | sed -n 's/.*models--\([^/]*\).*/\1/p'); s=${s:-$1}; s=${s%/}; s=${s##*/}; echo "${s##*--}"; }
 exec 9>"$WORK/.lock"
 flock -n 9 || { echo "another run is active in $WORK — not started"; exit 1; }
 
@@ -154,7 +156,7 @@ until [ -f "$GEN.done" ]; do
   serve "$TEACHER" "$CONCURRENCY" "$WORK/vllm_teacher.log" || exit 1
   say "[4/6] generating with the teacher ($(cat "$GEN" 2>/dev/null | wc -l) tasks done before; progress: tail -f $LOG)"
   T1=$(date +%s)
-  roll "$TEACHER" "$(basename "${TEACHER%/}")" "$CONCURRENCY" "$GEN" --generation --split sft_train --order mixed "${GEN_LIMIT[@]}"
+  roll "$TEACHER" "$(label "$TEACHER")" "$CONCURRENCY" "$GEN" --generation --split sft_train --order mixed "${GEN_LIMIT[@]}"
   rc=$?
   echo "$T1 $(date +%s) $rc" >>"$WORK/generation_times.txt"
   case $rc in
@@ -166,12 +168,12 @@ done
 if [ "$RAW_RUNS" = 1 ]; then
   if [ ! -f "$WORK/traces_raw_teacher.jsonl.done" ]; then
     healthy || serve "$TEACHER" "$CONCURRENCY" "$WORK/vllm_teacher.log" || FAILED="$FAILED serve_teacher"
-    raw "$TEACHER" Qwen3.8-27B "$WORK/traces_raw_teacher.jsonl" || FAILED="$FAILED raw_teacher"
+    raw "$TEACHER" "$(label "$TEACHER")" "$WORK/traces_raw_teacher.jsonl" || FAILED="$FAILED raw_teacher"
   fi
   stop_vllm
   if [ ! -f "$WORK/traces_raw_student.jsonl.done" ]; then
     serve "$STUDENT" "$RAW_CONCURRENCY" "$WORK/vllm_student.log" || FAILED="$FAILED serve_student"
-    raw "$STUDENT" Qwen3-4B "$WORK/traces_raw_student.jsonl" || FAILED="$FAILED raw_student"
+    raw "$STUDENT" "$(label "$STUDENT")" "$WORK/traces_raw_student.jsonl" || FAILED="$FAILED raw_student"
   fi
 fi
 stop_vllm
@@ -204,7 +206,7 @@ pack
 # --- 6. metrics and judge on the runs without selection -------------------------------------------
 if [ "$RAW_RUNS" = 1 ] && [ -f "$WORK/traces_raw_teacher.jsonl.done" ] && [ -f "$WORK/traces_raw_student.jsonl.done" ]; then
   say "[6/6] metrics and judge (ops/smoke/wp4_metrics.sh)"
-  RAW="Qwen3-4B=$WORK/traces_raw_student.jsonl Qwen3.8-27B=$WORK/traces_raw_teacher.jsonl"   # before WORK changes
+  RAW="$(label "$STUDENT")=$WORK/traces_raw_student.jsonl $(label "$TEACHER")=$WORK/traces_raw_teacher.jsonl"   # before WORK changes
   MODELS="" TRACES="$RAW" WORK="$WORK/wp4" TASKS_DIR="$DB_BAHN_DATA" CONCURRENCY=8 VLLM_BIN="$VLLM_BIN" TAU2PY="$TAU2PY" \
     PORT="$PORT" bash ops/smoke/wp4_metrics.sh 9>&- || FAILED="$FAILED metrics"
   pack
