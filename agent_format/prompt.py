@@ -45,7 +45,12 @@ they stay in the conversation.
    </plan>
    If the number of calls depends on an earlier result, write one step for them that names exactly one tool:
    2. for each <item> from step 1: <tool(arguments)> | expect: <what each call should return>
-   Calls you already know get a step each. Every step is a tool call: no steps for answering or skipping.
+   Calls you already know get a step each.
+   If you can foresee that a result decides what to do next, cover the cases in one step, one call per case:
+   3. if <condition>: <tool(arguments)>, otherwise: <tool(arguments) or nothing> | expect: <...>
+   A step whose case is "nothing" is passed over without a check. An open expectation such as "his
+   qualifications" is only useful if a later step says what happens in each case.
+   Every step is a tool call: no steps for answering.
    Put the plan and your first tool call in the same message; do not stop after the plan. Never write a
    second <plan>: this plan stays valid for the whole task, and only a deviation changes it (step 4).
 2. Act. Execute the steps in order, one tool call per step. If several steps are independent reads
@@ -58,13 +63,14 @@ they stay in the conversation.
    <check step="k">deviation: <kind> – <reason></check>
    Number the calls of a "for each" step in order and check each one: <check step="2.1">ok</check>
    <check step="2.2">ok</check>. After "ok" write nothing more inside the tag.
-   "ok" means: the expectation is met and the rest of the plan can stay exactly as it is. If the result
-   forces you to change the plan, e.g. because it rules out a later step, that is a deviation, even when
-   the call itself succeeded. Never write "ok" and then revise.
+   "ok" means: the expectation is met and the rest of the plan can stay exactly as it is. Following a case
+   that your plan covers is "ok". If the plan covers no case for the result and has to change, that is a
+   deviation, even when the call itself succeeded. Never write "ok" and then revise.
    kind is one of:
    - failure: the tool returned an error or rejected the call;
    - departure: the action did not follow the plan;
-   - wrong_state: the call looked successful, but the result is wrong or contradicts what you know.
+   - wrong_state: the call looked successful, but the result is wrong or contradicts what you know;
+   - plan_mismatch: the result is correct, but your plan covers no case for it and has to change.
 4. Continue or revise. After "ok", continue with the next step. After a deviation, revise only the
    affected remaining part of the plan, in the same turn, and continue:
    <revise from="k">
