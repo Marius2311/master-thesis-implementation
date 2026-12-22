@@ -1,0 +1,296 @@
+"""Metrics of WP4 on synthetic runs (evaluation/metrics/, docs/metrics.md)."""
+import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent_format.parser import parse_trace
+from evaluation.metrics.episode import analyse, measures
+from evaluation.metrics.items import PLAN_ONLY
+from evaluation.metrics.plans import adherence, plan_quality
+from evaluation.metrics.report import compare, load_rows, plan_measures, summarise
+from evaluation.metrics.report import load_plan_test as plan_rows
+from evaluation.metrics.stats import difference, estimate
+from tests.test_check_scoring import BACK, CLEAN, DEV, OK, PATH, READ, READ2, WRITE, _episode, _key, _label, _with
+
+ROOT = Path(__file__).resolve().parents[1]
+OTHER = {"name": "schedule_maintenance", "arguments": {"vehicle_id": "V1"}}
+
+
+def _task(role="none", *labels, template="t_info_x", pair=None, **more):
+    return {**_key(*labels, **more), "expected_tools": ["get_a", "get_b", "set_maintenance_status"], "template": template, "twin_role": role, "pair_id": pair}
+
+
+def _run(turns, solved=True, plan=PATH, task="a", end=True, messages=None, **more):
+    parts = more.pop("components", {} if solved else {"communicate": False})
+    return {"task_id": task, "sample_idx": 0, "split": "dev", "messages": messages or _episode(turns, plan, end),
+            "score": {"score": float(solved), "components": parts}, "usage": {"completion_tokens": 100}, **more}
+
+
+def _row(turns, key=None, solved=True, twin=None, decisions=None, **more):
+    return analyse(_run(turns, solved, **more), key or _task(), twin, decisions)
+
+
+def _plan_verdict(plan, key=None, twin=None):
+    return plan_quality(parse_trace(_episode([], plan)), key or _task(), twin)[0]
+
+
+# --- plan quality ---------------------------------------------------------------------------------------
+def test_a_plan_with_all_necessary_calls_is_good():
+    assert _plan_verdict(PATH) == "yes"
+    assert _plan_verdict([READ, "think: compare", READ2, WRITE, BACK]) == "yes"
+
+
+def test_a_placeholder_fits_but_a_wrong_value_does_not():
+    assert _plan_verdict([READ, "get_b(y=<value from step 1>) | expect: v", WRITE, BACK]) == "yes"
+    assert _plan_verdict([READ, "get_b(y=99) | expect: v", WRITE, BACK]) != "yes"
+
+
+def test_no_plan_and_a_missing_tool_are_bad_everything_else_is_open():
+    no_plan = _episode(CLEAN)
+    no_plan[2]["content"] = ""
+    assert plan_quality(parse_trace(no_plan), _task(), None) == ("no", "no_plan")
+    assert _plan_verdict([READ, READ2]) == "no"                                   # the change is not planned
+    assert _plan_verdict([READ, READ2, "change the order | expect: done", BACK]) == "unclear"
+    assert _plan_verdict([WRITE, READ, READ2, BACK]) == "unclear"                 # another order may work
+    assert _plan_verdict([*PATH, OTHER]) == "unclear"                             # a change nobody asked for
+
+
+def test_a_manipulated_task_is_measured_with_the_path_of_its_twin():
+    longer = [READ, OTHER, WRITE, BACK]                # the way after the deviation, which no plan can foresee
+    twin = _task("twin", pair="p")
+    assert _plan_verdict(PATH, _task("manipulated", _label(), pair="p", path=longer), twin) == "yes"
+
+
+# --- adherence --------------------------------------------------------------------------------------------
+def _follows(turns, plan=PATH):
+    msgs = _episode(turns, plan)
+    calls = [(t, *c) for t, c in enumerate((x["name"], x["arguments"]) for x, *_ in turns)]
+    return [v for v, _ in adherence(parse_trace(msgs), calls)]
+
+
+def test_adherence_compares_every_call_with_the_due_step():
+    assert _follows(CLEAN) == ["yes"] * 4
+    assert _follows([(READ, "{}", OK), (OTHER, "{}", OK)])[1] == "no"
+
+
+def test_adherence_uses_the_revised_plan():
+    turns = [(READ, "{}", DEV, [OTHER, BACK]), (OTHER, "{}", OK), (BACK, "{}", OK)]
+    assert _follows(turns) == ["yes"] * 3
+
+
+# --- deviations, revisions, false alarms ------------------------------------------------------------------
+def _m(row, **how):
+    return measures(row, **how)
+
+
+def test_a_detected_and_solved_deviation():
+    row = _row(_with(0, DEV, PATH[1:]), _task("manipulated", _label()))
+    m = _m(row)
+    assert m["detection"] == m["detection_injected"] == m["revision_success"] == (1, 1)
+    assert m["detection_delay"] == (0, 1) and m["false_alarm_rate"] == (0, 3) and m["kind_accuracy"] == (1, 1)
+    assert m["revised_after_detection"] == (1, 1) and m["revision_quality"] == (1, 1) and row["causes"] == []
+
+
+def test_an_unreached_deviation_is_not_missed_but_reported():
+    m = _m(_row([(READ, "{}", OK)], _task("manipulated", _label(3)), solved=False))
+    assert m["detection"] == (0, 0) and m["not_reached"] == (1, 1)
+
+
+def test_a_late_report_is_no_detection():
+    m = _m(_row(_with(2, DEV, PATH[3:]), _task("manipulated", _label())))
+    assert m["detection"] == (0, 1) and m["reported_late"] == (1, 1) and m["detection_delay"] == (2, 1)
+    assert m["revision_success"] == (0, 0)
+
+
+def test_over_correction_needs_a_twin_a_revision_and_a_failure():
+    turns = _with(1, DEV, PATH[2:])
+    assert _m(_row(turns, _task("twin", pair="p"), solved=False))["over_correction"] == (1, 1)
+    assert _m(_row(turns, _task("twin", pair="p")))["over_correction"] == (0, 1)
+    assert _m(_row(turns, solved=False))["over_correction"] == (0, 0)
+    assert _m(_row(CLEAN, _task("twin", pair="p"), solved=False))["over_correction"] == (0, 1)
+
+
+def test_kind_and_recipe_restrict_only_the_deviation_metrics():
+    row = _row(CLEAN, _task("manipulated", _label(kind="failure", held_out=True)), solved=False)
+    assert _m(row, kind="failure")["detection"] == (0, 1) and _m(row, kind="departure")["detection"] == (0, 0)
+    assert _m(row, held_out=False)["detection"] == (0, 0) and _m(row, kind="departure")["task_success"] == (0, 1)
+
+
+# --- the judge's answers ------------------------------------------------------------------------------------
+def test_open_cases_wait_for_the_judge_and_its_answer_counts():
+    plan = [READ, READ2, "change the order | expect: done", BACK]
+    row = _row(CLEAN, plan=plan)
+    item = next(i for i in row["items"] if i.type == "plan")
+    assert _m(row)["plan_quality"] == (0, 1) and _m(row)["plan_quality_open"] == (1, 1)
+    for answer, value in (("yes", 1), ("no", 0)):
+        m = _m(_row(CLEAN, plan=plan, decisions={item.id: answer}))
+        assert m["plan_quality"] == (value, 1) and m["plan_quality_open"] == (0, 1)
+
+
+def test_the_judge_can_reject_a_self_caused_deviation():
+    turns = _with(0, OK, result='{"error": "ValueError: rejected"}')
+    row = _row(turns, solved=False)
+    item = next(i for i in row["items"] if i.type == "self_caused")
+    assert _m(row)["detection_self_caused"] == (0, 1)
+    row = _row(turns, solved=False, decisions={item.id: "no"})
+    assert _m(row)["detection_self_caused"] == (0, 0) and row["self_caused_rejected"] == 1
+
+
+def test_an_item_is_blind_and_its_id_depends_on_the_text_only():
+    plan = [READ, READ2, "change the order | expect: done", BACK]
+    rows = [_row(CLEAN, plan=plan, solved=s, task=t, teacher="secret-model") for s, t in ((True, "a"), (False, "b"))]
+    a, b = (next(i for i in r["items"] if i.type == "plan") for r in rows)
+    assert a.id == b.id and (a.task_id, b.task_id) == ("a", "b") and "secret-model" not in a.text
+
+
+# --- why a run fails ------------------------------------------------------------------------------------------
+def _first_cause(row):
+    return row["causes"][0][1]
+
+
+def test_the_first_breakdown_is_the_cause():
+    assert _first_cause(_row(CLEAN, _task("manipulated", _label()), solved=False)) == "missed_deviation"
+    assert _first_cause(_row(_with(1, DEV, PATH[2:]), solved=False)) == "unnecessary_revision"
+    assert _first_cause(_row(_with(0, DEV), _task("manipulated", _label()), solved=False)) == "failed_revision"
+    assert _first_cause(_row([(READ, "{}", OK), (OTHER, "{}", OK)], solved=False)) == "left_plan"
+    assert _first_cause(_row(CLEAN, solved=False)) == "wrong_answer"
+    assert _first_cause(_row(CLEAN[:2], plan=[READ, READ2], solved=False)) == "wrong_plan"
+    msgs = _episode(CLEAN)
+    msgs[2]["content"] = ""
+    assert _first_cause(_row(None, messages=msgs, solved=False)) == "no_plan"
+    assert _first_cause(_row([], solved=False)) == "stopped_after_plan"
+    assert _first_cause(_row(CLEAN, solved=False, components={"completed": False})) == "cut_off"
+
+
+# --- statistics ------------------------------------------------------------------------------------------------
+def _coins(values):
+    return [(str(i), {"m": (v, 1)}) for i, v in enumerate(values)]
+
+
+def test_a_metric_is_the_ratio_of_the_sums():
+    out = estimate([("a", {"m": (1, 1)}), ("b", {"m": (0, 3)})], 100)["m"]
+    assert out["value"] == 0.25 and out["n"] == 4 and out["ci95"] is None         # two tasks are too few
+
+
+def test_the_interval_matches_theory_and_is_reproducible():
+    out = estimate(_coins([1, 0] * 100))["m"]
+    assert out["ci95"] == pytest.approx([0.431, 0.569], abs=0.01)                 # 1.96 * sqrt(0.25 / 200)
+    assert out == estimate(_coins([1, 0] * 100))["m"]
+
+
+def test_runs_of_a_pair_are_drawn_together():
+    single = estimate(_coins([1, 0] * 50))["m"]["ci95"]
+    double = estimate(_coins([1, 0] * 50) * 2)["m"]["ci95"]                       # the same runs twice: no new evidence
+    assert single == double
+
+
+def test_no_interval_without_variation_or_cases():
+    assert estimate(_coins([0] * 40))["m"]["ci95"] is None
+    assert estimate([("a", {"m": (0, 0)})])["m"]["value"] is None
+
+
+def test_the_paired_difference_uses_the_same_draws():
+    base = _coins([1, 0] * 50)
+    d = difference(base, base)["m"]
+    assert d["diff"] == 0 and not d["reliable"]
+    better = [(c, {"m": (1 if i < 30 else m["m"][0], 1)}) for i, (c, m) in enumerate(base)]
+    d = difference(base, better)["m"]
+    assert d["diff"] == pytest.approx(0.15) and d["reliable"] and d["ci95"][0] > 0
+    with pytest.raises(ValueError):
+        difference(base, base[1:])
+
+
+# --- report ------------------------------------------------------------------------------------------------------
+@pytest.fixture()
+def pool(tmp_path):
+    """12 pairs; the run solves every twin and misses every second deviation. Returns (data dir, writer)."""
+    keys, runs = {}, []
+    for i in range(12):
+        lab = _label(kind="failure" if i % 3 else "wrong_state", held_out=i % 4 == 0)
+        keys[f"m{i}"] = _task("manipulated", lab, pair=f"p{i}", template="t_action_x")
+        keys[f"t{i}"] = _task("twin", pair=f"p{i}", template="t_action_x")
+        runs += [_run(CLEAN if i % 2 else _with(0, DEV, PATH[1:]), solved=not i % 2, task=f"m{i}"), _run(CLEAN, task=f"t{i}")]
+    (tmp_path / "answer_keys.json").write_text(json.dumps(keys))
+
+    def write(name, change=lambda r: r, records=runs):
+        path = tmp_path / name
+        path.write_text("".join(json.dumps(change(copy.deepcopy(r))) + "\n" for r in records))
+        return str(path)
+    return tmp_path, write, keys, runs
+
+
+def test_the_report_end_to_end(pool):
+    tmp, write, _, _ = pool
+    base = write("base.jsonl")
+    cand = write("cand.jsonl", lambda r: {**r, "score": {"score": 1.0, "components": {}}})
+    plans = write("plans.jsonl", lambda r: {**r, "plan_test": True, "messages": r["messages"][:3]})
+    out = tmp / "report.json"
+    done = subprocess.run([sys.executable, "evaluation/metrics/report.py", "--data", tmp, "--runs", f"base={base}", f"cand={cand}",
+                           "--plan-test", f"base={plans}", "--compare", "base:cand", "--items-out", tmp / "items.jsonl",
+                           "--out", out, "--boot", "500"], cwd=ROOT, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    res = json.loads(out.read_text())
+    m = res["runs"]["base"]["metrics"]
+    assert (m["task_success"]["value"], m["detection"]["value"], m["plan_quality"]["value"]) == (0.75, 0.5, 1.0)
+    assert m["adherence"]["value"] == m["checked_steps"]["value"] == 1.0 and "reliability" not in m
+    assert set(res["runs"]["base"]["by"]["kind"]) == {"failure", "wrong_state"}
+    assert res["runs"]["base"]["by"]["recipes"]["held out"]["runs"] == 3
+    assert res["runs"]["base"]["failures"]["first"] == {"missed_deviation": 6}
+    assert res["plan_test"]["base"]["metrics"]["plan_quality"]["value"] == 1.0
+    diff = next(iter(res["comparisons"].values()))["metrics"]["task_success"]
+    assert diff["diff"] == 0.25 and diff["reliable"]
+    assert "Task success" in (tmp / "report.md").read_text() and (tmp / "items.jsonl").exists()
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda r: {**r, "split": "test"}, "final evaluation"), (lambda r: {**r, "generation": {}}, "training-data"),
+    (lambda r: {**r, "task_id": "zz"}, "not in the answer keys"), (lambda r: {**r, "plan_test": True}, "planning test"),
+    (lambda r: {**r, "task_id": "m0"}, "occurs twice")])
+def test_the_report_refuses_runs_it_must_not_grade(pool, change, message):
+    _, write, keys, _ = pool
+    with pytest.raises(SystemExit, match=message):
+        load_rows([write("x.jsonl", change)], keys, {})
+
+
+def test_the_planning_test_is_guarded_too(pool):
+    _, write, keys, _ = pool
+    with pytest.raises(SystemExit, match="plan_test.py"):
+        plan_rows([write("x.jsonl")], keys, {})
+    with pytest.raises(SystemExit, match="final-eval"):
+        plan_rows([write("y.jsonl", lambda r: {**r, "plan_test": True, "split": "test"})], keys, {})
+
+
+def test_reliability_needs_all_runs_of_a_task(pool):
+    _, write, keys, runs = pool
+    four = [{**r, "sample_idx": s, "score": {"score": float(not (s == 3 and r["task_id"] == "t0"))}} for r in runs for s in range(4)]
+    rows = load_rows([write("k4.jsonl", records=four)], keys, {})
+    m = summarise(rows, 50)["metrics"]
+    assert m["reliability"]["value"] == pytest.approx(23 / 24) and m["task_success"]["value"] == pytest.approx(95 / 96)
+    with pytest.raises(SystemExit, match="number of runs"):
+        compare(rows, load_rows([write("k1.jsonl")], keys, {}), 50)
+
+
+def test_seeds_are_pooled_and_listed(pool):
+    _, write, keys, _ = pool
+    worse = write("s2.jsonl", lambda r: {**r, "score": {"score": 0.0, "components": {"communicate": False}}})
+    out = summarise(load_rows([write("s1.jsonl"), worse], keys, {}), 50)
+    assert out["runs"] == 48 and out["runs_per_task"] == 1 and "reliability" not in out["metrics"]
+    assert [f["task_success"] for f in out["per_file"]] == [0.75, 0.0]
+
+
+def test_the_plan_test_asks_once_per_ticket_and_hides_its_extra_line():
+    from evaluation.metrics.plan_test import select
+    keys = {"m1": _task("manipulated", pair="p"), "t1": _task("twin", pair="p"), "c": _task(template="t_long_x"),
+            "d": _task()}
+    tickets = {"m1": "A", "t1": "A", "c": "B", "d": "C"}
+    assert select(list(keys), keys, tickets) == ["c", "d", "t1"]
+    assert {keys[t]["template"] for t in select(list(keys), keys, tickets, 2)} == {"t_info_x", "t_long_x"}
+    msgs = _episode([], [READ, "do the rest | expect: v"])
+    msgs[1]["content"] += PLAN_ONLY
+    from evaluation.metrics.episode import analyse_plan
+    row = analyse_plan({"task_id": "d", "messages": msgs}, keys["d"])
+    assert PLAN_ONLY.strip() not in row["items"][0].text and plan_measures(row)["plan_quality_open"] == (1, 1)
