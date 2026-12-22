@@ -40,7 +40,7 @@ import re
 import sys
 
 from agent_format.parser import parse_trace
-from agent_format.spec import answer_text
+from agent_format.spec import answer_text, strip_tool_markup
 from data_pipeline.common import args_dict, final_answer
 
 DEFAULT_MAX_REPLAY_CALLS = 64
@@ -89,8 +89,9 @@ _TYPO_MAP = str.maketrans({" ": " ", " ": " ", " ": " ", " ": " ", "‑":
 
 
 def _visible(text) -> str:
-    """The graded part of one assistant turn: reasoning dropped, typographic variants normalized."""
-    return _strip_think(text).translate(_TYPO_MAP)
+    """The graded part of one assistant turn: reasoning and unparsed tool calls dropped (a call that was never
+    executed is neither an answer nor a reported fact), typographic variants normalized."""
+    return strip_tool_markup(_strip_think(text)).translate(_TYPO_MAP)
 
 
 def _answer_text(messages: list[dict]) -> str:
@@ -106,6 +107,16 @@ def _final_answer(messages: list[dict]) -> str:
         if m.get("role") == "assistant" and _visible(m.get("content")).strip():
             return _visible(m["content"])
     return ""
+
+
+def _completed(messages: list[dict]) -> bool:
+    """The episode ended with an answer: its last message is a visible assistant turn without a tool call. An
+    episode cut off by the context limit, max turns or the timeout ends with a tool result instead; one cut off
+    inside its reasoning leaves an unclosed <think>."""
+    last = messages[-1] if messages else {}
+    text = last.get("content") or ""
+    return (last.get("role") == "assistant" and not last.get("tool_calls") and bool(_visible(text).strip())
+            and not ("<think>" in text and "</think>" not in text))
 
 
 def _grounding_corpus(messages: list[dict], ticket: str) -> str:
@@ -144,13 +155,16 @@ def _grounding_pass(final_answer: str, corpus_norm: str) -> tuple[bool, list[str
 
 
 def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
-                     get_env=None, max_replay_calls: int = DEFAULT_MAX_REPLAY_CALLS) -> dict:
+                     get_env=None, max_replay_calls: int = DEFAULT_MAX_REPLAY_CALLS,
+                     cut_off: bool = False) -> dict:
     """Binary verified/not-verified for ONE trajectory. Never raises.
 
     Args:
         task: tau2 Task (pydantic) or plain dict with the same schema.
         messages: OpenAI-style message list (the full rollout).
         answer_key: our side-channel entry (expected_tools/kind/injected); optional but recommended.
+        cut_off: the harness knows that the last turn hit its token limit (not visible in the messages);
+            other cut-offs are recognized from the messages. A cut-off episode is never solved.
         get_env: callable(solo_mode=True) -> fresh tau2 Environment. Defaults to the db_bahn domain.
     """
     out = {"score": 0.0, "task_solved": 0.0, "turns_used": 0, "n_tool_calls": 0,
@@ -262,6 +276,8 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         if missing:
             out["error"] = f"ungrounded_tokens: {missing[:5]}"
         comp["has_final_answer"] = bool(final.strip())
+        # `final` may fall back to a turn WITH tool calls, so it does not show that the episode was finished
+        comp["completed"] = _completed(messages) and not cut_off
 
         out["components"] = comp
         solved = all(comp.values())

@@ -21,9 +21,13 @@
 #   N_TASKS       tasks to roll out                             (default: 20)
 #   HW_PROFILE    hardware profile, config/hardware/*.yaml      (default: generic)
 #   VLLM_BIN      an existing vllm executable; else a venv is built with pip install "$VLLM_SPEC"
-#   VLLM_SPEC     pip spec for that venv                        (default: vllm — record the version!)
-#   VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT                   (defaults: 0.85 / 20480 / 8000)
+#   VLLM_SPEC     pip spec for that venv                        (default: vllm==0.33.0, checked on the H100)
+#   CUDA_HOME     CUDA toolkit; its bin/ is put on PATH          (default: /usr/local/cuda)
+#   VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT                   (defaults: 0.85 / 32768 / 8000)
 # Needs: python3.12 (for the tau2 venv), an NVIDIA GPU, network access to PyPI, GitHub and Hugging Face.
+#
+# Tool calls: the model's own chat template renders the tools and rollout.py parses the raw text, so the
+# server needs no parser flags. `unparsed_tool_calls` counts calls that nobody could read.
 #
 # Output: $WORK/result.json (send this back) + $WORK/traces.jsonl + $WORK/vllm.log
 # Exit code 0 = the smoke ran (whatever the yield); non-zero = it could not run.
@@ -35,6 +39,7 @@ WORK=$(mkdir -p "${WORK:-$REPO/wp0_smoke}" && cd "${WORK:-$REPO/wp0_smoke}" && p
 MODEL=${MODEL:-Qwen/Qwen3.6-35B-A3B}
 N_TASKS=${N_TASKS:-20}
 PORT=${PORT:-8000}
+VLLM_SPEC=${VLLM_SPEC:-vllm==0.33.0}
 export HW_PROFILE=${HW_PROFILE:-generic}
 LOG="$WORK/smoke.log"
 T0=$(date +%s)
@@ -50,12 +55,18 @@ TAU2PY="$WORK/venv-tau2/bin/python"
 HW_PYTHON="$TAU2PY" source ops/lib/hw_profile.sh || exit 1
 if [ -z "${VLLM_BIN:-}" ]; then
   if [ ! -x "$WORK/venv-vllm/bin/vllm" ]; then
-    say "[1/5] vLLM venv (pip install ${VLLM_SPEC:-vllm})"
-    python3.12 -m venv "$WORK/venv-vllm" && "$WORK/venv-vllm/bin/pip" install -q "${VLLM_SPEC:-vllm}" \
+    say "[1/5] vLLM venv (pip install $VLLM_SPEC)"
+    python3.12 -m venv "$WORK/venv-vllm" && "$WORK/venv-vllm/bin/pip" install -q "$VLLM_SPEC" \
       >>"$LOG" 2>&1 || { say "vLLM venv failed (see $LOG)"; exit 1; }
   fi
   VLLM_BIN="$WORK/venv-vllm/bin/vllm"
 fi
+# vLLM compiles GPU kernels at startup and calls ninja and nvcc by name: without them on PATH it dies with
+# FileNotFoundError: 'ninja'. ninja lives next to the vllm executable; CUDA_HOME can be preset.
+VLLM_DIR=$(cd "$(dirname "$(command -v "$VLLM_BIN")")" && pwd) || { say "vllm not found: $VLLM_BIN"; exit 1; }
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+export PATH="$VLLM_DIR:$CUDA_HOME/bin:$PATH"
+command -v ninja >/dev/null || say "warning: ninja not found (looked in $VLLM_DIR) — vLLM may fail to start"
 
 # --- 2. task pool ---------------------------------------------------------------------------------
 export DB_BAHN_DATA="${TASKS_DIR:-$WORK/data}"
@@ -92,7 +103,7 @@ say "[3/5] serving $MODEL (profile $HW_PROFILE: sampler=$HW_VLLM_USE_FLASHINFER_
 # shellcheck disable=SC2086  # HW_GDN_ARGS is deliberately word-split
 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_SAMPLER="$HW_VLLM_USE_FLASHINFER_SAMPLER" \
   setsid "$VLLM_BIN" serve "$MODEL" --dtype bfloat16 --served-model-name "$MODEL" \
-  --max-model-len "${VLLM_MAX_MODEL_LEN:-20480}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
+  --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
   --max-num-seqs 8 $HW_GDN_ARGS --host 127.0.0.1 --port "$PORT" >"$WORK/vllm.log" 2>&1 < /dev/null &
 VLLM_PID=$!
 for _ in $(seq 360); do   # up to 60 min: first start downloads the weights
@@ -108,7 +119,7 @@ say "[4/5] rolling out $N_TASKS stratified bakeoff_dev tasks"
 rm -f "$WORK/traces.jsonl"
 PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py \
   --config config/pipeline_config.yaml --split bakeoff_dev --n-tasks "$N_TASKS" --stratify --k 1 \
-  --model "$MODEL" --teacher-name wp0-smoke --api-base "http://localhost:$PORT/v1" \
+  --model "$MODEL" --teacher-name wp0-smoke --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" \
   --max-regen 0 --max-turns 14 --max-tokens-per-turn 3072 --concurrency 8 \
   --rollout-timeout-s 1800 --output "$WORK/traces.jsonl" >>"$LOG" 2>&1
 ROLL_RC=$?
@@ -140,6 +151,8 @@ res = {
     "verified_yield": round(len(ok) / n, 3) if n else None,
     "verified": len(ok),
     "failed_components": dict(fails),
+    "unparsed_tool_calls": sum(r.get("n_unparsed_calls", 0) for r in recs),
+    "finish_reasons": dict(Counter(r["finish_reason"] for r in recs)),
     "truncated": sum(bool(r.get("truncated")) for r in recs),
     "avg_turns": round(sum(r["score"].get("turns_used", 0) for r in recs) / n, 2) if n else None,
     "tool_calls_valid": round(sum(r["score"].get("tool_calls_valid", 0) for r in recs) / n, 3) if n else None,

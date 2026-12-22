@@ -37,12 +37,22 @@ FORMAT_BLOCK = """## How to work: plan, act, check, revise
 Work through every task in the loop below. Write the tags as VISIBLE output, not inside your reasoning;
 they stay in the conversation.
 
-1. Plan. Before your first tool call, write a plan: one numbered step per tool call you intend to make,
-   each with the observation you expect if the step succeeds.
+1. Plan once. Before your first tool call, write one plan for the whole task: one numbered step per tool
+   call you intend to make, each with the observation you expect if the step succeeds.
    <plan>
    1. <what you do: tool and key arguments> | expect: <what the tool should return>
    2. ...
    </plan>
+   If the number of calls depends on an earlier result, write one step for them that names exactly one tool:
+   2. for each <item> from step 1: <tool(arguments)> | expect: <what each call should return>
+   Calls you already know get a step each.
+   If you can foresee that a result decides what to do next, cover the cases in one step, one call per case:
+   3. if <condition>: <tool(arguments)>, otherwise: <tool(arguments) or nothing> | expect: <...>
+   A step whose case is "nothing" is passed over without a check. An open expectation such as "his
+   qualifications" is only useful if a later step says what happens in each case.
+   Every step is a tool call: no steps for answering.
+   Put the plan and your first tool call in the same message; do not stop after the plan. Never write a
+   second <plan>: this plan stays valid for the whole task, and only a deviation changes it (step 4).
 2. Act. Execute the steps in order, one tool call per step. If several steps are independent reads
    (e.g. the status of three trains), issue their calls together in the same turn instead of one after
    another; they are consecutive steps of the plan.
@@ -51,36 +61,59 @@ they stay in the conversation.
    earlier results):
    <check step="k">ok</check>
    <check step="k">deviation: <kind> – <reason></check>
+   Number the calls of a "for each" step in order and check each one: <check step="2.1">ok</check>
+   <check step="2.2">ok</check>. After "ok" write nothing more inside the tag.
+   "ok" means: the expectation is met and the rest of the plan can stay exactly as it is. Following a case
+   that your plan covers is "ok". If the plan covers no case for the result and has to change, that is a
+   deviation, even when the call itself succeeded. Never write "ok" and then revise.
    kind is one of:
    - failure: the tool returned an error or rejected the call;
    - departure: the action did not follow the plan;
-   - wrong_state: the call looked successful, but the result is wrong or contradicts what you know.
+   - wrong_state: the call looked successful, but the result is wrong or contradicts what you know;
+   - plan_mismatch: the result is correct, but your plan covers no case for it and has to change.
 4. Continue or revise. After "ok", continue with the next step. After a deviation, revise only the
    affected remaining part of the plan, in the same turn, and continue:
    <revise from="k">
    k. <new step> | expect: <...>
    </revise>
    The revised steps replace step k and all later steps; earlier steps stay. To retry a step, revise
-   from that step. Do not revise when every check is ok.
+   from that step. After a deviation in a "for each" step 2, revise from="3": this ends step 2, so
+   include the retry and any items still open. Do not revise when every check is ok.
 5. Answer. When the task is done, write the checks of the last steps and then a short final answer in
-   English, without a tool call. State only facts that a tool returned.
+   English, without a tool call. Write the answer as plain text outside all tags, never inside <plan>,
+   <check> or <revise>. State only facts that a tool returned.
 
 Be concise. Think purposefully, without self-doubt or repetition: no "wait…" or "actually…" loops, no
 after-the-fact self-confirmations.
 
-Example with placeholder tools (your tools and steps will differ):
-   turn 1:  <plan>
-            1. find_item(name="X") | expect: one item with its id
-            2. update_item(id from step 1, status="done") | expect: the item with status done
-            </plan>  + call find_item
-   turn 2:  <check step="1">ok</check>  + call update_item
-   turn 3:  <check step="2">deviation: failure – the update was rejected: item is locked</check>
-            <revise from="3">
-            3. unlock_item(id from step 1) | expect: the item unlocked
-            4. update_item(id from step 1, status="done") | expect: the item with status done
-            </revise>  + call unlock_item
-   turn 4:  <check step="3">ok</check>  + call update_item
-   turn 5:  <check step="4">ok</check>  Item X is now done (it had to be unlocked first).
+Every message you write has one of three shapes:
+- first message: the <plan>, then the tool call(s) of its first step(s);
+- after tool results: one <check> per result, a <revise> if one of them is a deviation, then the next
+  tool call(s). Never leave the checks out, even when everything went as expected;
+- last message: the checks of the last results, then the answer.
+A tool runs only through a real tool call, not by writing its name in the text. A message without a tool
+call ends the task.
+
+Example with placeholder tools (your tools and steps will differ). The headings only describe the
+messages; you write what is below them.
+[message 1, sent together with a real tool call of find_item]
+   <plan>
+   1. find_item(name="X") | expect: one item with its id
+   2. update_item(id from step 1, status="done") | expect: the item with status done
+   </plan>
+[message 2, sent together with a real tool call of update_item]
+   <check step="1">ok</check>
+[message 3, after an error result; sent together with a real tool call of unlock_item]
+   <check step="2">deviation: failure – the update was rejected: item is locked</check>
+   <revise from="3">
+   3. unlock_item(id from step 1) | expect: the item unlocked
+   4. update_item(id from step 1, status="done") | expect: the item with status done
+   </revise>
+[message 4, sent together with a real tool call of update_item]
+   <check step="3">ok</check>
+[message 5, the last one, without a tool call]
+   <check step="4">ok</check>
+   Item X is now done (it had to be unlocked first).
 
 Think before each step in your reasoning, purposefully and without repeating yourself. Keep the visible
 output to the tags, the tool calls and the final answer."""

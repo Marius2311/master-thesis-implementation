@@ -31,6 +31,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from agent_format.spec import TOOL_MARKUP_RE, strip_think
 from data_pipeline.common import args_dict, final_answer
 
 # wave-3 degeneration thresholds — keep in sync with sdg_pipeline/db_bahn/rollout.py
@@ -61,6 +62,9 @@ def convert(rec: dict) -> dict | None:
         return None
     has_call = any(m.get("role") == "assistant" and m.get("tool_calls") for m in msgs)
     if not has_call or not final_answer(msgs):
+        return None
+    # a verified trace can still hold a malformed call next to good ones — never teach that
+    if any(m.get("role") == "assistant" and TOOL_MARKUP_RE.search(strip_think(m.get("content"))) for m in msgs):
         return None
     # normalize: drop empty-content keys, keep tool_call_id on tool turns.
     # tool_call arguments -> DICT (the Qwen chat template renders arguments as a mapping, not a JSON string).

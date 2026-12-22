@@ -8,9 +8,14 @@
 # Question: do the teacher and the untrained base student follow the agent format (O1: plan with
 # expectations, one check per step, revise after a deviation) when they get the one shared system
 # prompt (agent_format.prompt)? Reports per model: format validity, format-error codes, behaviour
-# flags, verdict distribution and the verified yield. Both models run on the same 30 stratified
-# bakeoff_dev tasks with identical settings (D3). There is no dev split before WP2. Numbers from the
-# cluster are for debugging only, never thesis results.
+# flags, verdict distribution, the verified yield and the cost per USABLE trace (format-valid and solved):
+# GPU seconds and generated tokens. All models run on the same stratified tasks with identical settings (D3).
+# This is also the teacher comparison (O6): SPLIT=dev on the WP2 pool, one MODELS list with both teachers.
+# Numbers from the cluster are for debugging only, never thesis results.
+#
+# Tool calls (same for every model): the model's own chat template renders the tools and rollout.py parses
+# the raw text, so the server needs no parser flags. A call nobody could read ends up in
+# `unparsed_tool_calls` and as format error `malformed_tool_call`.
 #
 # Single self-contained script: it builds its own environments, generates the task pool if none is
 # given, starts each vLLM server itself and always stops it again.
@@ -26,10 +31,12 @@
 #                 without it the pool is generated on this node (CPU, roughly 40-90 min)
 #   MODELS        space-separated models, in this order  (default: "Qwen/Qwen3.6-35B-A3B Qwen/Qwen3-4B")
 #   N_TASKS       tasks per model                                       (default: 30)
+#   SPLIT         bakeoff_dev or dev (dev exists in WP2 pools)          (default: bakeoff_dev); test is refused
 #   HW_PROFILE    hardware profile, config/hardware/*.yaml              (default: generic)
 #   VLLM_BIN      an existing vllm executable; else a venv is built with pip install "$VLLM_SPEC"
-#   VLLM_SPEC     pip spec for that venv                                (default: vllm — record the version!)
-#   VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT                           (defaults: 0.85 / 20480 / 8000)
+#   VLLM_SPEC     pip spec for that venv                                (default: vllm==0.33.0, checked on the H100)
+#   CUDA_HOME     CUDA toolkit; its bin/ is put on PATH          (default: /usr/local/cuda)
+#   VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT                           (defaults: 0.85 / 32768 / 8000)
 # Needs: python3.12 (for the tau2 venv), an NVIDIA GPU, network access to PyPI, GitHub and Hugging Face.
 #
 # Output: $WORK/result.json (send this back) + $WORK/traces_<model>.jsonl + $WORK/vllm_<model>.log
@@ -41,12 +48,18 @@ REPO=$(pwd)
 WORK=$(mkdir -p "${WORK:-$REPO/wp1_smoke}" && cd "${WORK:-$REPO/wp1_smoke}" && pwd)
 MODELS=${MODELS:-"Qwen/Qwen3.6-35B-A3B Qwen/Qwen3-4B"}
 N_TASKS=${N_TASKS:-30}
+SPLIT=${SPLIT:-bakeoff_dev}
 PORT=${PORT:-8000}
+VLLM_SPEC=${VLLM_SPEC:-vllm==0.33.0}
 export HW_PROFILE=${HW_PROFILE:-generic}
 LOG="$WORK/smoke.log"
 T0=$(date +%s)
 say() { echo "== $*" | tee -a "$LOG"; }
 slug() { echo "$1" | tr '/:' '__'; }
+case "$SPLIT" in bakeoff_dev|dev) ;; *) say "SPLIT=$SPLIT refused: only bakeoff_dev or dev (hard rule 1)"; exit 1 ;; esac
+# a second start in the same WORK would overwrite the traces of the first one
+exec 9>"$WORK/.lock"
+flock -n 9 || { echo "another run is active in $WORK — not started"; exit 1; }
 
 # --- 1. environments ------------------------------------------------------------------------------
 if [ ! -x "$WORK/venv-tau2/bin/python" ]; then
@@ -58,12 +71,18 @@ TAU2PY="$WORK/venv-tau2/bin/python"
 HW_PYTHON="$TAU2PY" source ops/lib/hw_profile.sh || exit 1
 if [ -z "${VLLM_BIN:-}" ]; then
   if [ ! -x "$WORK/venv-vllm/bin/vllm" ]; then
-    say "[1/5] vLLM venv (pip install ${VLLM_SPEC:-vllm})"
-    python3.12 -m venv "$WORK/venv-vllm" && "$WORK/venv-vllm/bin/pip" install -q "${VLLM_SPEC:-vllm}" \
+    say "[1/5] vLLM venv (pip install $VLLM_SPEC)"
+    python3.12 -m venv "$WORK/venv-vllm" && "$WORK/venv-vllm/bin/pip" install -q "$VLLM_SPEC" \
       >>"$LOG" 2>&1 || { say "vLLM venv failed (see $LOG)"; exit 1; }
   fi
   VLLM_BIN="$WORK/venv-vllm/bin/vllm"
 fi
+# vLLM compiles GPU kernels at startup and calls ninja and nvcc by name: without them on PATH it dies with
+# FileNotFoundError: 'ninja'. ninja lives next to the vllm executable; CUDA_HOME can be preset.
+VLLM_DIR=$(cd "$(dirname "$(command -v "$VLLM_BIN")")" && pwd) || { say "vllm not found: $VLLM_BIN"; exit 1; }
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+export PATH="$VLLM_DIR:$CUDA_HOME/bin:$PATH"
+command -v ninja >/dev/null || say "warning: ninja not found (looked in $VLLM_DIR) — vLLM may fail to start"
 
 # --- 2. task pool + CPU checks --------------------------------------------------------------------
 export DB_BAHN_DATA="${TASKS_DIR:-$WORK/data}"
@@ -80,12 +99,12 @@ fi
 # CPU acceptance on this pool: format parser, prompt builder, verifier. A failure does not stop the
 # smoke; its verdict goes into the result file.
 PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" -m pytest -q tests/test_agent_format_parser.py \
-  tests/test_prompt_builder.py tests/test_trajectory_reward.py >"$WORK/cpu_checks.txt" 2>&1
+  tests/test_prompt_builder.py tests/test_tool_call_parsing.py tests/test_trajectory_reward.py >"$WORK/cpu_checks.txt" 2>&1
 CPU_CHECKS_RC=$?
 # the scripted oracle through the real harness: must be 100% format-valid and solved
 rm -f "$WORK/oracle.jsonl"
-PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py --split bakeoff_dev \
-  --dry-run --max-regen 0 --output "$WORK/oracle.jsonl" >>"$LOG" 2>&1
+PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py --split "$SPLIT" \
+  --n-tasks "$N_TASKS" --stratify --dry-run --max-regen 0 --output "$WORK/oracle.jsonl" >>"$LOG" 2>&1
 
 # --- 3./4. serve each model, roll out, stop -------------------------------------------------------
 VLLM_PID=""
@@ -110,8 +129,8 @@ for MODEL in $MODELS; do
   # shellcheck disable=SC2086  # HW_GDN_ARGS is deliberately word-split
   VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_SAMPLER="$HW_VLLM_USE_FLASHINFER_SAMPLER" \
     setsid "$VLLM_BIN" serve "$MODEL" --dtype bfloat16 --served-model-name "$MODEL" \
-    --max-model-len "${VLLM_MAX_MODEL_LEN:-20480}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
-    --max-num-seqs 8 $HW_GDN_ARGS --host 127.0.0.1 --port "$PORT" >"$WORK/vllm_$S.log" 2>&1 < /dev/null &
+    --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.85}" \
+    --max-num-seqs 8 $HW_GDN_ARGS --host 127.0.0.1 --port "$PORT" >"$WORK/vllm_$S.log" 2>&1 < /dev/null 9>&- &
   VLLM_PID=$!
   for _ in $(seq 360); do   # up to 60 min: first start downloads the weights
     curl -sf "localhost:$PORT/health" >/dev/null 2>&1 && break
@@ -123,12 +142,12 @@ for MODEL in $MODELS; do
   fi
   T_SERVED=$(date +%s)
   # identical settings for every model (D3); single sample per task: this measures format, no re-sampling
-  say "[4/5] rolling out $N_TASKS stratified bakeoff_dev tasks with $MODEL"
+  say "[4/5] rolling out $N_TASKS stratified $SPLIT tasks with $MODEL"
   rm -f "$WORK/traces_$S.jsonl"
   PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR "$TAU2PY" sdg_pipeline/db_bahn/rollout.py \
-    --config config/pipeline_config.yaml --split bakeoff_dev --n-tasks "$N_TASKS" --stratify --k 1 \
-    --model "$MODEL" --teacher-name "wp1-smoke-$S" --api-base "http://localhost:$PORT/v1" \
-    --max-regen 0 --max-turns 14 --max-tokens-per-turn 3072 --concurrency 8 \
+    --config config/pipeline_config.yaml --split "$SPLIT" --n-tasks "$N_TASKS" --stratify --k 1 \
+    --model "$MODEL" --teacher-name "wp1-smoke-$S" --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" \
+    --max-regen 0 --max-turns 20 --max-tokens-per-turn 3072 --concurrency 8 \
     --rollout-timeout-s 1800 --output "$WORK/traces_$S.jsonl" >>"$LOG" 2>&1
   echo "$S $? $T_START $T_SERVED $(date +%s)" >>"$WORK/runs.txt"
   stop_vllm
@@ -139,7 +158,7 @@ say "[5/5] writing $WORK/result.json"
 GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
 VLLM_VERSION=$("$VLLM_BIN" --version 2>/dev/null | tail -1)
 PYTHONPATH="$REPO" WORK="$WORK" GPU="$GPU" VLLM_VERSION="$VLLM_VERSION" MODELS="$MODELS" \
-CPU_CHECKS_RC="$CPU_CHECKS_RC" N_TASKS="$N_TASKS" "$TAU2PY" - <<'PY'
+CPU_CHECKS_RC="$CPU_CHECKS_RC" N_TASKS="$N_TASKS" SPLIT="$SPLIT" "$TAU2PY" - <<'PY'
 import json, os, subprocess
 from collections import Counter
 from agent_format.parser import format_validity, parse_trace
@@ -150,6 +169,36 @@ W = e["WORK"]
 
 def load(path):
     return [json.loads(l) for l in open(path)] if os.path.exists(path) else []
+
+
+KEYS = json.load(open(f"{e['DB_BAHN_DATA']}/answer_keys.json"))
+
+
+def by_group(recs, traces):
+    """Solved, format-valid and usable per difficulty level and with/without a labelled deviation (WP2 pools)."""
+    out = {}
+    for r, t in zip(recs, traces):
+        key = KEYS.get(r["task_id"], {})
+        if "level" not in key:
+            continue
+        solved = r["score"]["score"] == 1.0
+        for g in (f"level_{key['level']}", "deviation" if key.get("deviations") else "no_deviation"):
+            c = out.setdefault(g, {"n": 0, "solved": 0, "format_valid": 0, "usable": 0})
+            c["n"] += 1
+            c["solved"] += solved
+            c["format_valid"] += t.format_valid
+            c["usable"] += solved and t.format_valid
+    return out
+
+
+def cost(recs, usable, seconds):
+    """Rollout wall-clock of the whole server (tasks overlap, so not the sum of wall_s) and generated tokens.
+    The time includes the harness's own CPU work (tools, verifier), about the same for every model."""
+    tokens = sum((r.get("usage") or {}).get("completion_tokens", 0) for r in recs)
+    return {"seconds_rollout": seconds, "completion_tokens": tokens,
+            "completion_tokens_per_rollout": round(tokens / len(recs)) if recs else None,
+            "gpu_seconds_per_usable_trace": round(seconds / usable, 1) if usable and seconds else None,
+            "completion_tokens_per_usable_trace": round(tokens / usable) if usable else None}
 
 
 def summary(recs):
@@ -172,8 +221,12 @@ def summary(recs):
         "verified_yield": round(sum(r["score"]["score"] == 1.0 for r in recs) / n, 3),
         "yield_among_format_valid": round(sum(r["score"]["score"] == 1.0 and t.format_valid
                                               for r, t in zip(recs, traces)) / max(1, fv["format_valid"]), 3),
+        "usable_traces": sum(r["score"]["score"] == 1.0 and t.format_valid for r, t in zip(recs, traces)),
+        "by_group": by_group(recs, traces),
         "failed_components": dict(Counter(k for r in recs if r["score"]["score"] != 1.0
                                           for k, v in (r["score"].get("components") or {}).items() if v is False)),
+        "unparsed_tool_calls": sum(r.get("n_unparsed_calls", 0) for r in recs),
+        "finish_reasons": dict(Counter(r["finish_reason"] for r in recs)),
         "truncated": sum(bool(r.get("truncated")) for r in recs),
         "avg_turns": round(sum(r["score"].get("turns_used", 0) for r in recs) / n, 2),
         "system_prompt_sha": sorted(sys_prompts),
@@ -187,20 +240,33 @@ if os.path.exists(f"{W}/runs.txt"):
     for line in open(f"{W}/runs.txt"):
         s, rc, t0, ts, td = line.split()
         runs[s] = {"rollout_exit_code": int(rc), "minutes_to_serve": round((int(ts) - int(t0)) / 60, 1),
-                   "minutes_rollout": round((int(td) - int(ts)) / 60, 1)}
+                   "minutes_rollout": round((int(td) - int(ts)) / 60, 1), "seconds_rollout": int(td) - int(ts)}
 oracle = summary(load(f"{W}/oracle.jsonl"))
 res = {
     "smoke": "wp1_format_validity",
     "git_commit": subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
     "hw_profile": e["HW_PROFILE"], "gpu": e["GPU"], "vllm_version": e["VLLM_VERSION"],
-    "tasks_requested": int(e["N_TASKS"]), "cpu_checks_passed": e["CPU_CHECKS_RC"] == "0",
+    "split": e["SPLIT"], "tasks_requested": int(e["N_TASKS"]), "cpu_checks_passed": e["CPU_CHECKS_RC"] == "0",
     "oracle": {k: oracle.get(k) for k in ("rollouts", "format_valid_rate", "verified_yield", "verdicts")},
     "models": {},
 }
 for m in e["MODELS"].split():
     s = m.replace("/", "_").replace(":", "_")
-    res["models"][m] = {**runs.get(s, {"rollout_exit_code": None}), **summary(load(f"{W}/traces_{s}.jsonl"))}
+    recs, run = load(f"{W}/traces_{s}.jsonl"), runs.get(s, {"rollout_exit_code": None})
+    summ = summary(recs)
+    res["models"][m] = {**run, **summ, **cost(recs, summ.get("usable_traces", 0), run.get("seconds_rollout"))}
 json.dump(res, open(f"{W}/result.json", "w"), indent=1, ensure_ascii=False)
 print(json.dumps(res, indent=1, ensure_ascii=False))
+PY
+"$TAU2PY" - "$WORK/result.json" <<'PY' | tee -a "$LOG"
+import json, sys
+print(f"{'model':42s} {'valid':>7s} {'solved':>7s} {'usable':>7s} {'GPU s/usable':>13s} {'tok/run':>8s}")
+for m, r in json.load(open(sys.argv[1]))["models"].items():
+    n = r.get("rollouts", 0)
+    if not n:
+        print(f"{m[-42:]:42s} no rollouts"); continue
+    print(f"{next((p[8:] for p in m.split('/') if p.startswith('models--')), m)[-42:]:42s} "
+          f"{r['format_valid_rate']:7.0%} {r['verified_yield']:7.0%} {r['usable_traces']:4d}/{n:<3d}"
+          f"{r['gpu_seconds_per_usable_trace'] or '-':>13} {r['completion_tokens_per_rollout'] or '-':>8}")
 PY
 say "done — send back $WORK/result.json (and cpu_checks.txt if cpu_checks_passed is false)"

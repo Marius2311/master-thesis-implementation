@@ -8,7 +8,7 @@ The thesis measures *whether* a model checks its steps and *how well* its verdic
 
 ## 2. The format
 
-**Plan.** Before the first tool call, one numbered step per intended tool call, each with the observation expected if the step succeeds:
+**Plan.** One plan per task, written before the first tool call and in the same message as that call: one numbered step per intended tool call, each with the observation expected if the step succeeds. The plan stays valid for the whole episode; only a detected deviation changes it, through a revision, never through a second plan:
 
 ```
 <plan>
@@ -19,7 +19,28 @@ The thesis measures *whether* a model checks its steps and *how well* its verdic
 
 **Act.** Steps run in order, one tool call per step. Several calls in one turn execute consecutive steps.
 
-**Check.** The turn after tool results opens with exactly one verdict per step executed in the previous turn:
+**"For each" step.** Sometimes the number of calls depends on an earlier result ("update every order you find"). One step then stands for all of these calls and names exactly one tool; its *i*-th call is step *k.i*:
+
+```
+1. list_items(status="open") | expect: the open items
+2. for each item from step 1: update_item(id, status="done") | expect: the item with status done
+```
+
+Calls that are known when planning keep one step each. The parser assigns every call of the named tool to the step until another tool is called or a revision ends it. If the earlier result is empty, the step has no call (behaviour flag `for_each_not_executed` or `plan_not_completed`). Limit: a planned step right after it must use a different tool, otherwise its call is counted as another item.
+
+**"If" step.** If a result will foreseeably decide what to do next, one step covers the cases, with one call per case:
+
+```
+1. get_item(id) | expect: its status
+2. if the item is open: update_item(id, status="done"), otherwise: find_item(status="open") | expect: the updated item, or the open items
+3. if step 2 was a search: update_item(first hit, status="done"), otherwise: nothing | expect: the item with status done
+```
+
+Whichever case applies is a planned call, so following it is `ok`. If the case is `nothing` (or there is no `otherwise`), the step is passed over without a check. A case that needs two calls continues in a further "if" step, as above. An open expectation ("its status") is only useful if a later step says what happens in each case; otherwise almost every result fits and the check has nothing to detect. The parser recognises a passed-over step because the next call uses a tool that none of its cases names. Limit: if the following step uses the same tool, its call is counted for the "if" step.
+
+**Check.** The turn after tool results opens with exactly one verdict per call executed in the previous turn; the calls of a "for each" step are checked one by one (`step="2.1"`, `step="2.2"`). After `ok` the tag holds nothing else.
+
+`ok` means that the expectation is met **and** the rest of the plan can stay as it is. A result that forces a change of the plan is a deviation even if the call succeeded (kind `plan_mismatch`), unless the plan already covers the case:
 
 ```
 <check step="2">ok</check>
@@ -33,6 +54,7 @@ The prompt and every demonstration always name the kind, one of:
 | `failure` | the tool returned an error or rejected the call |
 | `departure` | the action did not follow the plan |
 | `wrong_state` | the call looked successful, but the result is wrong or contradicts what is known |
+| `plan_mismatch` | the result is correct, but the plan covers no case for it and has to change |
 
 The kind is **optional for format validity**: `deviation: <reason>` without a (known) kind is a valid check and is flagged `deviation_without_kind`. The kind is **never a reward component**; the check reward uses the binary verdict only (O3). Kind accuracy against the true kind of injected deviations is a diagnostic metric (WP4).
 
@@ -45,9 +67,9 @@ The kind is **optional for format validity**: `deviation: <reason>` without a (k
 </revise>
 ```
 
-The revised steps replace step *k* and all later steps; earlier steps stay. *k* may not lie beyond the next pending step. A retry is a `failure` deviation plus a revision from the failed step.
+The revised steps replace step *k* and all later steps; earlier steps stay. *k* may not lie beyond the next pending step. A retry is a `failure` deviation plus a revision from the failed step. Revisions start at whole steps: after a deviation in a "for each" step *k*, the revision starts at *k*+1, ends step *k*, and contains the retry and the items still open.
 
-**Answer.** The last turn holds the checks of the last steps and a short final answer without a tool call.
+**Answer.** The last turn holds the checks of the last steps and a short final answer without a tool call. The answer is plain text outside all tags.
 
 ## 3. Validity rules
 
@@ -55,20 +77,22 @@ A trace is *format-valid* when the parser records no format error. The errors ar
 
 | group | codes |
 |---|---|
-| plan | `missing_plan` (a tool call without a plan), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering` |
+| plan | `missing_plan` (a tool call without a plan), `plan_without_action` (a plan, but no tool call in the whole episode), `plan_after_action`, `duplicate_plan`, `empty_plan`, `step_without_expect`, `unparsed_step_line`, `step_numbering`, `malformed_for_each` (a "for each" step without exactly one tool), `malformed_if` (an "if" step without exactly one call per case) |
 | tags | `unclosed_tag` |
+| tool calls | `malformed_tool_call` (a call the model wrote but nobody could parse, so it was never executed) |
 | checks | `malformed_check` (incl. a deviation without a reason), `missing_check`, `check_wrong_step`, `duplicate_check` |
-| revisions | `duplicate_revise`, `revise_without_plan`, `revise_out_of_range` |
+| revisions | `revise_without_deviation` (every check of the turn says `ok`, yet the plan changes: the output contradicts itself), `duplicate_revise`, `malformed_revise` (e.g. `from="2.1"`), `revise_without_plan`, `revise_out_of_range` |
 | trace | `no_assistant_turn` |
 
-A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid.
+A plan is required only once the agent acts: a direct answer without any tool call (e.g. to an infeasible request) is format-valid. A plan that is never acted on is not: it shows none of the behaviour the format is meant to record.
 
-Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `revise_without_deviation`, `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`.
+Behaviour that is well-formed but questionable is reported separately as **behaviour flags**, never as format errors: `deviation_without_revise` (only in a turn that goes on with tool calls; a deviation followed by the final answer is a legitimate stop), `unplanned_action`, `plan_not_completed`, `for_each_not_executed`, `ended_without_check`, `no_final_answer`, `deviation_without_kind`.
 
 ## 4. How the verifier uses the format
 
 - `format_valid` and `n_format_errors` are reported for every episode (also as GRPO reward keys). Until WP3/WP6 they do **not** gate the score; from then on, O3 sets the reward to 0 for an invalid format.
 - The `communicate` criterion is graded only on the answer text **outside** the format tags. An expectation in a plan is a guess written before the observation and can never pass for a reported fact.
+- An episode counts as solved only if it **ended with an answer** (component `completed`): its last message is a visible assistant turn without a tool call. Episodes cut off by the context limit, the turn limit, the timeout or the token limit of a turn are never solved, even if the database state is already right.
 - Think blocks are stripped before parsing, so tags inside the reasoning do not count.
 
 ## 5. Prompt and rendering
@@ -76,6 +100,6 @@ Behaviour that is well-formed but questionable is reported separately as **behav
 `build_system_prompt(policy, tools, tool_mode)` returns: the domain policy, the tool protocol, then the domain-neutral format block with a worked example on placeholder tools. The policy keeps every domain-specific rule (searching, rejections and the one retry after a temporary error, assignment and maintenance rules, write confirmations, infeasible requests). Only the generic behaviour instructions (planning, replanning, conciseness, bundling independent reads, the final answer) moved into the format block, so that it serves the public benchmarks unchanged. Its hash (`prompt_sha`, prefix `v1-`) is logged with every run.
 
 - `tool_mode="text"`: tool signatures in the prompt and `<tool_call>` JSON blocks in the output (teacher rollouts on vLLM without a tool parser).
-- `tool_mode="native"`: tool signatures travel through the function-calling interface (API models).
+- `tool_mode="native"`: tool signatures travel through the function-calling interface; the model's own chat template renders them, so every model calls tools in the syntax it was trained on. API models and both smoke scripts use it. For models served with vLLM, `rollout.py --tool-parser client` parses the raw text itself (JSON and Qwen XML), because vLLM's Qwen parser drops garbled calls without a trace.
 
 **Canonical student rendering.** verl's ToolAgentLoop always passes the tool schemas to the chat template. The student's canonical prompt is therefore the *native* builder prompt with the tools rendered by the chat template. The GRPO pool uses it, and `grpo_preflight.py` refuses to start when the verl prompt and the evaluation prompt differ in any line. SFT conversion and the student evaluation switch to this rendering in WP5/WP7.

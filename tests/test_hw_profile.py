@@ -77,7 +77,7 @@ def test_h100_profile_switches_the_grpo_flags():
     assert fl["actor_rollout_ref.model.use_remove_padding"] == "True"
     assert fl["actor_rollout_ref.model.override_config.attn_implementation"] == "flash_attention_2"
     assert fl["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu"] == "4"
-    assert memory_budget(r)["limit_gb"] == 76
+    assert memory_budget(r)["limit_gb"] == 89
 
 
 def test_resolved_config_records_the_profile():

@@ -40,8 +40,9 @@ These are the rules of this domain. How to plan, check and revise is described s
    same call exactly ONE more time — business rejections ("rejected", terminal status, missing
    qualification) stay final.
 3. **Assignment rules:** Only employees with the role "train driver" may be assigned as train driver;
-   for ICE, IC and EC trains they additionally need the matching qualification (ICE/IC/EC). An employee
-   cannot be assigned to the same train twice.
+   for ICE, IC and EC trains they additionally need the matching qualification (ICE/IC/EC). All other
+   trains (ECE, RJ, EN) need no additional qualification; ECE does not count as EC. An employee cannot
+   be assigned to the same train twice.
 4. **Maintenance rules:** "completed" is a terminal status — completed orders can no longer be
    changed. Always give `due_at` as "YYYY-MM-DD HH:MM".
 5. **For changes (maintenance/assignment/status)** call the matching write tool; briefly confirm the

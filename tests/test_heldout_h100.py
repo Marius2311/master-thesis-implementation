@@ -164,7 +164,8 @@ def stub_server():
     class H(BaseHTTPRequestHandler):
         def do_POST(self):
             seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            body = json.dumps({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()
+            body = json.dumps({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                               "usage": {"prompt_tokens": 7, "completion_tokens": 3}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -191,6 +192,19 @@ def test_chat_template_kwargs_reach_the_server(stub_server, monkeypatch):
     make_teacher_call({**cfg, "chat_template_kwargs": {"preserve_thinking": True}})([{"role": "user", "content": "x"}], [])
     assert seen[0]["chat_template_kwargs"] == {"enable_thinking": True}                  # Default unveraendert
     assert seen[1]["chat_template_kwargs"] == {"enable_thinking": True, "preserve_thinking": True}
+
+
+def test_vllm_token_usage_is_collected_per_rollout(stub_server, monkeypatch):
+    """Cost per usable trace (teacher choice, O6) needs the generated tokens of each rollout."""
+    pytest.importorskip("tau2")
+    pytest.importorskip("httpx")
+    _no_proxy(monkeypatch)
+    from sdg_pipeline.db_bahn.rollout import make_teacher_call, resolve_teacher
+    call = make_teacher_call(resolve_teacher({}, stub_server[0], "m"))
+    call([{"role": "user", "content": "x"}], [])
+    call([{"role": "user", "content": "x"}], [])
+    assert call.usage == [(7, 3), (7, 3)]
+    assert make_teacher_call(resolve_teacher({}, stub_server[0], "m")).usage == []   # nothing shared between rollouts
 
 
 # ---- nativer Tool-Modus (Runde 2: gpt-oss, Gemma 4, Muse) ---------------------------------------------------
@@ -250,6 +264,20 @@ def test_native_mode_sends_tools_and_moves_think_into_reasoning(reply_server, mo
     assert history == HISTORY                                                  # Datensatz-Kopie bleibt inline
 
 
+def test_client_tool_parser_sends_tools_but_gets_the_raw_text(reply_server, monkeypatch):
+    pytest.importorskip("tau2")
+    pytest.importorskip("httpx")
+    _no_proxy(monkeypatch)
+    from sdg_pipeline.db_bahn.rollout import make_teacher_call, resolve_teacher
+    base, seen, replies = reply_server
+    raw = "<think>\nx\n</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call>"
+    replies.append({"content": raw})
+    cfg = {**resolve_teacher({}, base, "m"), "native_tools": True, "tool_parser": "client"}
+    content, native, _ = make_teacher_call(cfg)(HISTORY, TOOLS)
+    assert seen[0]["tools"] == TOOLS and seen[0]["tool_choice"] == "none"   # rendered, but not parsed by the server
+    assert content == raw and native == []
+
+
 def test_prompt_mode_payload_unchanged_but_reasoning_field_is_kept(reply_server, monkeypatch):
     pytest.importorskip("tau2")
     pytest.importorskip("httpx")
@@ -297,8 +325,8 @@ def test_native_rollout_uses_native_prompt_and_flags_format_errors(tasks, keys):
     assert nat["finish_reason"] == "tool_format_error"
     sys_nat = nat["messages"][0]["content"]
     assert "<tools>" not in sys_nat and "function-calling interface" in sys_nat
-    old = run_rollout(tasks[tid], keys[tid], _scripted(leak), 5, 60.0)        # Prompt-Modus: Verhalten wie bisher
-    assert old["finish_reason"] == "final_answer" and "<tools>" in old["messages"][0]["content"]
+    old = run_rollout(tasks[tid], keys[tid], _scripted(leak), 5, 60.0)   # text mode: a lost call is no final answer either
+    assert old["finish_reason"] == "tool_format_error" and "<tools>" in old["messages"][0]["content"]
 
 
 def test_native_rollout_executes_server_parsed_calls(tasks, keys):
