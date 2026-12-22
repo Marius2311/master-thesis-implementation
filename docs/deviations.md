@@ -136,6 +136,7 @@ The answer key keeps numbers that describe a task (`structure`: longest chain of
 - The answer key holds one reference solution and, in `choices`, which of its values are only examples and which values are just as right. The list of right people is computed from the world data, not from a search result.
 - Before a run is compared with the reference solution, `resolve` puts the agent's own choice into the reference, if it is a right one. The verifier, the check scoring, the metrics and the search for training data all do this, so another suitable person is no wrong change anywhere.
 - A wrong choice (wrong home base, off duty, missing qualification, the person who dropped out, a date too late) stays different from the reference and fails. If the system refuses the change for good, the final state cannot show the wrong choice, so the attempt itself is checked (`choice_valid`).
+- Onward travel may also be worked out from the delays and the timetable instead of `check_connection`; a plan that does so goes to the judge.
 - Where the answer itself is the choice ("give me one person who could step in"), nobody unsuitable may be named along with a suitable person.
 - Only the first right choice that was saved counts. A second driver on the same train is a wrong change, but another person after a change that was not saved is right.
 

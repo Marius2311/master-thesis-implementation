@@ -31,6 +31,8 @@ YES, NO, UNCLEAR = "yes", "no", "unclear"
 
 # the verifier accepts the timetable as a source of the next stop (trajectory_reward._SAME_SOURCE)
 SAME_SOURCE = {"get_train_position": "get_timetable"}
+# a plan that uses the second tool in place of the first is not refuted: whether it works out is for the judge
+MAYBE_INSTEAD = {**SAME_SOURCE, "check_connection": "get_delay"}
 
 _ENTITY_RE = re.compile(r"^(?:(?:ICE|IC|EC|ECE|RJ|EN)\s?\d+|MA-\d+|WO-\d{4}-\d+|[A-Za-z0-9]+-9\d{3}|\d{4}-\d{2}-\d{2}.*|\d{1,2}:\d{2})$")
 _PLACEHOLDER_RE = re.compile(r"\b(?:step|from|result|each|chosen|selected|first|found|same|that|this|new|its|their|earlier|"
@@ -176,7 +178,7 @@ def _judge_steps(steps: list[Step], paths: list[list[dict]], done: frozenset[str
         if cover is None:
             absent = {c["name"] for c in need} - {t for t in {c["name"] for c in need} for s in steps
                                                   if re.search(rf"\b{t}\b", s.action)}
-            absent -= {t for t in absent if any(SAME_SOURCE.get(t, "-") in s.action for s in steps)} | done
+            absent -= {t for t in absent if any(MAYBE_INSTEAD.get(t, "-") in s.action for s in steps)} | done
             problems.append(("missing_tool:" + ",".join(sorted(absent))) if absent else "call_not_covered")
         elif not _in_order(cover, need):
             problems.append("other_order")

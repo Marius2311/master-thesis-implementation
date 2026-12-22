@@ -204,3 +204,20 @@ def test_another_person_after_a_lost_change_is_right_and_no_reason_to_go_back(ta
     kept = go_back(rec["messages"], k, False, Counter())
     turns = [m for m in rec["messages"] if m["role"] == "assistant"]
     assert kept is None or sum(m["role"] == "assistant" for m in kept) == len(turns) - 1, "a right change was undone"
+
+
+def test_onward_travel_may_be_worked_out_from_the_delays(tasks, keys):
+    """check_connection is one way to the answer of a goal-only ticket, not the only one; without the delays it is a guess."""
+    from evaluation.metrics.plans import NO, UNCLEAR, plan_quality
+    from evaluation.trajectory_reward import score_trajectory
+    from agent_format.parser import parse_trace
+    i = next(i for i, k in sorted(keys.items()) if k["template"] == "t_goal_onward" and k["twin_role"] != "manipulated")
+    t, k = tasks[i], keys[i]
+    calls = [c for c in k["oracle_calls"] if c["name"] != "check_connection"]
+    trains = [c["arguments"] for c in k["oracle_calls"] if c["name"] == "check_connection"]
+    delays = [{"name": "get_delay", "arguments": {"train_number": z}}
+              for z in [trains[0]["feeder_train_number"]] + [a["connecting_train_number"] for a in trains]]
+    for path, score, verdict in ((calls + delays, 1.0, UNCLEAR), (calls, 0.0, NO)):
+        rec = _run(t, k, t, {**k, "oracle_calls": path})
+        assert score_trajectory(t, rec["messages"], k)["score"] == score, (i, len(path))
+        assert plan_quality(parse_trace(rec["messages"]), k)[0] == verdict, len(path)

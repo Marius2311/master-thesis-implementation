@@ -119,13 +119,17 @@ def _flat(s: str) -> str:
 # position report (only the position tool shows that there is none), and not where the position tool itself holds the
 # labelled deviation: skipping it would skip the deviation.
 _SAME_SOURCE = {"get_train_position": "get_timetable"}
+# A goal-only ticket asks how passengers travel on, not to check a connection: the delays and the timetable give the
+# same answer (the tool description names the transfer buffer). `communicate` checks the train that is reported.
+_SAME_SOURCE_GOAL = {**_SAME_SOURCE, "check_connection": "get_delay"}
 
 
 def _tools_missing(key: dict, called: set[str], comm: list[str]) -> set[str]:
     missing = set(key.get("expected_tools") or []) - called
     needed = {lab["trigger"]["tool"] for lab in key.get("deviations") or []}
     if "no position report" not in comm:
-        missing -= {t for t in missing if t not in needed and _SAME_SOURCE.get(t) in called}
+        same = _SAME_SOURCE_GOAL if key.get("goal_only") else _SAME_SOURCE
+        missing -= {t for t in missing if t not in needed and same.get(t) in called}
     return missing
 
 
