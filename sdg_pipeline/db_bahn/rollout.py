@@ -62,7 +62,7 @@ except ImportError:
 from sdg_pipeline.db_bahn.action_injection import MARK, ActionInjector, intended_calls, strip_marks
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
-from agent_format.parser import is_plan_only, turn_results
+from agent_format.parser import is_plan_only, is_revision_only, turn_results
 from agent_format.prompt import build_system_prompt
 from agent_format.spec import CONTINUE_MESSAGE, TOOL_MARKUP_RE
 from data_pipeline.common import load_config
@@ -652,7 +652,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     finish = "max_turns"
     truncated = False
     tail_total = n_unparsed = 0
-    continued = False
+    continued: set[str] = set()     # "plan", "revision": each kind of message is continued once
     for _ in range(max_turns):
         if time.time() - t0 > rollout_timeout_s:
             finish = "timeout"
@@ -704,9 +704,12 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
             break
         # the plan alone, without the first call: go on once, the same for every model. The episode stays
         # format-invalid (plan_without_call), so it never becomes training data. With a gate the turn was rejected.
-        if not lost and not continued and is_plan_only(clean, calls) \
-                and not any(m.get("tool_calls") for m in messages):
-            continued = True
+        # The same holds for a new plan without its next call (revision_without_call): it ended 105 of 288 runs of
+        # the untrained 4B on 22 Dec 2026, although steps were still open.
+        acted = any(m.get("tool_calls") for m in messages)
+        what = "revision" if acted else "plan"
+        if not lost and what not in continued and (is_revision_only if acted else is_plan_only)(clean, calls):
+            continued.add(what)
             messages.append({"role": "user", "content": CONTINUE_MESSAGE})
             continue
         if not calls:
@@ -728,7 +731,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     res = {"messages": messages, "score": score, "finish_reason": finish,
            "truncated": truncated, "degen": degen_stats(messages),
            "roleplay_tail_chars": tail_total, "n_unparsed_calls": n_unparsed,
-           **({"continued_after_plan": True} if continued else {}),
+           **{f"continued_after_{what}": True for what in sorted(continued)},
            "wall_s": round(time.time() - t0, 2)}
     if hasattr(teacher_call, "api_calls"):  # API backend: per-call token usage (cost) — absent on every other path
         res["api_calls"] = list(teacher_call.api_calls)
@@ -964,10 +967,12 @@ def main():
                          "Sonnet 5.5 high / Haiku 5.5 medium, so a later default change can't shift a run)")
     ap.add_argument("--api-max-retries", type=int, default=8,
                     help="--backend anthropic: SDK retries for 429/5xx/529 (exponential backoff, honours retry-after)")
-    ap.add_argument("--order", choices=("task", "round"), default="task",
+    ap.add_argument("--order", choices=("task", "round", "mixed"), default="task",
                     help="schedule: task = all k samples of a task in a row (default, historical); round = sample 0 "
                          "for ALL tasks, then sample 1, ... -> an aborted run (e.g. API balance) leaves r complete "
-                         "rounds over every task (clean pass^r via eval_report --max-sample r); RESUME fills the rest")
+                         "rounds over every task (clean pass^r via eval_report --max-sample r); RESUME fills the rest; "
+                         "mixed = task, but the tasks in a fixed random order with both twins in a row, so an "
+                         "interrupted data generation already holds complete pairs of every template")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--max-turns", type=int, default=20)
     ap.add_argument("--max-regen", type=int, default=2, help="re-sample a failed rollout up to N times "
@@ -979,6 +984,11 @@ def main():
     ap.add_argument("--turn-resamples", type=int, default=3, help="--generation: extra samples per turn")
     ap.add_argument("--gen-segments", type=int, default=8,
                     help="--generation: rollouts per task, counting those continued from a good prefix")
+    ap.add_argument("--free-runs", type=int, default=3,
+                    help="--generation: rollouts without any selection, until one solves the task (the data of the "
+                         "outcome-only ablation)")
+    ap.add_argument("--mistake-tries", type=int, default=2,
+                    help="--generation: branches per task behind a mistake of the teacher, and before it")
     ap.add_argument("--branch-on-fail", action="store_true",
                     help="A1: on a failed rollout, keep the gold-path prefix and resample only the tail")
     ap.add_argument("--branch-attempts", type=int, default=2,
@@ -1066,6 +1076,10 @@ def main():
     elif args.n_tasks:
         split_ids = split_ids[:args.n_tasks]
 
+    if args.order == "mixed":
+        from sdg_pipeline.db_bahn.seed_worldstate import rng
+        split_ids = sorted(split_ids, key=lambda t: (rng(0, "order", keys[t].get("pair_id") or t).random(), t))
+
     teacher_label = args.teacher_name or ("oracle" if args.dry_run else
                                           "oracle_broken" if args.dry_run_broken else
                                           resolve_teacher(config, args.api_base, args.model)["model"])
@@ -1076,6 +1090,9 @@ def main():
     # resume: skip (task_id, sample_idx) already written
     done = set()
     if out_path.exists():
+        with open(out_path, "rb+") as f:     # a killed run may leave half a line; the next record must not join it
+            if f.seek(0, 2) and (f.seek(-1, 2), f.read(1))[1] != b"\n":
+                f.write(b"\n")
         with open(out_path) as f:
             for line in f:
                 try:
@@ -1227,8 +1244,8 @@ def main():
                "wall_s": res["wall_s"],
                **({"api_calls": res["api_calls"]} if "api_calls" in res else {}),
                **({"usage": res["usage"]} if "usage" in res else {}),
-               **({"continued_after_plan": True} if res.get("continued_after_plan") else {}),
-               **({"generation": res["generation"]} if "generation" in res else {}),
+               **{k: True for k in ("continued_after_plan", "continued_after_revision") if res.get(k)},
+               **({"generation": res["generation"], "attempts": res["attempts"]} if "generation" in res else {}),
                "messages": res["messages"]}
         with lock:
             if brake and str(rec["finish_reason"]).startswith(("teacher_error", "error")):

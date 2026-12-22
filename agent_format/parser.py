@@ -222,6 +222,12 @@ def is_plan_only(visible: str, calls: list) -> bool:
         and not TOOL_MARKUP_RE.search(visible)
 
 
+def is_revision_only(visible: str, calls: list) -> bool:
+    """A new plan for the remaining steps (also one written as a second <plan>) and nothing else but checks."""
+    return not calls and ("</revise>" in visible or "</plan>" in visible) and not answer_text(visible).strip() \
+        and not TOOL_MARKUP_RE.search(visible)
+
+
 def is_continue(messages: list[dict], i: int) -> bool:
     """The harness answered the assistant message at index i with CONTINUE_MESSAGE."""
     nxt = messages[i + 1] if i + 1 < len(messages) else {}
@@ -372,8 +378,8 @@ def parse_trace(messages: list[dict]) -> Trace:
                                      obs, obs.lstrip().startswith('{"error"'), item))
             acted = True
 
-        if not calls and is_continue(messages, i):   # the plan came without its first call; the harness went on
-            errors.append(Finding("plan_without_call", turn))
+        if not calls and is_continue(messages, i):   # a plan or revision came without its next call; the harness went on
+            errors.append(Finding("revision_without_call" if acted else "plan_without_call", turn))
         elif not calls:   # the final turn of an episode (or a turn that ends it)
             tr.final_answer = answer_text(visible)
             first_open = next_step + bool(items)   # a "for each" step with at least one call counts as executed

@@ -199,6 +199,6 @@ def normalize_kind(raw: str) -> str | None:
     k = raw.strip().lower().replace("-", "_").replace(" ", "_")
     return k if k in DEVIATION_KINDS else None
 
-# A message with nothing but the plan does not end the episode: the harness answers once with this text, the same
-# for every model (docs/agent-format.md §4). It must not hint at the task or at the format.
+# A message with nothing but the plan, or later nothing but a revision, does not end the episode: the harness answers
+# once per kind with this text, the same for every model (docs/agent-format.md §4). It must not hint at the task or at the format.
 CONTINUE_MESSAGE = "Please continue."
