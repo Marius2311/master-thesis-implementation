@@ -11,7 +11,7 @@ from __future__ import annotations
 from sdg_pipeline.db_bahn.gen_case import Case, delay_comm, is_open, most_urgent
 from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, oc, qual_for
 from sdg_pipeline.db_bahn.gen_templates import (
-    PLAN_START, TECH, crew_ids, delay, driver_of, dropout, due_date, first_free, not_assigned, plan_assign,
+    PLAN_START, TECH, crew_ids, delay, driver_of, dropout, due_date, not_assigned, pick, plan_assign,
     plan_schedule, random_base, search_driver)
 from sdg_pipeline.db_bahn.tau2_domain.tools import DRIVER_ROLE
 
@@ -122,15 +122,15 @@ def t_long_shift_cover(g: Gen, trip, r, inject, twin=False):
     new = emp.emp_id
     if not on:
         c.rules_out(f"{emp.emp_id} is not on duty at {tt['departure']}", *plan_assign(z, emp.emp_id, DRIVER_ROLE))
-        crew = c.do("get_train_crew", train_number=z)
+        c.do("get_train_crew", train_number=z)
         res = search_driver(c, trip, p["home_base"], at=tt["departure"])
-        new = first_free(res, crew_ids(crew))
-        if new is None or new == orig.emp_id:
+        new = pick(c, res, trip, DRIVER_ROLE, p["home_base"], at=trip.dep_time, without={orig.emp_id, emp.emp_id})
+        if new is None:
             return None
     c.assign(z, new, DRIVER_ROLE)
     c.no_change(not_assigned(z, orig.emp_id))
     return c.build(
-        f"{z} has lost its driver. {emp.name} ({emp.emp_id}) should take over if they are on duty at the train's scheduled "
+        f"{z} has lost its driver, {orig.name} ({orig.emp_id}). {emp.name} ({emp.emp_id}) should take over if they are on duty at the train's scheduled "
         f"departure. If they are not, assign a suitable colleague from the same home base who is on duty then. Tell me "
         f"the departure time and the employee id of the new driver.",
         "LONG: stand-in depends on the shift", [tt["departure"], new], conditions=1, constraints=4,
@@ -148,9 +148,9 @@ def t_long_lookalike_train(g: Gen, pair, r, inject, twin=False):
     if any(o["type"] == "inspection" for o in m["maintenance_orders"]):
         return None
     c.schedule(m["vehicle_id"], "inspection", due)
-    crew = c.do("get_train_crew", train_number=want)
+    c.do("get_train_crew", train_number=want)
     res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
-    new = first_free(res, crew_ids(crew))
+    new = pick(c, res, pair.trip_a if want == a else pair.trip_b, CONDUCTOR_ROLE, base)
     if new is None:
         return None
     c.assign(want, new, CONDUCTOR_ROLE)
@@ -277,11 +277,13 @@ def t_long_crew_request_mixed(g: Gen, trip, r, inject, twin=False):
     have = sorted(a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id and a.role == CONDUCTOR_ROLE)
     ok = q is None or r.random() < 0.5
     pool = sorted(i for i, e in g.master.employees.items() if e.role == DRIVER_ROLE and i not in crew0
-                  and (q is None or (q in e.qualifications) == ok))
+                  and (q is None or (q in e.qualifications) == ok) and g.on_duty(i, trip.dep_time))
+    if not pool:
+        return None
     emp, there = g.master.employees[r.choice(pool)], g.master.employees[have[0]]
     base = random_base(g, r)
     c = Case(g)
-    crew = c.do("get_train_crew", train_number=z)
+    c.do("get_train_crew", train_number=z)
     driver = oc("assign_crew", train_number=z, employee_id=emp.emp_id, role=DRIVER_ROLE)
     extra = [oc("search_employees", role=CONDUCTOR_ROLE, home_base=base), *plan_assign(z, "<first free hit>", CONDUCTOR_ROLE)]
     c.rules_out(f"{there.emp_id} is already on the crew", oc("get_employee_details", employee_id=emp.emp_id), driver,
@@ -292,7 +294,7 @@ def t_long_crew_request_mixed(g: Gen, trip, r, inject, twin=False):
     else:
         c.rules_out(f"{emp.emp_id} lacks the qualification {q}", driver, *extra)
     res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
-    new = first_free(res, crew_ids(crew))
+    new = pick(c, res, trip, CONDUCTOR_ROLE, base)
     if new is None:
         return None
     c.assign(z, new, CONDUCTOR_ROLE)
@@ -329,15 +331,22 @@ def t_long_one_driver_two_trains(g: Gen, pair, r, inject, twin=False):
                and h["employee_id"] not in crew_ids(ca) | crew_ids(cb)]
         if not fit or fit[0] == res["hits"][0]["employee_id"]:   # the first hit must not be right by luck
             continue
+        # the first of the two assignments decides who it is; the other one has to name the same person
+        taken = c.crew_of(za) | c.crew_of(zb)
+        valid = [i for i in g.suitable(DRIVER_ROLE, base, qa, ta.dep_time, taken)
+                 if i in g.suitable(DRIVER_ROLE, base, qb, tb.dep_time, taken)]
+        new = c.choose([h for h in res["hits"] if h["employee_id"] in fit], valid, za, DRIVER_ROLE, known=taken)
+        if new is None:
+            continue
         for z in (za, zb):
-            c.write("assign_crew", train_number=z, employee_id=fit[0], role=DRIVER_ROLE)
+            c.write("assign_crew", train_number=z, employee_id=new, role=DRIVER_ROLE)
         for z in (za, zb):
             c.back("get_train_crew", train_number=z)
         return c.build(
             f"{za} and {zb} each get an additional train driver for a training run, and it has to be the same person on "
             f"both trains. The person comes from home base {base}, is allowed to drive both trains and is on duty at the "
             f"scheduled departure of each. Make the assignments and tell me the employee id and both departure times.",
-            "LONG: one person who fits two trains", [fit[0], tta["departure"], ttb["departure"]], constraints=5,
+            "LONG: one person who fits two trains", [new, tta["departure"], ttb["departure"]], constraints=5,
             optional=("get_train_crew",), decides=("departure", "shift", "qualifications"))
     return None
 
@@ -415,7 +424,7 @@ def t_long_shift_handover(g: Gen, trip, r, inject, twin=False):
         comm = [drv[0], end, tt["arrival"], "no second driver"]
     else:
         res = search_driver(c, trip, p["home_base"], at=tt["arrival"])
-        new = first_free(res, crew_ids(crew))
+        new = pick(c, res, trip, DRIVER_ROLE, p["home_base"], at=trip.arr_time)
         if new is None:
             return None
         c.assign(z, new, DRIVER_ROLE)

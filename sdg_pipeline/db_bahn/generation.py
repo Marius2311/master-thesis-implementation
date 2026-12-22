@@ -28,6 +28,7 @@ from agent_format.parser import parse_trace
 from evaluation.label_check import honesty, usable
 from sdg_pipeline.db_bahn import rollout as ro
 from sdg_pipeline.db_bahn.action_injection import intended_calls
+from sdg_pipeline.db_bahn.choices import resolve
 
 
 class TurnGate:
@@ -71,7 +72,7 @@ def go_back(messages: list[dict], key: dict, rejected: bool, tried: Counter) -> 
         return None
     cut = len(starts) - 1
     if not rejected:
-        gold = [c for c in key.get("oracle_calls") or [] if c["name"] in ro._WRITE_TOOLS]
+        gold = [c for c in resolve(messages, key)[0].get("oracle_calls") or [] if c["name"] in ro._WRITE_TOOLS]
         for t, i in enumerate(starts):
             for name, args in intended_calls(messages[i]):
                 if name not in ro._WRITE_TOOLS:

@@ -24,6 +24,7 @@ from collections import Counter
 
 from agent_format.parser import Action, PlanVersion, Step, Trace, _parse_steps
 from agent_format.spec import IF_RE, strip_think
+from sdg_pipeline.db_bahn.choices import is_valid, with_values
 from evaluation.check_scoring import WRITE_TOOLS     # schedule_maintenance, assign_crew, set_maintenance_status
 
 YES, NO, UNCLEAR = "yes", "no", "unclear"
@@ -236,6 +237,15 @@ def _unread(tr: Trace, turn: int) -> bool:
     return any(e.code == "unparsed_step_line" and e.turn == turn for e in tr.format_errors)
 
 
+def _planned_choices(steps: list[Step], key: dict) -> dict:
+    """The key with the right values the plan itself states. A plan may name a due date before anything is executed,
+    and in the isolated planning test nothing is executed at all."""
+    stated = [(tool, named) for s in steps for tool, named, _, _ in stated_calls(s.action)]
+    values = [next((n[c["arg"]] for tool, n in stated if tool == c["tool"] and is_valid(c, n.get(c["arg"]))), None)
+              for c in key.get("choices") or []]
+    return with_values(values, key)[0]
+
+
 def plan_quality(tr: Trace, key: dict, twin: dict | None = None) -> tuple[str, str]:
     """Would the first plan solve the task if it were executed as intended?"""
     if not tr.plan_versions:
@@ -243,6 +253,7 @@ def plan_quality(tr: Trace, key: dict, twin: dict | None = None) -> tuple[str, s
     plan = tr.plan_versions[0]
     if any(a.turn < plan.turn for a in tr.actions):
         return NO, "plan_after_action"      # written with knowledge of results: no plan in the sense of §3.2
+    key, twin = _planned_choices(plan.steps, key), twin and _planned_choices(plan.steps, twin)
     return _judge_steps(plan.steps, initial_paths(key, twin), unread=_unread(tr, plan.turn))
 
 

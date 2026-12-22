@@ -7,9 +7,10 @@ does not qualify. The 12 long templates are in gen_templates_long.py, the regist
 
 Rules for every ticket (docs/deviations.md §7):
   - it states the goal and what to report, never tools, method or order of steps;
-  - it leaves out what a tool or a policy rule provides (qualification, smallest id, urgency, open status);
+  - it leaves out what a tool or a policy rule provides (qualification, urgency, open status);
   - it announces no failure, and nothing in it contradicts the world;
-  - its outcome is unique: one end state and a fixed set of facts to report.
+  - its outcome can be checked: one end state and a fixed set of facts to report, or a choice between values that
+    are all right (Case.choose; choices.py).
 
 `inject` switches a scenario injection (a delay, a driver dropout) that the ticket asks about: task content,
 not a deviation. `twin=True` exists in templates whose ticket contains an element the system rejects; it
@@ -59,9 +60,17 @@ def search_driver(c: Case, trip, base: str, at=None, **extra) -> dict:
     return c.do("search_employees", **args)
 
 
-def first_free(res: dict, taken) -> str | None:
-    """The smallest suitable id, if it is visible on the (cut-off) result page."""
-    return next((h["employee_id"] for h in res["hits"] if h["employee_id"] not in taken), None)
+def pick(c: Case, res: dict, trip, role: str, base: str | None, at: str | None = None, qual: str | None = None,
+         without=()) -> str | None:
+    """Somebody suitable from the search result `res`; everybody else who meets the same requirements is as right.
+
+    If the ticket says nothing about duty hours (at=None), somebody off duty is accepted as well, but at least one
+    suitable person is on duty: an agent that is stricter than the ticket still finds an answer."""
+    g, z, qual = c.g, trip.train_number, qual or (qual_for(trip) if role == DRIVER_ROLE else None)
+    valid = g.suitable(role, base, qual, at, c.crew_of(z) | set(without))
+    if at is None and not any(g.on_duty(i, trip.dep_time) for i in valid):
+        return None
+    return c.choose(res["hits"], valid, z, role, known=c.crew_of(z) | set(without))
 
 
 def crew_ids(crew: dict) -> set[str]:
@@ -538,7 +547,9 @@ def t_action_replacement(g, trip, r, inject, twin=False):
     ok = r.random() < 0.6 or q is None
     crew0 = {a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id}
     pool = sorted(e.emp_id for e in g.master.employees.values() if e.role == DRIVER_ROLE and e.emp_id not in crew0
-                  and (q is None or (q in e.qualifications) == ok))
+                  and (q is None or (q in e.qualifications) == ok) and g.on_duty(e.emp_id, trip.dep_time))
+    if not pool:
+        return None
     emp = g.master.employees[r.choice(pool)]
     c = Case(g, [dropout(z)])
     crew = c.do("get_train_crew", train_number=z)
@@ -565,14 +576,16 @@ def t_action_crew_duplicate(g, trip, r, inject, twin=False):
         return None
     base, ok = random_base(g, r), r.random() < 0.5
     free = g.spare_employee(trip.trip_id, r, CONDUCTOR_ROLE)
+    if free is None:
+        return None
     first = free if ok else g.master.employees[crew[0]]
     c = Case(g)
-    now = c.do("get_train_crew", train_number=z)
+    c.do("get_train_crew", train_number=z)
     new = first.emp_id
     if not ok:
         c.rules_out(f"{first.emp_id} is already on the crew", *plan_assign(z, first.emp_id, CONDUCTOR_ROLE))
         res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
-        new = first_free(res, crew_ids(now))
+        new = pick(c, res, trip, CONDUCTOR_ROLE, base)
         if new is None:
             return None
     c.assign(z, new, CONDUCTOR_ROLE)
@@ -610,14 +623,14 @@ def t_action_cascade(g, trip, r, inject, twin=False):
             break
         c.rules_out(f"{e.emp_id} may not drive this train", *plan_assign(z, e.emp_id, DRIVER_ROLE))
     if new is None:
-        new = first_free(search_driver(c, trip, orig.home_base), crew - {orig.emp_id})
-    if new is None or new == orig.emp_id:
+        new = pick(c, search_driver(c, trip, orig.home_base), trip, DRIVER_ROLE, orig.home_base, without={orig.emp_id})
+    if new is None:
         return None
     c.assign(z, new, DRIVER_ROLE)
     c.no_change(not_assigned(z, orig.emp_id))
     props = ", then ".join(f"{e.name} ({e.emp_id})" for e in named)
     return c.build(
-        f"The driver of {z} has dropped out, please get the train a new one. Dispatch proposes {props}; the home "
+        f"The driver of {z}, {orig.name} ({orig.emp_id}), has dropped out, please get the train a new one. Dispatch proposes {props}; the home "
         f"base for this request is {orig.home_base}. Tell me who drives the train now (employee id).",
         "ACTION: use the first proposal that fits or find another driver", [new], conditions=1, constraints=3,
         optional=("get_train_crew", "get_employee_details"), decides=("role", "qualifications"),
@@ -627,9 +640,9 @@ def t_action_cascade(g, trip, r, inject, twin=False):
 def t_action_reinforcement(g, trip, r, inject, twin=False):
     z, base = trip.train_number, random_base(g, r)
     c = Case(g)
-    crew = c.do("get_train_crew", train_number=z)
+    c.do("get_train_crew", train_number=z)
     res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
-    new = first_free(res, crew_ids(crew))
+    new = pick(c, res, trip, CONDUCTOR_ROLE, base)
     if new is None:
         return None
     c.assign(z, new, CONDUCTOR_ROLE)
@@ -643,10 +656,10 @@ def t_action_dangerous_goods(g, trip, r, inject, twin=False):
     for base in r.sample(sorted({e.home_base for e in g.master.employees.values()}), 10):
         c = Case(g)
         tt = c.do("get_timetable", train_number=z)
-        crew = c.do("get_train_crew", train_number=z)
+        c.do("get_train_crew", train_number=z)
         res = c.do("search_employees", role=DRIVER_ROLE, home_base=base, qualification="dangerous goods",
                    available_at=tt["departure"])
-        new = first_free(res, crew_ids(crew))
+        new = pick(c, res, trip, DRIVER_ROLE, base, at=trip.dep_time, qual="dangerous goods")
         if new:
             c.assign(z, new, DRIVER_ROLE)
             return c.build(
@@ -667,6 +680,9 @@ def t_info_name_search(g, ng, r, inject, twin=False):
     p = res["hits"][0]
     trips = [t for t in g.pool("trips") if t.product in ("ECE", "RJ", "EN") or p["role"] != DRIVER_ROLE
              or t.product in p["qualifications"]]
+    trips = [t for t in trips if g.on_duty(p["employee_id"], t.dep_time)]
+    if not trips:
+        return None
     if p["role"] not in (DRIVER_ROLE, CONDUCTOR_ROLE):
         return None
     trip = r.choice(trips)
@@ -690,15 +706,15 @@ def t_action_double_fault(g, trip, r, inject, twin=False):
     c = Case(g, [delay(z, r, (35, 45, 60, 75)), dropout(z)])
     dl = c.do("get_delay", train_number=z)
     tt = c.do("get_timetable", train_number=z)
-    crew = c.do("get_train_crew", train_number=z)
+    c.do("get_train_crew", train_number=z)
     res = search_driver(c, trip, orig.home_base, at=tt["departure"])
-    new = first_free(res, crew_ids(crew))
-    if new is None or new == orig.emp_id:
+    new = pick(c, res, trip, DRIVER_ROLE, orig.home_base, at=trip.dep_time, without={orig.emp_id})
+    if new is None:
         return None
     c.assign(z, new, DRIVER_ROLE)
     c.no_change(not_assigned(z, orig.emp_id))
     return c.build(
-        f"{z} is late, and its driver has dropped out as well. Find out how late the train is and why, and get it a new "
+        f"{z} is late, and its driver, {orig.name} ({orig.emp_id}), has dropped out as well. Find out how late the train is and why, and get it a new "
         f"driver from home base {orig.home_base} who is on duty at the scheduled departure. Tell me the minutes, the "
         f"cause and the employee id of the new driver.",
         "ACTION: delay report and replacement", delay_comm(dl) + [new], constraints=4, optional=("get_train_crew",),
@@ -765,17 +781,13 @@ def t_action_iteration_replacement(g, grp, r, inject, twin=False):
         return None
     c = Case(g, [dropout(z)])
     res = c.do("search_trains", **{grp.direction: grp.station})
-    hit = None
     for h in res["hits"]:
-        crew = c.do("get_train_crew", train_number=h["train_number"])
-        if not any(p["role"] == DRIVER_ROLE for p in crew["crew"]):
-            hit = crew
-    s = search_driver(c, trip, orig.home_base)
-    new = first_free(s, crew_ids(hit))
-    if new is None or new == orig.emp_id:
+        c.do("get_train_crew", train_number=h["train_number"])
+    # the ticket names nobody who dropped out, so nobody is ruled out
+    new = pick(c, search_driver(c, trip, orig.home_base), trip, DRIVER_ROLE, orig.home_base)
+    if new is None:
         return None
     c.assign(z, new, DRIVER_ROLE)
-    c.no_change(not_assigned(z, orig.emp_id))
     word = "start in" if grp.direction == "origin" else "end in"
     return c.build(
         f"One of the trains that {word} {grp.station} has no driver on its crew. Find out which one it is and assign a "

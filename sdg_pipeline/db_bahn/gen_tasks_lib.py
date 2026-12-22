@@ -401,14 +401,29 @@ class Gen:
                                      target.emp_id, target.home_base))
         return out
 
+    def on_duty(self, emp_id: str, at: str) -> bool:
+        if not hasattr(self, "_span"):
+            self._span = {s.emp_id: (s.start, s.end) for s in self.master.shifts}
+        return self._span[emp_id][0] <= at <= self._span[emp_id][1]
+
+    def suitable(self, role: str, base: Optional[str] = None, qualification: Optional[str] = None,
+                 at: Optional[str] = None, without=()) -> list[str]:
+        """Everybody who meets these requirements, from the world itself and without the cut of the search page."""
+        return sorted(i for i, e in self.master.employees.items()
+                      if e.role == role and (base is None or base.lower() in e.home_base.lower())
+                      and (qualification is None or qualification in e.qualifications)
+                      and (at is None or self.on_duty(i, at)) and i not in without)
+
     def spare_employee(self, trip_id: str, r: random.Random, role: str,
                        qualification: Optional[str] = None):
         """Rule-conform reference pick: matching role (+ product qualification for a train driver on
-        ICE/IC/EC), not already assigned to the trip. Returns None if no candidate exists."""
+        ICE/IC/EC), on duty at departure, not already assigned to the trip. None if no candidate exists."""
+        at = self.master.trips[trip_id].dep_time
         assigned = {a.emp_id for a in self.master.assignments if a.trip_id == trip_id}
         cands = sorted(e.emp_id for e in self.master.employees.values()
                        if e.role == role and e.emp_id not in assigned
-                       and (qualification is None or qualification in e.qualifications))
+                       and (qualification is None or qualification in e.qualifications)
+                       and self.on_duty(e.emp_id, at))
         return self.master.employees[r.choice(cands)] if cands else None
 
 

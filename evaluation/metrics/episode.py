@@ -24,11 +24,12 @@ from evaluation.metrics.items import Item, plan_item, revision_item, self_caused
 from evaluation.metrics.plans import (NO, UNCLEAR, YES, adherence, plan_quality, left_to_do, revision_missing,
                                       revision_quality, written_revision)
 from sdg_pipeline.db_bahn.action_injection import intended_calls
+from sdg_pipeline.db_bahn.choices import resolve
 
 # Verdicts that follow from what is not there: nobody has to read a plan to see them, so they need no validation
 OBVIOUS = ("no_plan", "plan_after_action", "beyond_plan", "no_revision")
 REACHED = ("detected", "late", "missed")
-FAMILIES = {"t_info": "information", "t_action": "change", "t_long": "long", "t_refusal": "refusal"}
+FAMILIES = {"t_goal": "goal only", "t_info": "information", "t_action": "change", "t_long": "long", "t_refusal": "refusal"}
 
 # The first point at which the target behaviour broke down, in the order used for ties within one turn
 CAUSES = ("stopped_after_plan", "no_plan", "wrong_plan", "missed_deviation", "missing_revision", "failed_revision", "unnecessary_revision",
@@ -100,6 +101,8 @@ def analyse(record: dict, key: dict, twin: dict | None = None, decisions: dict[s
             decided: list[Item] | None = None) -> dict:
     """One row. twin: the answer key of the unmanipulated twin of a manipulated task."""
     messages = record["messages"]
+    # the reference solution with the agent's own choice where several are right
+    key, twin = resolve(messages, key)[0], resolve(messages, twin)[0] if twin else None
     score = record.get("score") or {}
     solved = score.get("score") == 1.0
     tr, calls = parse_trace(messages), intended(messages)

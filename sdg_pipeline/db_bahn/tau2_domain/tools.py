@@ -323,8 +323,8 @@ class BahnTools(ToolKitBase):
                          name: Optional[str] = None) -> dict:
         """
         Searches employees by role, home base, qualification, shift availability and/or name.
-        At least one filter is required. Returns at most 10 hits, sorted by ascending employee id
-        (the first hit is the smallest id). Note: names are NOT unique — with several hits, narrow
+        At least one filter is required. Returns at most 10 hits, sorted by ascending employee
+        id. Note: names are NOT unique — with several hits, narrow
         down with further filters (home_base, role).
 
         Args:

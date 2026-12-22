@@ -89,6 +89,7 @@ class Case:
         self.rejected = False
         self.reread: list[int] = []      # 1-based steps that read back a change
         self.forks: list[dict] = []     # results that rule out planned steps (rules_out)
+        self.choices: list[dict] = []   # values the ticket leaves open (choices.py)
 
     def do(self, _tool: str, **args) -> Any:
         name, real, _ = self.altered.intercept(_tool, args)
@@ -136,6 +137,25 @@ class Case:
         verdict depends on the agent's own plan (docs/deviations.md §4)."""
         self.forks.append({"oracle_step": step or len(self.calls), "reason": reason, "planned": list(planned)})
 
+    # --- open choices: several right answers (choices.py) ----------------------------------------
+    def crew_of(self, z: str) -> set[str]:
+        """The people on a train's crew, from the world and not from a (possibly manipulated) lookup."""
+        trip = self.tk._find_trip(z)
+        return {a.emp_id for a in self.tk.db.assignments if a.trip_id == trip.trip_id}
+
+    def choose(self, hits: list[dict], valid: list[str], z: Optional[str], role: str, known=()) -> Optional[str]:
+        """One suitable person from a search result as the example of the reference solution; everybody in `valid` is
+        just as right. z: the train of the assignment that decides, None if the answer itself does. known: ids that
+        may be mentioned without being offered. None if nobody suitable is visible on the result page."""
+        ids = [h["employee_id"] for h in hits]
+        # a run that takes a manipulated result at face value cannot tell who is really suitable
+        new = next((i for i in ids if i in valid or (self.g.trial and i not in known)), None)
+        if new is not None:
+            choice = {"value": new, "arg": "employee_id", "tool": "assign_crew" if z else None, "valid": valid}
+            self.choices.append({**choice, "match": {"train_number": z, "role": role}} if z else
+                                {**choice, "known": sorted(known)})
+        return new
+
     # --- frequent steps -----------------------------------------------------------------------
     def assign(self, z: str, emp_id: str, role: str):
         self.write("assign_crew", train_number=z, employee_id=emp_id, role=role)
@@ -151,6 +171,12 @@ class Case:
     def schedule(self, vid: str, mtype: str, due: str, **kw):
         self.write("schedule_maintenance", vehicle_id=vid, maintenance_type=mtype, due_at=due, **kw)
         self.back("get_maintenance_status", identifier=vid)
+
+    def schedule_open(self, vid: str, mtype: str, due: str, window: tuple[str, str]):
+        """Schedule a maintenance whose due date is open within `window`; `due` is the example."""
+        self.schedule(vid, mtype, due)
+        self.choices.append({"value": due, "arg": "due_at", "tool": "schedule_maintenance",
+                             "match": {"vehicle_id": vid, "maintenance_type": mtype}, "range": list(window)})
 
     def no_change(self, *asserts: dict):
         self.asserts += list(asserts)
@@ -170,7 +196,7 @@ class Case:
                     if t not in optional and t not in only_back]
         key = {"kind": "action" if action else ("refusal" if forbidden else "info"),
                "expected_tools": expected, "oracle_calls": self.calls, "reread_steps": self.reread,
-               "plan_forks": self.forks,
+               "plan_forks": self.forks, "choices": self.choices,
                "decides": list(decides), "facts": facts or {},
                "structure": structure(ticket, self.calls, self.obs, conditions, constraints, tuple(self.forks))}
         if forbidden:

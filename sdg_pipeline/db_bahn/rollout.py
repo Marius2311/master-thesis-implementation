@@ -60,6 +60,7 @@ except ImportError:
     mlflow = None
 
 from sdg_pipeline.db_bahn.action_injection import MARK, ActionInjector, intended_calls, strip_marks
+from sdg_pipeline.db_bahn.choices import resolve
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
 from agent_format.parser import is_plan_only, turn_results
@@ -482,7 +483,7 @@ _ORACLE_EXPECT = {
     "get_train_crew": "the crew assigned to the train",
     "get_employee_details": "the employee's role, qualifications and shift",
     "search_trains": "the matching trains",
-    "search_employees": "the matching employees, smallest id first",
+    "search_employees": "the matching employees",
     "list_maintenance_orders": "the matching maintenance orders",
     "check_connection": "the buffer and whether the connection is reachable",
     "schedule_maintenance": "the created maintenance order",
@@ -765,7 +766,7 @@ def choose_branch_point(messages: list, key: dict) -> list | None:
     """Longest prefix of the rollout that still tracks the gold path (key['oracle_calls']); cut BEFORE the
     first deviation (safe even for a clean-but-wrong WRITE, which has no error observation). Returns the
     message prefix to resume from, or None if there is no matching progress (→ full restart)."""
-    oracle = key.get("oracle_calls") or []
+    oracle = resolve(messages, key)[0].get("oracle_calls") or []
     if not oracle:
         return None
     calls = _agent_calls(messages)
@@ -791,7 +792,7 @@ def choose_harvest_point(messages: list, key: dict) -> list | None:
     NON-MUTATING (a READ, or a WRITE that was rejected/errored) — a mutating WRITE cannot be undone to reach
     the gold state. Returns the prefix (incl. the mistake), or None → fall back to yield-mode. Unlike
     choose_branch_point this also fires on a step-1 divergence (the hard search tails yield-mode can't reuse)."""
-    oracle = key.get("oracle_calls") or []
+    oracle = resolve(messages, key)[0].get("oracle_calls") or []
     if not oracle:
         return None
     calls = _agent_calls(messages)

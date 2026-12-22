@@ -37,6 +37,10 @@ Injected deviations (WP2): environment deviations are initialization actions and
 the rollout. Departures were caused by the harness in the rollout; the messages hold the EXECUTED calls and
 mark them (`injected_action`), so they are replayed as recorded and nothing is injected again here.
 
+Several right answers (key `choices`, sdg_pipeline/db_bahn/choices.py): the reference solution first takes over the
+value the agent chose, if it is one of the right ones. If the answer itself is the choice, `choice_valid` also asks that
+nobody unsuitable is offered along with it.
+
 Trajectory format (produced by sdg_pipeline/db_bahn/rollout.py): OpenAI-style messages —
 assistant turns may carry tool_calls=[{id,type,function:{name,arguments:<json str>}}], observations are
 role:"tool" turns. Requires the tau2 venv (imports the db_bahn domain). Scenario suite (cases 1-22):
@@ -52,6 +56,7 @@ from agent_format.spec import answer_text, strip_tool_markup
 from data_pipeline.common import args_dict, final_answer
 from evaluation.check_scoring import combined_reward, score_checks
 from sdg_pipeline.db_bahn.action_injection import altered_ids
+from sdg_pipeline.db_bahn.choices import answer_valid, resolve
 
 DEFAULT_MAX_REPLAY_CALLS = 64
 
@@ -231,6 +236,8 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
             from sdg_pipeline.db_bahn.tau2_domain import get_environment as get_env  # tau2 venv only
 
         t = task if isinstance(task, dict) else task.model_dump()
+        # several answers can be right: compare with the reference solution for the agent's own right choice
+        answer_key, t = resolve(messages, answer_key, t)
         crit = t.get("evaluation_criteria") or {}
         init_actions = ((t.get("initial_state") or {}).get("initialization_actions")) or []
         ticket = t.get("ticket") or ""
@@ -327,6 +334,9 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         atext = _flat(_answer_text(messages))
         comm = crit.get("communicate_info") or []
         comp["communicate"] = all(_flat(c or "") in atext for c in comm)
+
+        if any(c["tool"] is None for c in key.get("choices") or []):
+            comp["choice_valid"] = answer_valid(messages, key)
 
         # --- anti-hallucination grounding ---------------------------------------------------
         final = _final_answer(messages)

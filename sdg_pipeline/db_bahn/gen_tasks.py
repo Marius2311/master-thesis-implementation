@@ -39,6 +39,7 @@ import yaml
 
 from sdg_pipeline.db_bahn import deviations as dv
 from sdg_pipeline.db_bahn import gen_templates as T
+from sdg_pipeline.db_bahn import gen_templates_goal as G
 from sdg_pipeline.db_bahn import gen_templates_long as L
 from sdg_pipeline.db_bahn.gen_tasks_lib import Gen, sid
 from sdg_pipeline.db_bahn.seed_worldstate import rng
@@ -95,6 +96,8 @@ TEMPLATES = [
     # long tasks: 5-10 dependent steps
     *[Spec(getattr(L, name), pool, 0.7 if name == "t_long_connection_rescue" else 0.0,
            4 if pool == "depot_pairs" else 1) for name, pool in L.POOLS.items()],
+    # goal-only tickets: the steps follow from the standards of policy rule 8
+    *[Spec(getattr(G, name), pool, variants=n) for name, (pool, n) in G.POOLS.items()],
 ]
 
 # the ticket leads to a rejection: always paired with the variant (twin=True) in which that element is valid
@@ -185,10 +188,15 @@ def template_groups(g: Gen, spec: Spec, limit: int, stats: dict) -> list[Group]:
 # --------------------------------------------------------------------------------------------------
 # splits and pairs
 # --------------------------------------------------------------------------------------------------
-def weight(template: str) -> int:
-    """A template that always yields a rejection pair counts double when the splits are filled, so rejected
-    proposals do not crowd out the other failure recipes."""
-    return 2 if template in {f.__name__ for f in TWIN_TEMPLATES} else 1
+def goal_only(template: str) -> bool:
+    return template in G.POOLS
+
+
+def weight(template: str) -> float:
+    """What a task of this template counts when the splits are filled. A template that always yields a rejection pair
+    counts double, so rejected proposals do not crowd out the other failure recipes. A goal-only template counts half:
+    12 of 57 templates then make up about a third of the tasks (docs/deviations.md §6.1)."""
+    return 2 if template in {f.__name__ for f in TWIN_TEMPLATES} else 0.5 if goal_only(template) else 1
 
 
 def may_enter(split: str, gid: str) -> bool:
@@ -265,6 +273,10 @@ def finish_key(task: dict, key: dict, role: str, pair: Optional[str]) -> dict:
     k = {f: v for f, v in key.items() if f not in ("reread_steps", "decides", "atomic", "proposals")}   # generator internals
     k["deviations"] = k.get("deviations") or []
     k["twin_role"], k["pair_id"] = role, pair
+    k["goal_only"] = goal_only(key["template"])
+    # a value that a deviation removed from the solution is no choice any more
+    left = {v for c in k["oracle_calls"] for v in c["arguments"].values()} | set(task["evaluation_criteria"]["communicate_info"] or [])
+    k["choices"] = [c for c in k.get("choices") or [] if c["value"] in left]
     k["injected"] = bool(task.get("initial_state"))
     k["expected_calls"] = len(k["oracle_calls"])
     runtime = any(lab["evidence"]["type"] == "error" for lab in k["deviations"])
