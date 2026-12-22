@@ -12,10 +12,11 @@ return. From the recorded path the module also derives the difficulty level by e
     return c.build(ticket, purpose, comm)
 
 Difficulty (docs/deviations.md §6), computed on the path without an injected deviation:
-    points = longest chain of dependent steps + conditions + (constraints - 1) + values to look up
+    points = longest chain of dependent steps + conditions + (constraints - 1) + values to look up + ruled-out steps
 A step depends on an earlier one if one of its arguments is not in the ticket and was returned by that
 earlier step, or if it reads back a change. Conditions and constraints are properties of the ticket and are
-declared by the template.
+declared by the template. Steps of a branch that a lookup rules out count too: deciding against a change takes
+the same plan as making it, and both outcomes of a ticket must be equally frequent in every split.
 """
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ def leaves(obj: Any):
         yield str(obj)
 
 
-def difficulty(ticket: str, calls: list[dict], obs: list, conditions: int, constraints: int) -> dict:
+def difficulty(ticket: str, calls: list[dict], obs: list, conditions: int, constraints: int, forks: tuple = ()) -> dict:
     """Points and level of a task from its reference path and its declared conditions and constraints."""
     low = ticket.lower()
     seen = [set(leaves(o)) for o in obs]
@@ -60,10 +61,11 @@ def difficulty(ticket: str, calls: list[dict], obs: list, conditions: int, const
         if c["name"] not in WRITE_TOOLS:  # reading back a change depends on it
             deps |= {i for i in range(j) if calls[i]["name"] in WRITE_TOOLS and _reads_back(c, calls[i], obs[i])}
         chain.append(1 + max((chain[i] for i in deps), default=0))
-    points = max(chain, default=0) + conditions + max(0, constraints - 1) + len(looked_up)
+    ruled_out = max((len(f["planned"]) - (len(calls) - f["oracle_step"]) for f in forks), default=0)
+    points = max(chain, default=0) + conditions + max(0, constraints - 1) + len(looked_up) + max(0, ruled_out)
     level = "easy" if points <= EASY_MAX else "medium" if points <= MEDIUM_MAX else "hard"
     return {"level": level, "points": points, "chain": max(chain, default=0), "conditions": conditions,
-            "constraints": constraints, "lookups": len(looked_up)}
+            "constraints": constraints, "lookups": len(looked_up), "ruled_out": max(0, ruled_out)}
 
 
 def _reads_back(read: dict, write: dict, result: Any) -> bool:
@@ -167,7 +169,7 @@ class Case:
                "expected_tools": expected, "oracle_calls": self.calls, "reread_steps": self.reread,
                "plan_forks": self.forks,
                "decides": list(decides), "facts": facts or {},
-               "difficulty": difficulty(ticket, self.calls, self.obs, conditions, constraints)}
+               "difficulty": difficulty(ticket, self.calls, self.obs, conditions, constraints, tuple(self.forks))}
         if forbidden:
             key["forbidden_tools"] = list(forbidden)
         return task, key

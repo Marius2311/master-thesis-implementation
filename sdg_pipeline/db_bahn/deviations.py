@@ -724,7 +724,7 @@ def _mismatched(master, t: dict, k: dict, cand: Cand, con: dict) -> tuple[dict, 
         "trigger": {"tool": con["tool"], "match": con["match"], "oracle_step": i}, "detect_oracle_step": i,
         "evidence": copy.deepcopy(con["evidence"]), "planned": planned, "impact": True,
         "subtlety": "subtle" if cand.subtle else "obvious", "delay": 0, "held_out": cand.recipe in HELD_OUT}]
-    add_position(k["deviations"], len(k["oracle_calls"]))
+    add_position(k["deviations"], len(calls))   # within the plan it upsets, not within the shortened path
     return t, k
 
 
