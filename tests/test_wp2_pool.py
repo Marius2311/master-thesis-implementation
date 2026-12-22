@@ -210,6 +210,13 @@ def test_levels_follow_the_points(wp2):
         assert k["level"] == d["level"] == ("easy" if d["points"] <= EASY_MAX else "medium" if d["points"] <= MEDIUM_MAX else "hard")
 
 
+def test_dev_and_test_never_share_a_task_across_pool_sizes(wp2, splits):
+    """The small pool's dev tasks calibrate the difficulty, so none may become a test task of the full pool."""
+    gid = {i: k["pair_id"] or i for i, k in wp2.items()}
+    for name, other in (("dev", "test"), ("test", "dev")):
+        assert all(gt.may_enter(name, gid[i]) and not gt.may_enter(other, gid[i]) for i in splits[name])
+
+
 # --- labels (sample, replayed independently) ------------------------------------------------------
 def test_labels_hold_on_replay_of_every_recipe(master, tasks, wp2, pairs):
     """The deviation fires at its trigger, is detectable from the stated evidence at its detect step, and

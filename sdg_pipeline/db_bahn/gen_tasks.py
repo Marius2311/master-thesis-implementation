@@ -178,6 +178,12 @@ def weight(template: str) -> int:
     return 2 if template in {f.__name__ for f in TWIN_TEMPLATES} else 1
 
 
+def may_enter(split: str, gid: str) -> bool:
+    """Dev and test draw from two fixed halves of the tasks, whatever the size of the pool. Otherwise a dev task
+    of the small pool, which calibrates the difficulty, could turn up in the test split of the full pool (D4)."""
+    return split not in ("test", "dev") or split == ("test" if rng(0, "half", gid).random() < 0.5 else "dev")
+
+
 def split_groups(groups: list[Group], sizes: dict, mix: dict, seed: int) -> dict[str, list[Group]]:
     """Every split gets at least one group of every template, then fills its share of every level, taking
     from the template it has the fewest of (a template with little variety is used up early, not repeated)."""
@@ -187,17 +193,24 @@ def split_groups(groups: list[Group], sizes: dict, mix: dict, seed: int) -> dict
     for name, xs in left.items():
         rng(seed, "split", name).shuffle(xs)
         assert len(xs) >= len(SPLITS), f"HARD-FAIL: template {name} has only {len(xs)} tasks for {len(SPLITS)} splits"
-    out = {s: [xs.pop() for _, xs in sorted(left.items())] for s in SPLITS}
+    out = {s: [] for s in SPLITS}
+    for s in SPLITS:
+        for name, xs in sorted(left.items()):
+            i = next((i for i, x in enumerate(xs) if may_enter(s, x.gid)), None)
+            assert i is not None, f"HARD-FAIL: template {name} has no task for {s}"
+            out[s].append(xs.pop(i))
     for s in SPLITS:
         used = Counter({x.template: weight(x.template) for x in out[s]})
         have = Counter(x.level for x in out[s])
 
         def take(level: Optional[str]) -> bool:
-            opts = [n for n, xs in left.items() if any(level in (None, x.level) for x in xs)]
+            def fits(x: Group) -> bool:
+                return level in (None, x.level) and may_enter(s, x.gid)
+            opts = [n for n, xs in left.items() if any(fits(x) for x in xs)]
             if not opts:
                 return False
             n = min(opts, key=lambda n: (used[n], rng(seed, "tie", s, n, used[n]).random()))
-            i = next(i for i, x in enumerate(left[n]) if level in (None, x.level))
+            i = next(i for i, x in enumerate(left[n]) if fits(x))
             x = left[n].pop(i)
             out[s].append(x)
             used[n] += weight(n)
