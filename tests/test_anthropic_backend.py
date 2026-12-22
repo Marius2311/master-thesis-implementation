@@ -120,7 +120,7 @@ def test_request_shape_and_signed_thinking_is_replayed_unchanged(api_stub, tasks
     assert q1["cache_control"] == {"type": "ephemeral"}                         # automatischer Breakpoint (Verlauf)
     assert q1["system"][0]["cache_control"] == {"type": "ephemeral"}            # fester Breakpoint (Tools + System)
     sys_text = q1["system"][0]["text"]
-    assert "function-calling interface" in sys_text and "<tools>" not in sys_text    # SYSTEM_TEMPLATE_NATIVE
+    assert "function-calling interface" in sys_text and "<tools>" not in sys_text    # agent_format native tool mode
     assert q1["tool_choice"] == {"type": "auto"}
     assert all({"name", "description", "input_schema"} <= set(t) for t in q1["tools"])
     # append-only: Aufruf 2 = Aufruf 1 + Anhang; System und Tools identisch

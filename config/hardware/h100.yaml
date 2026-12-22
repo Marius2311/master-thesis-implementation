@@ -1,9 +1,10 @@
-# Hardware profile: NVIDIA H100 80 GB (sm_90) — the machine for final training and evaluation.
+# Hardware profile: NVIDIA H100 NVL 96 GB (sm_90) — the machine for final training and evaluation.
 # All conditions and ablations of the final comparison run with THIS profile (implementation brief §2).
 # verified: false until each switch has passed a GPU smoke test on the H100; record the result in the
 # status log of docs/implementation-brief.md and then set it to true.
+# Checked so far (WP0 smoke, 2026-12-21, vLLM 0.33.0): the vllm switches. Still open: sft and grpo.
 name: h100
-gpu: NVIDIA H100 80GB (sm_90)
+gpu: NVIDIA H100 NVL 96GB (sm_90)
 verified: false
 vllm:
   flashinfer_sampler: true         # the sm_121 sampler race does not apply to sm_90
@@ -15,10 +16,10 @@ grpo:
   use_remove_padding: true         # packs sequences -> no padding waste
   micro_bs: 4                      # starting point; tune by smoke test (memory) before the final runs
   logprob_micro_bs: 4
-  rollout_gpu_memory_utilization: 0.45   # share of the 80 GB HBM for the colocated rollout vLLM
+  rollout_gpu_memory_utilization: 0.45   # share of the HBM for the colocated rollout vLLM
   memory:                         # GRPO preflight budget: gmu*total + actor + overhead < limit (HBM of one H100; host RAM is separate)
-    total_gb: 80
-    limit_gb: 76
+    total_gb: 93                   # what CUDA reports as usable on the 96 GB card (93.09 GiB in the WP0 smoke log)
+    limit_gb: 89
 merge:
   max_shard_size: 5GB
 serving:

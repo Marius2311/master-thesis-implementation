@@ -14,6 +14,8 @@ Scoring (all deterministic — the P0-1/P0-2 fixes; do NOT trust tau2's read-onl
   BOTH:
       actions_pass  : answer-key expected_tools ⊆ called tools (normalized set-membership, order-free)
       communicate   : every communicate_info string is a (case-insensitive) substring of assistant text
+                      OUTSIDE the format tags (plan/check/revise of agent_format; a plan's expectation
+                      is not a reported fact)
       grounding     : every entity-like token in the FINAL answer (ids, times, dates, train numbers)
                       appears in the grounding corpus = ticket + tool observations (+ tool-call args)
                       → hallucinated ids/times score 0.
@@ -37,6 +39,8 @@ import json
 import re
 import sys
 
+from agent_format.parser import parse_trace
+from agent_format.spec import answer_text, strip_tool_markup
 from data_pipeline.common import args_dict, final_answer
 
 DEFAULT_MAX_REPLAY_CALLS = 64
@@ -85,12 +89,14 @@ _TYPO_MAP = str.maketrans({" ": " ", " ": " ", " ": " ", " ": " ", "‑":
 
 
 def _visible(text) -> str:
-    """The graded part of one assistant turn: reasoning dropped, typographic variants normalized."""
-    return _strip_think(text).translate(_TYPO_MAP)
+    """The graded part of one assistant turn: reasoning and unparsed tool calls dropped (a call that was never
+    executed is neither an answer nor a reported fact), typographic variants normalized."""
+    return strip_tool_markup(_strip_think(text)).translate(_TYPO_MAP)
 
 
-def _assistant_text(messages: list[dict]) -> str:
-    return "\n".join(_visible(m.get("content")) for m in messages if m.get("role") == "assistant")
+def _answer_text(messages: list[dict]) -> str:
+    """Assistant text outside the format tags of agent_format (plan, check, revise)."""
+    return "\n".join(answer_text(_visible(m.get("content"))) for m in messages if m.get("role") == "assistant")
 
 
 def _final_answer(messages: list[dict]) -> str:
@@ -101,6 +107,16 @@ def _final_answer(messages: list[dict]) -> str:
         if m.get("role") == "assistant" and _visible(m.get("content")).strip():
             return _visible(m["content"])
     return ""
+
+
+def _completed(messages: list[dict]) -> bool:
+    """The episode ended with an answer: its last message is a visible assistant turn without a tool call. An
+    episode cut off by the context limit, max turns or the timeout ends with a tool result instead; one cut off
+    inside its reasoning leaves an unclosed <think>."""
+    last = messages[-1] if messages else {}
+    text = last.get("content") or ""
+    return (last.get("role") == "assistant" and not last.get("tool_calls") and bool(_visible(text).strip())
+            and not ("<think>" in text and "</think>" not in text))
 
 
 def _grounding_corpus(messages: list[dict], ticket: str) -> str:
@@ -139,13 +155,16 @@ def _grounding_pass(final_answer: str, corpus_norm: str) -> tuple[bool, list[str
 
 
 def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
-                     get_env=None, max_replay_calls: int = DEFAULT_MAX_REPLAY_CALLS) -> dict:
+                     get_env=None, max_replay_calls: int = DEFAULT_MAX_REPLAY_CALLS,
+                     cut_off: bool = False) -> dict:
     """Binary verified/not-verified for ONE trajectory. Never raises.
 
     Args:
         task: tau2 Task (pydantic) or plain dict with the same schema.
         messages: OpenAI-style message list (the full rollout).
         answer_key: our side-channel entry (expected_tools/kind/injected); optional but recommended.
+        cut_off: the harness knows that the last turn hit its token limit (not visible in the messages);
+            other cut-offs are recognized from the messages. A cut-off episode is never solved.
         get_env: callable(solo_mode=True) -> fresh tau2 Environment. Defaults to the db_bahn domain.
     """
     out = {"score": 0.0, "task_solved": 0.0, "turns_used": 0, "n_tool_calls": 0,
@@ -154,6 +173,8 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
            # wave 3 soft aux (never gating): efficiency vs the oracle path + parallel emission
            "parallel_max_calls_per_turn": 0, "efficiency_expected_calls": 0,
            "efficiency_call_ratio": 0.0, "efficiency_within_3x": 1.0,
+           # WP1 soft aux (never gating yet; O3 gates the CHECK score on it from WP3/WP6 on)
+           "format_valid": 0.0, "n_format_errors": 0,
            "components": {}, "error": None}
     try:
         if get_env is None:
@@ -236,8 +257,15 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         forb = set(key.get("forbidden_tools") or [])
         comp["no_forbidden"] = forb.isdisjoint(set(called)) if forb else True
 
+        # --- format of the target behavior (agent_format, O1): reported, not gating ----------
+        trace = parse_trace(messages)
+        out["format_valid"] = 1.0 if trace.format_valid else 0.0
+        out["n_format_errors"] = len(trace.format_errors)
+
         # --- communicate substrings ---------------------------------------------------------
-        atext = _assistant_text(messages).lower()
+        # graded on what the agent TELLS the user: the text outside plan/check/revise tags, so an
+        # expectation in a plan ("expect: 45 minutes delay") can never pass for a reported fact
+        atext = _answer_text(messages).lower()
         comm = crit.get("communicate_info") or []
         comp["communicate"] = all((c or "").translate(_TYPO_MAP).lower() in atext for c in comm)
 
@@ -248,6 +276,8 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         if missing:
             out["error"] = f"ungrounded_tokens: {missing[:5]}"
         comp["has_final_answer"] = bool(final.strip())
+        # `final` may fall back to a turn WITH tool calls, so it does not show that the episode was finished
+        comp["completed"] = _completed(messages) and not cut_off
 
         out["components"] = comp
         solved = all(comp.values())
