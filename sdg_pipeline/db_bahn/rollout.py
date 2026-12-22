@@ -62,9 +62,9 @@ except ImportError:
 from sdg_pipeline.db_bahn.action_injection import MARK, ActionInjector, intended_calls, strip_marks
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
-from agent_format.parser import turn_results
+from agent_format.parser import is_plan_only, turn_results
 from agent_format.prompt import build_system_prompt
-from agent_format.spec import TOOL_MARKUP_RE
+from agent_format.spec import CONTINUE_MESSAGE, TOOL_MARKUP_RE
 from data_pipeline.common import load_config
 from evaluation.trajectory_reward import score_trajectory
 
@@ -153,6 +153,10 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
             # extra template switches per model family (e.g. preserve_thinking), merged over the thinking flag
             payload["chat_template_kwargs"] = {"enable_thinking": cfg["enable_thinking"],
                                                **(cfg.get("chat_template_kwargs") or {})}
+        if cfg.get("keep_special_tokens"):
+            # models whose </think> and <tool_call> are special tokens (Qwen4): the server would drop them from the
+            # raw text, and every call would look like a plain answer
+            payload.update(skip_special_tokens=False, spaces_between_special_tokens=False)
         r = client.post(url, json=payload, headers=headers)
         if r.status_code >= 400:  # include the body — vLLM puts the actual reason there
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
@@ -162,6 +166,8 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
         choice = data["choices"][0]
         msg = choice["message"]
         content = msg.get("content") or ""
+        if cfg.get("keep_special_tokens"):
+            content = re.sub(r"(?:<\|(?:im_end|endoftext)\|>\s*)+$", "", content)
         # a server-side reasoning parser returns the thinking in its own field (vLLM >= 0.30 `reasoning`, older
         # `reasoning_content`) -> rewrap it inline so extract_think sees it like any other model's <think>.
         # Without a reasoning parser (all prompt-mode runs) the field is absent and nothing changes.
@@ -646,6 +652,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     finish = "max_turns"
     truncated = False
     tail_total = n_unparsed = 0
+    continued = False
     for _ in range(max_turns):
         if time.time() - t0 > rollout_timeout_s:
             finish = "timeout"
@@ -695,6 +702,13 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
         if fr == "refusal":  # Claude API safety decline (HTTP 200, stop_reason refusal) — not an answer
             finish = "refusal"
             break
+        # the plan alone, without the first call: go on once, the same for every model. The episode stays
+        # format-invalid (plan_without_call), so it never becomes training data. With a gate the turn was rejected.
+        if not lost and not continued and is_plan_only(clean, calls) \
+                and not any(m.get("tool_calls") for m in messages):
+            continued = True
+            messages.append({"role": "user", "content": CONTINUE_MESSAGE})
+            continue
         if not calls:
             if lost:  # the model wanted to act, nobody could read the call
                 finish = "tool_format_error"
@@ -714,6 +728,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     res = {"messages": messages, "score": score, "finish_reason": finish,
            "truncated": truncated, "degen": degen_stats(messages),
            "roleplay_tail_chars": tail_total, "n_unparsed_calls": n_unparsed,
+           **({"continued_after_plan": True} if continued else {}),
            "wall_s": round(time.time() - t0, 2)}
     if hasattr(teacher_call, "api_calls"):  # API backend: per-call token usage (cost) — absent on every other path
         res["api_calls"] = list(teacher_call.api_calls)
@@ -937,6 +952,9 @@ def main():
                          "model's own template renders the tools, the raw text comes back and is parsed here (JSON and "
                          "Qwen XML), so malformed calls are counted instead of dropped. Serve WITHOUT "
                          "--tool-call-parser/--reasoning-parser then; recorded as gen_params.tool_parser=client")
+    ap.add_argument("--keep-special-tokens", action="store_true",
+                    help="with --tool-parser client: ask vLLM for the text including special tokens. Needed for models "
+                         "whose </think> and <tool_call> are special tokens (Qwen4); recorded in gen_params")
     ap.add_argument("--backend", choices=("openai", "anthropic"), default="openai",
                     help="openai = OpenAI-compatible endpoint (vLLM, default); anthropic = Claude API via the "
                          "`anthropic` SDK (implies --native-tools, no sampling flags, needs --effort + ANTHROPIC_API_KEY; "
@@ -1101,6 +1119,8 @@ def main():
             teacher_cfg["native_tools"] = True
         if args.tool_parser == "client":
             teacher_cfg["tool_parser"] = "client"
+        if args.keep_special_tokens:
+            teacher_cfg["keep_special_tokens"] = True
     lock = threading.Lock()
     stats = {"n": 0, "verified": 0, "replan": 0, "turns": 0.0,
              "branched": 0, "emergent_rec": 0, "scripted_rec": 0,
@@ -1198,6 +1218,7 @@ def main():
                                                    "presence_penalty", "enable_thinking",
                                                    "legacy_stop", "max_tokens")},
                 # only when set -> records of runs without extra switches stay byte-identical
+                **({"keep_special_tokens": True} if teacher_cfg.get("keep_special_tokens") else {}),
                 **({"chat_template_kwargs": teacher_cfg["chat_template_kwargs"]}
                    if teacher_cfg.get("chat_template_kwargs") else {}),
                 **({"tool_mode": "native"} if teacher_cfg.get("native_tools") else {}),
@@ -1206,6 +1227,7 @@ def main():
                "wall_s": res["wall_s"],
                **({"api_calls": res["api_calls"]} if "api_calls" in res else {}),
                **({"usage": res["usage"]} if "usage" in res else {}),
+               **({"continued_after_plan": True} if res.get("continued_after_plan") else {}),
                **({"generation": res["generation"]} if "generation" in res else {}),
                "messages": res["messages"]}
         with lock:
