@@ -1,5 +1,6 @@
 """Training-data mode of the rollouts (sdg_pipeline/db_bahn/generation.py) with scripted teachers."""
 import json
+import os
 import subprocess
 import sys
 from argparse import Namespace
@@ -140,5 +141,11 @@ def test_every_oracle_trace_passes_the_gate(tasks, keys):
 
 def test_generation_refuses_the_test_split_and_evaluations(tmp_path):
     r = subprocess.run([sys.executable, "sdg_pipeline/db_bahn/rollout.py", "--generation", "--split", "test",
-                        "--output", str(tmp_path / "x.jsonl")], capture_output=True, text=True)
+                        "--output", str(tmp_path / "x.jsonl")], capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": "."})
     assert r.returncode != 0 and "never touch the test split" in r.stderr
+    from evaluation import eval_report
+    f = tmp_path / "gen.jsonl"
+    f.write_text(json.dumps({"task_id": "t", "sample_idx": 0, "generation": {}}) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="not an evaluation"):
+        eval_report.load(str(f))
