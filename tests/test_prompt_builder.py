@@ -63,27 +63,28 @@ def test_the_example_in_the_prompt_is_valid_format():
     ex = FORMAT_BLOCK.split("Example with placeholder tools", 1)[1]
     heads = re.findall(r"^\[message \d.*\]$", ex, flags=re.M)
     turns = re.split(r"^\[message \d.*\]$", ex.split("\n\nThink before each step")[0], flags=re.M)[1:]
-    assert len(turns) == 5
-    calls = ["find_item", "update_item", "unlock_item", "update_item", None]
+    calls = [["find_item", "list_stores"], ["move_item"], ["unlock_item"], ["move_item"], ["find_item"], []]
+    assert len(turns) == len(calls)
     msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
-    for i, (body, head, call) in enumerate(zip(turns, heads, calls)):
+    for i, (body, head, names) in enumerate(zip(turns, heads, calls)):
         # the call is named in the heading only: in the WP1 smoke a model copied "+ call X" from the message
         # text instead of calling the tool
-        assert (f"real tool call of {call}]" in head) if call else ("without a tool call" in head)
+        assert (f"of {' and '.join(names)}]" in head) if names else ("without a tool call" in head)
         assert "tool call" not in body and "+ call" not in body
         body = "\n".join(line.strip() for line in body.splitlines())
         m = {"role": "assistant", "content": body}
-        if call:
-            m["tool_calls"] = [{"id": f"t{i}", "type": "function", "function": {"name": call, "arguments": "{}"}}]
+        if names:
+            m["tool_calls"] = [{"id": f"t{k}", "type": "function", "function": {"name": n, "arguments": "{}"}}
+                               for k, n in enumerate(names)]
         msgs.append(m)
-        if call:
-            msgs.append({"role": "tool", "tool_call_id": f"t{i}",
-                         "content": '{"error": "ValueError: locked"}' if i == 1 else "{}"})
+        msgs += [{"role": "tool", "tool_call_id": f"t{k}",
+                  "content": '{"error": "ValueError: locked"}' if i == 1 else "{}"} for k in range(len(names))]
     tr = parse_trace(msgs)
     assert tr.format_valid, tr.format_errors
     assert not tr.behavior_flags, tr.behavior_flags
-    assert [c.verdict for c in tr.checks] == ["ok", "deviation", "ok", "ok"]
-    assert tr.final_answer.startswith("Item X is now done")
+    assert [c.verdict for c in tr.checks] == ["ok", "ok", "ok", "deviation", "ok", "ok", "ok"]
+    assert [c.step for c in tr.checks if c.think] == [3]
+    assert tr.final_answer.startswith("Item X is now in store S2")
 
 
 def test_format_block_carries_the_generic_behaviour_rules_removed_from_the_policy():

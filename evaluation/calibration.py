@@ -134,6 +134,8 @@ def main() -> None:
     for item in args.traces:
         name, path = item.rsplit("=", 1)
         recs = [json.loads(ln) for ln in open(path, encoding="utf-8")] if Path(path).exists() else []
+        if any("generation" in r for r in recs):   # selected with the answer key: says nothing about difficulty
+            raise SystemExit(f"{path} holds training-data rollouts (--generation), not an evaluation")
         models[name] = summarise(recs, keys, dev)
     res = {**json.loads(args.meta), "split": "dev", "targets": verdict(models.get(args.base), models.get(args.large)),
            "models": models}

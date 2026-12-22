@@ -605,3 +605,22 @@ def test_23c_format_validity_is_reported_but_does_not_gate_the_outcome(info_crew
     task, key, _zug, _zn, msgs = info_crew   # the old free-text "<plan>" is not the agent format
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 1.0 and r["format_valid"] == 0.0 and r["n_format_errors"] >= 1, r
+
+
+# --- equivalent sources and spelling (teacher comparison, 22 Dec 2026) ------------------------------
+def test_the_timetable_is_a_valid_source_for_the_next_stop():
+    from evaluation.trajectory_reward import _tools_missing
+    key = {"expected_tools": ["get_train_position", "get_delay"]}
+    assert _tools_missing(key, {"get_timetable", "get_delay"}, ["Ulm Hbf"]) == set()
+    assert _tools_missing(key, {"get_delay"}, ["Ulm Hbf"]) == {"get_train_position"}
+    assert _tools_missing(key, {"get_timetable"}, ["Ulm Hbf"]) == {"get_delay"}
+    # only the position tool shows that there is no report
+    assert _tools_missing(key, {"get_timetable", "get_delay"}, ["no position report"]) == {"get_train_position"}
+    # skipping the tool that holds the deviation would skip the deviation
+    dev = {**key, "deviations": [{"trigger": {"tool": "get_train_position"}}]}
+    assert _tools_missing(dev, {"get_timetable", "get_delay"}, ["Ulm Hbf"]) == {"get_train_position"}
+
+
+def test_a_space_before_a_bracket_does_not_make_another_station():
+    from evaluation.trajectory_reward import _flat
+    assert _flat("St. Gallen (CH)") == _flat("St. Gallen(CH)") != _flat("St. Gallen")

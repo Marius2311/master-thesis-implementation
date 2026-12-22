@@ -293,8 +293,73 @@ def test_for_each_names_exactly_one_tool():
         assert ("malformed_for_each" not in codes(tr.format_errors)) is ok, (action, tr.format_errors)
 
 
-def test_text_after_ok_inside_the_check_is_malformed():
-    assert "malformed_check" in _errors((A(PLAN2, D), ["{}"]), A('<check step="1">ok – as planned</check> x'))
+def test_a_comment_after_ok_is_allowed():
+    """Marius, 22 Dec 2026: "ok – 3 orders found" says the same as "ok"; a word glued to it is still malformed."""
+    assert not _errors((A(PLAN2, D), ["{}"]), A('<check step="1">ok – as planned</check> x'))
+    assert "malformed_check" in _errors((A(PLAN2, D), ["{}"]), A('<check step="1">okay then</check> x'))
+
+
+THINK = ("<plan>\n1. f_a() | expect: a list\n2. think: pick the smallest id | expect: one id\n"
+         "3. f_b(id) | expect: done\n4. answer with the id\n</plan>")
+
+
+def test_a_think_step_is_checked_before_the_next_call():
+    tr = parse_trace(episode((A(THINK, ("f_a", {})), ["{}"]),
+                             (A('<check step="1">ok</check><check step="2">ok – id 7</check>', ("f_b", {})), ["{}"]),
+                             A('<check step="3">ok</check> Id 7.')))
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
+    assert [(c.step, c.think, c.reason) for c in tr.checks] == [(1, False, ""), (2, True, "id 7"), (3, False, "")]
+    assert [a.step for a in tr.actions] == [1, 3]          # the think step takes no call
+    assert [s.kind for s in tr.plan] == ["call", "think", "call", "note"]
+
+
+def test_a_think_step_that_is_skipped_or_done_too_early_is_an_error():
+    skipped = _errors((A(THINK, ("f_a", {})), ["{}"]), (A('<check step="1">ok</check>', ("f_b", {})), ["{}"]),
+                      A('<check step="3">ok</check> x'))
+    assert skipped == ["missing_check"]
+    early = THINK.replace("1. f_a() | expect: a list\n2. think", "1. f_a() | expect: x\n2. f_c() | expect: x\n3. think") \
+        .replace("3. f_b", "4. f_b").replace("4. answer", "5. answer")
+    assert "check_wrong_step" in _errors((A(early, ("f_a", {})), ["{}"]),
+                                         (A('<check step="1">ok</check><check step="3">ok – 7</check>', ("f_c", {})), ["{}"]),
+                                         A('<check step="2">ok</check> x'))
+
+
+def test_a_think_step_may_deviate_and_may_open_a_revision():
+    tr = parse_trace(episode(
+        (A(THINK, ("f_a", {})), ["{}"]),
+        (A('<check step="1">ok</check><check step="2">deviation: plan_mismatch – nobody qualifies</check>\n'
+           '<revise from="3">\n3. think: which base is next | expect: one base\n4. f_a(base) | expect: a list\n</revise>\n'
+           '<check step="3">ok – base B</check>', ("f_a", {})), ["{}"]),
+        A('<check step="4">ok</check> x')))
+    assert tr.format_valid, tr.format_errors
+
+
+def test_a_revision_to_nothing_ends_the_plan():
+    """27B, 22 Dec 2026: after a refused change nothing is left to do; "3. nothing – ..." needs no expectation."""
+    tr = parse_trace(episode((A(PLAN2, D), ['{"error": "denied"}']), A(
+        '<check step="1">deviation: failure – denied</check>\n<revise from="2">\n2. nothing – no change is possible\n'
+        '</revise>\nNot changed.')))
+    assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
+
+
+def test_one_step_is_one_action():
+    """Marius, 22 Dec 2026: with several calls in a step, a check could not say which one deviated."""
+    two = "<plan>\n1. get_delay(A), get_delay(B) | expect: delays\n</plan>"
+    assert "several_calls_in_step" in _errors((A(two, D, D), ["{}", "{}"]), A('<check step="1">ok</check> x'))
+    for one in ("get_delay(train(s) from step 1)", "get_delay(first id of list_items(open))", "get_delay(A) for the hit(s)"):
+        assert "several_calls_in_step" not in _errors((A(f"<plan>\n1. {one} | expect: x\n</plan>", D), ["{}"]),
+                                                      A('<check step="1">ok</check> x'))
+
+
+def test_a_note_never_hides_a_tool_step_without_expectation():
+    for step in ("get_delay(A)", "no longer needed? get_delay(A)", "Set the order to done"):
+        assert "step_without_expect" in _errors((A(f"<plan>\n1. {step}\n</plan>", D), ["{}"]), A('<check step="1">ok</check> x'))
+
+
+def test_an_if_step_may_name_the_empty_case_first():
+    plan = ("<plan>\n1. get_delay(A) | expect: delay\n2. if it is on time: nothing, otherwise: set_status(A) | expect: set\n"
+            "3. get_delay(A) | expect: delay\n</plan>")
+    assert not _errors((A(plan, D), ["{}"]), (A('<check step="1">ok</check>', D), ["{}"]), A('<check step="3">ok</check> x'))
 
 
 def test_plan_after_the_first_action():

@@ -50,6 +50,8 @@ def load(path: str, max_sample: int | None = None) -> dict:
         if not line:
             continue
         r = json.loads(line)
+        if "generation" in r:   # selected with the answer key (rollout.py --generation): no evaluation result
+            raise SystemExit(f"{path} holds training-data rollouts (--generation), not an evaluation")
         if max_sample is not None and (r.get("sample_idx") or 0) >= max_sample:
             continue
         key = (r.get("task_id"), r.get("sample_idx"))

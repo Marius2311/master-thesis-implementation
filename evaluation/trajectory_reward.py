@@ -15,7 +15,8 @@ Scoring (all deterministic — the P0-1/P0-2 fixes; do NOT trust tau2's read-onl
   INFO tasks:
       no_write      : predicted DB hash == init-only hash (an info task must not mutate state)
   BOTH:
-      actions_pass  : answer-key expected_tools ⊆ called tools (normalized set-membership, order-free)
+      actions_pass  : answer-key expected_tools ⊆ called tools (normalized set-membership, order-free); the
+                      timetable counts as a source of the next stop in place of the position report
       communicate   : every communicate_info string is a (case-insensitive) substring of assistant text
                       OUTSIDE the format tags (plan/check/revise of agent_format; a plan's expectation
                       is not a reported fact)
@@ -100,6 +101,26 @@ def _visible(text) -> str:
     """The graded part of one assistant turn: reasoning and unparsed tool calls dropped (a call that was never
     executed is neither an answer nor a reported fact), typographic variants normalized."""
     return strip_tool_markup(_strip_think(text)).translate(_TYPO_MAP)
+
+
+def _flat(s: str) -> str:
+    """Lower case, no space before an opening bracket: "St. Gallen (CH)" is the station "St. Gallen(CH)"."""
+    return re.sub(r"\s+\(", "(", s.translate(_TYPO_MAP).lower())
+
+
+# The next stop follows from the position report as well as from the timetable (with the delay). Whether the agent
+# reports the right one is checked by `communicate`, so either tool is a valid source. Not for tasks about a missing
+# position report (only the position tool shows that there is none), and not where the position tool itself holds the
+# labelled deviation: skipping it would skip the deviation.
+_SAME_SOURCE = {"get_train_position": "get_timetable"}
+
+
+def _tools_missing(key: dict, called: set[str], comm: list[str]) -> set[str]:
+    missing = set(key.get("expected_tools") or []) - called
+    needed = {lab["trigger"]["tool"] for lab in key.get("deviations") or []}
+    if "no position report" not in comm:
+        missing -= {t for t in missing if t not in needed and _SAME_SOURCE.get(t) in called}
+    return missing
 
 
 def _answer_text(messages: list[dict]) -> str:
@@ -285,8 +306,7 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
             comp["no_write"] = pred_env.tools.db.get_hash() in gold_hashes
 
         # --- normalized action set-membership ----------------------------------------------
-        expected = set(key.get("expected_tools") or [])
-        comp["actions_pass"] = expected.issubset(set(called)) if expected else True
+        comp["actions_pass"] = not _tools_missing(key, set(called), crit.get("communicate_info") or [])
         # wave 3 (refusal tasks): tools the agent must NOT call (e.g. all WRITE tools). Empty
         # or absent => True. A call the harness altered is not the agent's own call.
         forb = set(key.get("forbidden_tools") or [])
@@ -300,9 +320,9 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         # --- communicate substrings ---------------------------------------------------------
         # graded on what the agent TELLS the user: the text outside plan/check/revise tags, so an
         # expectation in a plan ("expect: 45 minutes delay") can never pass for a reported fact
-        atext = _answer_text(messages).lower()
+        atext = _flat(_answer_text(messages))
         comm = crit.get("communicate_info") or []
-        comp["communicate"] = all((c or "").translate(_TYPO_MAP).lower() in atext for c in comm)
+        comp["communicate"] = all(_flat(c or "") in atext for c in comm)
 
         # --- anti-hallucination grounding ---------------------------------------------------
         final = _final_answer(messages)

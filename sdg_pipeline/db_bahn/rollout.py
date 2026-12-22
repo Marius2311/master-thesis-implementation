@@ -589,12 +589,14 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
 
 # --- the multi-turn rollout ------------------------------------------------------------------
 def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_timeout_s: float,
-                resume_messages: list | None = None, native: bool = False) -> dict:
+                resume_messages: list | None = None, native: bool = False, gate=None) -> dict:
     """One multi-turn rollout, scored by the verifier.
 
     resume_messages (A1 branch-on-failure): if given, the env state is reconstructed by replaying the
     prefix's assistant tool calls (mirrors trajectory_reward's replay), messages start from a copy of the
     prefix, and the teacher continues the tail. Default (None) = today's from-scratch behavior, untouched.
+    gate (--generation, sdg_pipeline/db_bahn/generation.py): checks each turn before it is executed; a rejected
+    turn is sampled again, and the episode ends as 'turn_rejected' when the resamples run out. Never in evals.
     native (--native-tools): system prompt without our tools block / format rule.
     In both modes a turn without a parsed call but with leftover tool markup ends as finish 'tool_format_error',
     not as a final answer; `n_unparsed_calls` counts every unreadable call of the episode, also in turns whose
@@ -650,29 +652,41 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
         if time.time() - t0 > rollout_timeout_s:
             finish = "timeout"
             break
-        try:
-            content, server_calls, fr = teacher_call(messages, tools)
-        except FatalApiError:  # account-level (key/balance/model): stop the run, never a record
-            raise
-        except Exception as e:  # HTTP 4xx/5xx, context overflow, transient server error — end this
-            finish = f"teacher_error:{type(e).__name__}: {str(e)[:120]}"  # rollout gracefully (score 0:
-            break                                       # `completed` is False), keep partial trace, don't abort
-        # wave 3: capture the reasoning and store it INLINE (canonical <think> rewrap). The same
-        # messages list is the next turn's context, so prior-turn think stays visible to the
-        # teacher — matching both the Qwen template's single-query behavior and what the student
-        # will see in training and at inference.
-        think, visible = extract_think(content)
-        clean, calls, tail_chars = parse_tool_calls(visible, server_calls)
+        rejected = False
+        for attempt in range(1 + (gate.resamples if gate else 0)):
+            try:
+                content, server_calls, fr = teacher_call(messages, tools)
+            except FatalApiError:  # account-level (key/balance/model): stop the run, never a record
+                raise
+            except Exception as e:  # HTTP 4xx/5xx, context overflow, transient server error — end this
+                # rollout gracefully (score 0: `completed` is False), keep partial trace, don't abort
+                finish = f"teacher_error:{type(e).__name__}: {str(e)[:120]}"
+                break
+            # wave 3: capture the reasoning and store it INLINE (canonical <think> rewrap). The same
+            # messages list is the next turn's context, so prior-turn think stays visible to the
+            # teacher — matching both the Qwen template's single-query behavior and what the student
+            # will see in training and at inference.
+            think, visible = extract_think(content)
+            clean, calls, tail_chars = parse_tool_calls(visible, server_calls)
+            if not server_calls:
+                calls = coerce_xml_args(calls, tools)
+            lost, rest = unparsed_calls(visible, calls)
+            if lost:
+                clean = rest
+            assistant = {"role": "assistant",
+                         "content": (f"<think>\n{think}\n</think>\n\n" if think else "") + clean}
+            if calls:
+                assistant["tool_calls"] = calls
+            rejected = bool(gate and gate.rejects(messages, assistant, fr, lost))
+            if not rejected:
+                break
+        if finish.startswith("teacher_error"):
+            break
+        if rejected:
+            finish = "turn_rejected"
+            break
         tail_total += tail_chars
-        if not server_calls:
-            calls = coerce_xml_args(calls, tools)
-        lost, rest = unparsed_calls(visible, calls)
-        if lost:
-            clean, n_unparsed = rest, n_unparsed + lost
-        assistant = {"role": "assistant",
-                     "content": (f"<think>\n{think}\n</think>\n\n" if think else "") + clean}
-        if calls:
-            assistant["tool_calls"] = calls
+        n_unparsed += lost
         if calls and fr not in ("length", "refusal"):
             injector.apply(assistant)
         messages.append(assistant)
@@ -942,6 +956,13 @@ def main():
     ap.add_argument("--max-turns", type=int, default=20)
     ap.add_argument("--max-regen", type=int, default=2, help="re-sample a failed rollout up to N times "
                                                             "(0 = single shot, for evals)")
+    ap.add_argument("--generation", action="store_true",
+                    help="training-data mode (generation.py): sample broken or dishonest turns again, go back to the last "
+                         "good step, keep the first usable trace. Selects with the answer key, so never for an evaluation; "
+                         "refuses --split test")
+    ap.add_argument("--turn-resamples", type=int, default=3, help="--generation: extra samples per turn")
+    ap.add_argument("--gen-segments", type=int, default=8,
+                    help="--generation: rollouts per task, counting those continued from a good prefix")
     ap.add_argument("--branch-on-fail", action="store_true",
                     help="A1: on a failed rollout, keep the gold-path prefix and resample only the tail")
     ap.add_argument("--branch-attempts", type=int, default=2,
@@ -966,6 +987,8 @@ def main():
     args = ap.parse_args()
     if args.tool_parser == "client" and (not args.native_tools or args.backend != "openai"):
         ap.error("--tool-parser client needs --native-tools and --backend openai")
+    if args.generation and args.split == "test":
+        ap.error("--generation selects with the answer key and must never touch the test split")
     extra_kwargs = None
     if args.chat_template_kwargs:
         try:
@@ -1143,7 +1166,10 @@ def main():
         tid, s = item
         task, key = tasks[tid], keys[tid]
         try:
-            res = solve_task(task, key, make_call_for(task, key), args, teacher_cfg)
+            solve = solve_task
+            if args.generation:
+                from sdg_pipeline.db_bahn.generation import solve_generation as solve
+            res = solve(task, key, make_call_for(task, key), args, teacher_cfg)
         except FatalApiError as e:  # account-level: every further request fails alike -> stop the run cleanly
             with lock:
                 if not fatal:
@@ -1182,6 +1208,7 @@ def main():
                "wall_s": res["wall_s"],
                **({"api_calls": res["api_calls"]} if "api_calls" in res else {}),
                **({"usage": res["usage"]} if "usage" in res else {}),
+               **({"generation": res["generation"]} if "generation" in res else {}),
                "messages": res["messages"]}
         with lock:
             if brake and str(rec["finish_reason"]).startswith(("teacher_error", "error")):
@@ -1279,4 +1306,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # generation.py imports this module by name; without the alias it would get a second copy with its own classes
+    sys.modules["sdg_pipeline.db_bahn.rollout"] = sys.modules[__name__]
     main()

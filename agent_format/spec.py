@@ -10,7 +10,9 @@ corpus (decision D3) — this module holds its vocabulary and syntax; docs/agent
     1. <action> | expect: <expected observation>
     2. for each <item> from step 1: <tool(arguments)> | expect: <expected observation per call>
     3. if <condition>: <tool(arguments)>, otherwise: <tool(arguments) or nothing> | expect: <...>
+    4. think: <what to work out from the results> | expect: <expected conclusion>
     </plan>
+    <check step="k">ok – <conclusion></check>          (a "think" step, before the next call)
     <check step="k">ok</check>          (the i-th call of a "for each" step k is checked as step="k.i")
     <check step="k">deviation: <kind> – <reason></check>
     <revise from="k">
@@ -47,10 +49,24 @@ IF_RE = re.compile(r"^if\b", re.IGNORECASE)
 # a comma does as well as the colon: the call is still unambiguous
 _IF_CASE_RE = re.compile(r"^if\b.*?[:,]\s*(?:then\s+)?([A-Za-z_]\w*)\s*\(", re.IGNORECASE)
 _OTHER_CASE_RE = re.compile(r"^[:,]?\s*([A-Za-z_]\w*)\s*\(")
-_NO_CALL_RE = re.compile(r"^[:,]?\s*(?:nothing|no\b[\w ]*\b(?:call|change|action)|skip|stop)\b", re.IGNORECASE)
+_NO_CALL_RE = re.compile(r"^[:,]?\s*(?:(?:do |then )?nothing|no\b[\w ]*\b(?:call|change|action)|skip|stop|decline|report|answer)\b",
+                         re.IGNORECASE)
+_IF_NO_CALL_RE = re.compile(r"^if\b.*?[:,]\s*(?:then\s+)?(?:do\s+)?nothing\b", re.IGNORECASE)
+# an internal action (Marius, 22 Dec 2026): the agent works something out before it goes on. Always marked, so that
+# it cannot be confused with a tool step described in prose
+THINK_RE = re.compile(r"^think\s*:\s*\S", re.IGNORECASE)
+# a step that is no action at all (answering, "nothing further"): passed over, it needs neither expectation nor check
+NOTE_RE = re.compile(r"^\(?\s*(?:answer|respond|report|tell|inform|state|summari[sz]e|decline|final answer|nothing|none|no|"
+                     r"do nothing|make no|done|stop|end|finish|cancel+ed|skip|skipped)\b", re.IGNORECASE)
+# ... or thinking that was not marked; only without an expectation, a step with one is read as an action
+_LOOSE_THINK_RE = re.compile(r"^(?:determine|identify|compare|pick|choose|select|evaluate|decide|analy[sz]e|count|"
+                             r"compute|conclude|assess)\b", re.IGNORECASE)
+# a tool call as the plans write it: name(arguments); names with "_", "." or inner capitals, so "hit(s)" is none
+_CALL_RE = re.compile(r"\b(?=\w*_|\w*\.\w|[a-z]+[A-Z])[A-Za-z_][\w.]*\(")
 _OTHERWISE_RE = re.compile(r"\b(?:otherwise|else)\b", re.IGNORECASE)
 STEP_NO_EXPECT_RE = re.compile(r"^\s*(\d+)\s*[.)]\s*(.+?)\s*$")
-CHECK_OK_RE = re.compile(r"^ok\.?$", re.IGNORECASE)
+# "ok", optionally with a comment ("ok – 3 orders found")
+CHECK_OK_RE = re.compile(r"^ok\b\s*(?:[.,;:–—(\-]\s*(.*))?$", re.IGNORECASE | re.DOTALL)
 # "deviation: <kind> – <reason>"; the separator may be an en/em dash, a hyphen or a colon
 # the kind is one or two words ("wrong_state", "wrong-state", "Wrong State"), read greedily before the
 # separator so a hyphenated kind is not cut at its hyphen
@@ -135,15 +151,40 @@ def _split_cases(action: str) -> list[str]:
     return cases + [action[start:]]
 
 
+def planned_calls(action: str) -> int:
+    """How many tool calls a step names, nested ones (a call as the argument of another) not counted."""
+    n, depth, i = 0, 0, 0
+    while i < len(action):
+        if depth == 0 and (i == 0 or not re.match(r"[\w.]", action[i - 1])) and (m := _CALL_RE.match(action, i)):
+            n, depth, i = n + 1, 1, m.end()
+            continue
+        depth = max(0, depth + {"(": 1, ")": -1}.get(action[i], 0))
+        i += 1
+    return n
+
+
+def step_kind(action: str, has_expect: bool) -> str:
+    """"call", "think" (an internal action with its own check) or "note" (no action, passed over)."""
+    if THINK_RE.match(action):
+        return "think"
+    if not re.search(r"\w_\w|\b\w+\([^)]", action) or (NOTE_RE.match(action) and not planned_calls(action)):
+        if NOTE_RE.match(action) or (not has_expect and _LOOSE_THINK_RE.match(action)):
+            return "note"
+    return "call"
+
+
 def if_tools(action: str) -> tuple[tuple[str, ...], bool] | None:
     """An "if" step -> (the tools of its cases, may the step pass without a call?). Every case holds exactly one
-    call; only the last may be "nothing", and a missing "otherwise" means nothing. None if malformed."""
-    cases, tools = _split_cases(action), []
+    call or "nothing", at least one a call, and a missing "otherwise" means nothing. None if malformed."""
+    cases, tools, nothing = _split_cases(action), [], False
     for i, case in enumerate(cases):
         case, last = case.strip(), i == len(cases) - 1
         conditional = bool(IF_RE.match(case.lstrip(":, ")))
         if i and last and _NO_CALL_RE.match(case):
-            return tuple(tools), True
+            return (tuple(tools), True) if tools else None
+        if (not i or conditional) and _IF_NO_CALL_RE.match(case.lstrip(":, ")) and not planned_calls(case):
+            nothing = True
+            continue
         if not i or conditional:
             tool = _only_tool(_IF_CASE_RE, case.lstrip(":, "))
         else:
@@ -151,7 +192,7 @@ def if_tools(action: str) -> tuple[tuple[str, ...], bool] | None:
         if tool is None or (i and not last and not conditional):
             return None
         tools.append(tool)
-    return tuple(tools), conditional
+    return (tuple(tools), conditional or nothing) if tools else None
 
 
 def normalize_kind(raw: str) -> str | None:

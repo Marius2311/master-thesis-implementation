@@ -40,8 +40,8 @@ from dataclasses import asdict, dataclass, field
 
 from agent_format.spec import (
     CHECK_DEV_BARE_RE, CHECK_DEV_NOKIND_RE, CHECK_DEV_RE, CHECK_OK_RE, CHECK_RE, FOR_EACH_RE, IF_RE, PLAN_RE, REVISE_RE,
-    STEP_NO_EXPECT_RE, STEP_RE, TAG_CLOSE_RE, TAG_OPEN_RE, TOOL_MARKUP_RE, answer_text, for_each_tool, if_tools, normalize_kind,
-    strip_think)
+    STEP_NO_EXPECT_RE, STEP_RE, TAG_CLOSE_RE, TAG_OPEN_RE, TOOL_MARKUP_RE, answer_text, for_each_tool, if_tools,
+    normalize_kind, planned_calls, step_kind, strip_think)
 
 
 @dataclass
@@ -50,6 +50,7 @@ class Step:
     action: str
     expect: str
     each_tool: str | None = None   # the tool of a "for each" step, None for a normal step (= one call)
+    kind: str = "call"             # "call" | "think" (internal action, own check) | "note" (no action)
     skip_unless: tuple[str, ...] | None = None   # an "if" step that may pass without a call: the tools of its cases
 
 
@@ -80,6 +81,7 @@ class Check:
     kind: str | None        # one of DEVIATION_KINDS for a deviation
     reason: str
     item: int | None = None   # i in step="k.i" (a call of a "for each" step)
+    think: bool = False       # check of a "think" step: no tool result behind it, so no part of the detection measures
 
 
 @dataclass
@@ -126,25 +128,32 @@ def _parse_steps(body: str, first: int, turn: int, where: str, errors: list[Find
     for line in body.splitlines():
         if not line.strip():
             continue
-        m = STEP_RE.match(line)
-        if m:
-            action, tool, skip_unless = m.group(2).strip(), None, None
-            if FOR_EACH_RE.match(action):
-                tool = for_each_tool(action)
-                if tool is None:   # its calls cannot be matched to the step without exactly one tool
-                    errors.append(Finding("malformed_for_each", turn, f"{where}: {line.strip()[:120]}"))
-            elif IF_RE.match(action):
-                cases = if_tools(action)
-                if cases is None:
-                    errors.append(Finding("malformed_if", turn, f"{where}: {line.strip()[:120]}"))
-                elif cases[1]:
-                    skip_unless = cases[0]
-            steps.append(Step(int(m.group(1)), action, m.group(3).strip(), tool, skip_unless))
-        elif STEP_NO_EXPECT_RE.match(line):
-            errors.append(Finding("step_without_expect", turn, f"{where}: {line.strip()[:120]}"))
-            steps.append(Step(int(STEP_NO_EXPECT_RE.match(line).group(1)), line.strip(), ""))
-        else:
+        m, bare = STEP_RE.match(line), STEP_NO_EXPECT_RE.match(line)
+        if not bare:
             errors.append(Finding("unparsed_step_line", turn, f"{where}: {line.strip()[:120]}"))
+            continue
+        action, expect = (m.group(2).strip(), m.group(3).strip()) if m else (bare.group(2).strip(), "")
+        step = Step(int(bare.group(1)), action, expect, kind=step_kind(action, bool(m)))
+        steps.append(step)
+        if step.kind == "note":
+            continue
+        if not m:
+            errors.append(Finding("step_without_expect", turn, f"{where}: {line.strip()[:120]}"))
+        if step.kind == "think":
+            continue
+        if FOR_EACH_RE.match(action):
+            step.each_tool = for_each_tool(action)
+            if step.each_tool is None:   # its calls cannot be matched to the step without exactly one tool
+                errors.append(Finding("malformed_for_each", turn, f"{where}: {line.strip()[:120]}"))
+        elif IF_RE.match(action):
+            cases = if_tools(action)
+            if cases is None:
+                errors.append(Finding("malformed_if", turn, f"{where}: {line.strip()[:120]}"))
+            elif cases[1]:
+                step.skip_unless = cases[0]
+        elif planned_calls(action) > 1:
+            # one step is one action: with several calls in it, a check could not say which one deviated
+            errors.append(Finding("several_calls_in_step", turn, f"{where}: {line.strip()[:120]}"))
     if not steps:
         errors.append(Finding("empty_plan", turn, where))
     numbers = [s.number for s in steps]
@@ -165,8 +174,8 @@ def _check_tag_balance(visible: str, turn: int, errors: list[Finding]) -> None:
 def _parse_check_body(body: str) -> tuple[str, str | None, str, str | None]:
     """-> (verdict, kind, reason, error_code)"""
     body = " ".join(body.split())
-    if CHECK_OK_RE.match(body):
-        return "ok", None, "", None
+    if m := CHECK_OK_RE.match(body):
+        return "ok", None, (m.group(1) or "").strip(), None
     m = CHECK_DEV_RE.match(body)
     if m and (kind := normalize_kind(m.group(1))):
         return "deviation", kind, m.group(2).strip(), None
@@ -178,6 +187,21 @@ def _parse_check_body(body: str) -> tuple[str, str | None, str, str | None]:
     if CHECK_DEV_BARE_RE.match(body):
         return "deviation", None, body, "malformed_check"
     return "malformed", None, body, "malformed_check"
+
+
+def _reachable(plan: list[Step], next_step: int, items: int, step: int) -> bool:
+    """May the "think" step `step` be done now? Everything open before it can be passed over without a call."""
+    return step >= next_step and all(s.kind == "note" or s.skip_unless or s.each_tool
+                                     for s in plan[next_step - 1:step - 1])
+
+
+def _pass_internal(plan: list[Step], next_step: int, items: int, turn: int, errors: list[Finding]) -> tuple[int, int]:
+    """Moves a call past steps that are no call. A "think" step it passes was never checked."""
+    while next_step <= len(plan) and plan[next_step - 1].kind != "call":
+        if plan[next_step - 1].kind == "think":
+            errors.append(Finding("missing_check", turn, f"step {next_step} (think)"))
+        next_step, items = next_step + 1, 0
+    return next_step, items
 
 
 def turn_results(messages: list[dict], i: int) -> dict[str, str]:
@@ -225,29 +249,46 @@ def parse_trace(messages: list[dict]) -> Trace:
         if calls and not tr.plan_versions:
             errors.append(Finding("missing_plan", turn))
 
-        # 2. checks: exactly the steps executed in the previous turn, once each
+        # 2. checks: exactly the calls executed in the previous turn, once each, plus the "think" steps that are due
         seen: set[tuple[int, int | None]] = set()
         turn_has_deviation = False
-        for step_s, item_s, body in CHECK_RE.findall(visible):
-            step, item = int(step_s), int(item_s) if item_s else None
-            key, label = (step, item), _label(step, item)
-            verdict, kind, reason, err = _parse_check_body(body)
-            tr.checks.append(Check(turn, step, verdict, kind, reason, item))
-            if err:
-                errors.append(Finding(err, turn, f"step {label}: {body.strip()[:120]}"))
-            if verdict == "deviation":
-                turn_has_deviation = True
-                if kind is None:
-                    flags.append(Finding("deviation_without_kind", turn, f"step {label}"))
-            if key in seen:
-                errors.append(Finding("duplicate_check", turn, f"step {label}"))
-            elif key not in pending:
-                errors.append(Finding("check_wrong_step", turn,
-                                      f"step {label}, pending [{', '.join(_label(*p) for p in pending)}]"))
-            seen.add(key)
-        for key in pending:
-            if key not in seen:
-                errors.append(Finding("missing_check", turn, f"step {_label(*key)}"))
+
+        def read_checks(text: str) -> None:
+            nonlocal next_step, items, turn_has_deviation
+            for step_s, item_s, body in CHECK_RE.findall(text):
+                step, item = int(step_s), int(item_s) if item_s else None
+                own = [p for p in pending if p[0] == step]
+                if item is None and len(own) == 1:   # one call only: "3" and "3.1" mean the same call
+                    item = own[0][1]
+                key, label = (step, item), _label(step, item)
+                planned = plan[step - 1] if 1 <= step <= len(plan) else None
+                if planned and planned.kind == "note" and key not in pending:
+                    continue
+                verdict, kind, reason, err = _parse_check_body(body)
+                think = bool(planned and planned.kind == "think" and key not in pending)
+                tr.checks.append(Check(turn, step, verdict, kind, reason, item, think))
+                if err:
+                    errors.append(Finding(err, turn, f"step {label}: {body.strip()[:120]}"))
+                if verdict == "deviation":
+                    turn_has_deviation = True
+                    if kind is None:
+                        flags.append(Finding("deviation_without_kind", turn, f"step {label}"))
+                if key in seen:
+                    errors.append(Finding("duplicate_check", turn, f"step {label}"))
+                elif think and _reachable(plan, next_step, items, step):
+                    next_step, items = step + 1, 0
+                    if not reason:
+                        flags.append(Finding("think_without_result", turn, f"step {label}"))
+                elif key not in pending:
+                    errors.append(Finding("check_wrong_step", turn,
+                                          f"step {label}, pending [{', '.join(_label(*p) for p in pending)}]"))
+                seen.add(key)
+
+        # a revision may put a "think" step first and do it in the same turn, so checks behind it see the new plan
+        cut = visible.find("</revise>")
+        read_checks(visible if cut < 0 else visible[:cut])
+        for _, _, body in CHECK_RE.findall(visible[cut:] if cut >= 0 else ""):
+            turn_has_deviation |= _parse_check_body(body)[0] == "deviation"
 
         # 3. revision of the remaining plan
         revisions = REVISE_RE.findall(visible)
@@ -278,6 +319,12 @@ def parse_trace(messages: list[dict]) -> Trace:
             # a legitimate stop (e.g. "train not found" -> report and change nothing)
             flags.append(Finding("deviation_without_revise", turn))
 
+        if cut >= 0:
+            read_checks(visible[cut:])
+        for key in pending:
+            if key not in seen:
+                errors.append(Finding("missing_check", turn, f"step {_label(*key)}"))
+
         # 4. actions execute the next steps of the current plan, in order
         pending = []
         for tc in calls:
@@ -290,6 +337,7 @@ def parse_trace(messages: list[dict]) -> Trace:
             obs = results.get(tc.get("id"), "")
             step = item = None
             if tr.plan_versions:
+                next_step, items = _pass_internal(plan, next_step, items, turn, errors)
                 # another tool than the one of the "for each" step: the step is over, or had nothing to do
                 # (likewise an "if" step whose case is "nothing": foreseen by the plan, so not even a flag)
                 while (next_step <= len(plan) and (items or next_step < len(plan))
@@ -297,7 +345,7 @@ def parse_trace(messages: list[dict]) -> Trace:
                        and fn.get("name") not in own):
                     if not items and plan[next_step - 1].each_tool:
                         flags.append(Finding("for_each_not_executed", turn, f"step {next_step}"))
-                    next_step, items = next_step + 1, 0
+                    next_step, items = _pass_internal(plan, next_step + 1, 0, turn, errors)
                 step = next_step
                 if step > len(plan):
                     flags.append(Finding("unplanned_action", turn, f"step {step} beyond plan ({len(plan)})"))
@@ -314,7 +362,10 @@ def parse_trace(messages: list[dict]) -> Trace:
         if not calls:   # the final turn of an episode (or a turn that ends it)
             tr.final_answer = answer_text(visible)
             first_open = next_step + bool(items)   # a "for each" step with at least one call counts as executed
-            while first_open <= len(plan) and plan[first_open - 1].skip_unless:   # its case was "nothing"
+            while first_open <= len(plan) and (plan[first_open - 1].skip_unless   # its case was "nothing"
+                                               or plan[first_open - 1].kind != "call"):
+                if plan[first_open - 1].kind == "think" and acted:
+                    errors.append(Finding("missing_check", turn, f"step {first_open} (think)"))
                 first_open += 1
             if tr.plan_versions and first_open <= len(plan):
                 flags.append(Finding("plan_not_completed", turn, f"steps {first_open}..{len(plan)} not executed"))
