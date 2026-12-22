@@ -40,7 +40,7 @@ def _verl_merge(worker_batches: list[list[dict]]) -> dict:
 def _fake_score(error=None, score=1.0):
     def fake(task, messages, answer_key=None, **kw):
         return {"score": score, "task_solved": score, "turns_used": 3, "n_tool_calls": 1, "n_tool_errors": 0,
-                "tool_calls_valid": 1.0, "n_plan_turns": 1, "replan_occurred": 0.0, "self_recovery": 0.0,
+                "tool_calls_valid": 1.0, "n_tool_turns": 1, "plan_revised": 0.0, "self_recovery": 0.0,
                 "parallel_max_calls_per_turn": 1, "efficiency_expected_calls": 1, "efficiency_call_ratio": 1.0,
                 "efficiency_within_3x": 1.0, "components": {"grounding": error is None}, "error": error}
     return fake

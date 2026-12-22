@@ -66,7 +66,7 @@ def main():
             d["err_finish"] += r.get("finish_reason") not in ("final_answer",)
             if r.get("injected"):
                 d["inj"] += 1
-                d["replan"] += s.get("replan_occurred", 0.0)
+                d["replan"] += s.get("plan_revised", 0.0)
 
     if not rows:
         print("no bake-off traces found")

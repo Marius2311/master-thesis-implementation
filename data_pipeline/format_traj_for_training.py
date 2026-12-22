@@ -73,7 +73,7 @@ def convert(rec: dict) -> dict | None:
             "injected": rec["injected"], "fault": rec.get("fault", "none"), "teacher": rec["teacher"],
             "expected_calls": rec.get("expected_calls", 0),
             "turns": rec["score"]["turns_used"], "n_tool_calls": rec["score"]["n_tool_calls"],
-            "replan": bool(rec["score"].get("replan_occurred")),
+            "replan": bool(rec["score"].get("plan_revised")),
             # B0/B2: self-correction. A B2-harvested trace ("recovery_mode":"harvest") kept the mistake +
             # its recovery — count it even when the mistake was a wrong-but-clean search (n_tool_errors==0,
             # which the verifier's self_recovery misses).

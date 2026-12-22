@@ -26,12 +26,12 @@ Scoring (all deterministic — the P0-1/P0-2 fixes; do NOT trust tau2's read-onl
   Graded assistant text = reasoning stripped + typographic space/hyphen variants mapped to ASCII
   (`_visible`), so "EC<U+202F>209" counts as "EC 209" for communicate AND is checked by grounding.
 
-score = 1.0 iff every applicable component passes. Aux: turns_used, n_tool_calls, n_tool_errors,
-tool_calls_valid, n_plan_turns, replan_occurred (injected & ≥2 planning turns; for runtime-fault
-tasks: ≥1 rejected tool call & ≥2 planning turns), components dict.
-CAUTION (implementation brief G5): n_plan_turns counts assistant turns WITH TOOL CALLS, not explicit
-plans, and replan_occurred is a coarse proxy that fires on almost every injected task. Neither measures
-planning or self-reflection; WP3 replaces them with per-step check scoring.
+score = outcome_score = 1.0 iff every applicable component passes. The checks of the agent are scored apart from it
+(WP3, evaluation/check_scoring.py): check_score, miss_rate, false_alarm_rate, the counts checks_tp/fn/fp/tn, and
+`checks` with every step and deviation. combined_reward = 0.5 outcome + 0.5 checks, 0 for an invalid format (O3);
+`score` stays the outcome until the training conditions choose their reward (WP6).
+Aux: turns_used, n_tool_calls, n_tool_errors, tool_calls_valid, n_tool_turns (assistant turns with tool calls),
+plan_revised (the agent wrote a <revise>), components dict.
 
 Injected deviations (WP2): environment deviations are initialization actions and behave in this replay as in
 the rollout. Departures were caused by the harness in the rollout; the messages hold the EXECUTED calls and
@@ -50,6 +50,7 @@ import sys
 from agent_format.parser import parse_trace
 from agent_format.spec import answer_text, strip_tool_markup
 from data_pipeline.common import args_dict, final_answer
+from evaluation.check_scoring import combined_reward, score_checks
 from sdg_pipeline.db_bahn.action_injection import altered_ids
 
 DEFAULT_MAX_REPLAY_CALLS = 64
@@ -214,13 +215,16 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         get_env: callable(solo_mode=True) -> fresh tau2 Environment. Defaults to the db_bahn domain.
     """
     out = {"score": 0.0, "task_solved": 0.0, "turns_used": 0, "n_tool_calls": 0,
-           "n_tool_errors": 0, "tool_calls_valid": 0.0, "n_plan_turns": 0,
-           "replan_occurred": 0.0, "self_recovery": 0.0,
+           "n_tool_errors": 0, "tool_calls_valid": 0.0, "n_tool_turns": 0,
+           "plan_revised": 0.0, "self_recovery": 0.0,
            # wave 3 soft aux (never gating): efficiency vs the oracle path + parallel emission
            "parallel_max_calls_per_turn": 0, "efficiency_expected_calls": 0,
            "efficiency_call_ratio": 0.0, "efficiency_within_3x": 1.0,
-           # WP1 soft aux (never gating yet; O3 gates the CHECK score on it from WP3/WP6 on)
+           # WP1: gates check_score and combined_reward (O3), never the outcome
            "format_valid": 0.0, "n_format_errors": 0,
+           # WP3: the outcome under its own name, the checks, and both together
+           "outcome_score": 0.0, "check_score": 0.0, "combined_reward": 0.0, "miss_rate": 0.0,
+           "false_alarm_rate": 0.0, "checks_tp": 0, "checks_fn": 0, "checks_fp": 0, "checks_tn": 0, "checks": {},
            "components": {}, "error": None}
     try:
         if get_env is None:
@@ -253,7 +257,7 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
                 continue
             tcs, altered = _tool_calls_of(m), altered_ids(m)
             if tcs:
-                out["n_plan_turns"] += 1
+                out["n_tool_turns"] += 1
                 out["parallel_max_calls_per_turn"] = max(out["parallel_max_calls_per_turn"], len(tcs))
             for tc in tcs:
                 if n_calls >= max_replay_calls:
@@ -336,14 +340,15 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
 
         out["components"] = comp
         solved = all(comp.values())
-        out["task_solved"] = out["score"] = 1.0 if solved else 0.0
-        injected = bool(key.get("injected")) or bool(init_actions)
-        # runtime-fault tasks (wave 2): the surprise is a REJECTED tool call, not a state injection
-        runtime_fault = key.get("fault") in ("runtime", "state+runtime")
-        out["replan_occurred"] = 1.0 if (
-            (injected and out["n_plan_turns"] >= 2)
-            or (runtime_fault and out["n_tool_errors"] >= 1 and out["n_plan_turns"] >= 2)
-        ) else 0.0
+        out["plan_revised"] = 1.0 if trace.revisions else 0.0
+        # --- the checks, step by step (WP3) ---------------------------------------------------
+        checks = score_checks(messages, key, solved)
+        out["checks"] = checks
+        out.update({k: float(checks[k]) for k in ("check_score", "miss_rate", "false_alarm_rate")})
+        out.update({f"checks_{k}": checks[k] for k in ("tp", "fn", "fp", "tn")})
+        # last, so that an exception above leaves no half-scored episode behind
+        out["task_solved"] = out["score"] = out["outcome_score"] = 1.0 if solved else 0.0
+        out["combined_reward"] = combined_reward(out["score"], out["check_score"], trace.format_valid)
         # self-recovery (B0 detector): a verified trace that hit >=1 tool error mid-way and still
         # reached 1.0 — i.e. the agent recovered from a failed call. Emergent-vs-scripted is split
         # downstream by `fault` (fault∈{none,state} = emergent; {runtime,state+runtime} = scripted).

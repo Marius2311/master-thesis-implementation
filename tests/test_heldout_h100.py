@@ -33,7 +33,7 @@ def rec(task="t1", sample=0, ok=True, truncated=False, finish="final_answer", th
     return {"task_id": task, "sample_idx": sample, "split": "heldout_eval", "teacher": "lbl", "template": template,
             "fault": fault, "truncated": truncated, "degen": {"think_ngram_dup_ratio": 0.0, "max_think_chars": 10},
             "roleplay_tail_chars": tail, "finish_reason": finish,
-            "score": {"score": 1.0 if ok else 0.0, "self_recovery": recovery, "replan_occurred": replan,
+            "score": {"score": 1.0 if ok else 0.0, "self_recovery": recovery, "plan_revised": replan,
                       "turns_used": turns},
             "messages": [{"role": "user", "content": "x"}, asst]}
 
