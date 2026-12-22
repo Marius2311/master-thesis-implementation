@@ -82,6 +82,7 @@ docs/*
 !docs/glossary-de-en.md
 !docs/agent-format.md
 !docs/deviations.md
+!docs/check-scoring.md
 
 # Docker
 docker/*.tar

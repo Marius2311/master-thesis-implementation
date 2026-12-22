@@ -60,7 +60,7 @@ def summary(recs: list[dict]) -> tuple[dict, dict]:
         st["truncated"] += bool(r.get("truncated"))
         st["degen"] += is_degenerate(r)
         st["roleplay_tail"] += (r.get("roleplay_tail_chars") or 0) > 0
-        st["replan"] += sc.get("replan_occurred", 0.0)
+        st["replan"] += sc.get("plan_revised", 0.0)
         st["turns"] += sc.get("turns_used", 0)
         tmpl_n[r["template"]] += 1
         tmpl_ok[r["template"]] += ok

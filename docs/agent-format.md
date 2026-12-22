@@ -99,7 +99,7 @@ Behaviour that is well-formed but questionable is reported separately as **behav
 
 ## 4. How the verifier uses the format
 
-- `format_valid` and `n_format_errors` are reported for every episode (also as GRPO reward keys). Until WP3/WP6 they do **not** gate the score; from then on, O3 sets the reward to 0 for an invalid format.
+- `format_valid` and `n_format_errors` are reported for every episode (also as GRPO reward keys). They never gate the outcome (`score`). An invalid format sets `check_score` and `combined_reward` to 0 (O3, `docs/check-scoring.md`).
 - The `communicate` criterion is graded only on the answer text **outside** the format tags. An expectation in a plan is a guess written before the observation and can never pass for a reported fact.
 - An episode counts as solved only if it **ended with an answer** (component `completed`): its last message is a visible assistant turn without a tool call. Episodes cut off by the context limit, the turn limit, the timeout or the token limit of a turn are never solved, even if the database state is already right.
 - Think blocks are stripped before parsing, so tags inside the reasoning do not count.

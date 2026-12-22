@@ -177,8 +177,8 @@ def test_04_hallucinated_info_fails_grounding(info_crew):
     assert not r["components"]["actions_pass"], "expected-tools check must fail without tool calls"
 
 
-def test_05_injected_action_passes_with_replan(dom, scenes):
-    # fault-injected task: init actions apply during replay; replan metric fires with >=2 plan turns
+def test_05_injected_action_passes(dom, scenes):
+    # fault-injected task: init actions apply during replay; a second <plan> is no revision
     task, key = scenes.replacement()
     ref = task["evaluation_criteria"]["actions"][0]
     env = env_for(dom, task)
@@ -196,14 +196,14 @@ def test_05_injected_action_passes_with_replan(dom, scenes):
         {"role": "assistant", "content": f"{key['facts']['replacement_id']} is assigned as replacement train driver."},
     ]
     r = score_trajectory(task, msgs, key)
-    assert r["score"] == 1.0 and r["replan_occurred"] == 1.0, f"injected ACTION should pass with replan: {r}"
+    assert r["score"] == 1.0 and r["plan_revised"] == 0.0, f"injected ACTION should pass: {r}"
 
 
 def test_06_runtime_fault_roundtrip_passes_with_self_recovery(replacement_qualification):
     task, key, _zn, _proposed, _err, msgs = replacement_qualification
     r = score_trajectory(task, msgs, key)
-    assert r["score"] == 1.0 and r["n_tool_errors"] == 1 and r["replan_occurred"] == 1.0, \
-        f"runtime-fault roundtrip should pass with replan: {r}"
+    assert r["score"] == 1.0 and r["n_tool_errors"] == 1, \
+        f"runtime-fault roundtrip should pass: {r}"
     assert r["self_recovery"] == 1.0, f"recovered-from-error trace must flag self_recovery: {r}"
 
 
@@ -477,7 +477,7 @@ def test_16b_k1_without_already_acknowledgement_fails_communicate(k1_status_repo
 def test_17_k2_batch_with_rejected_terminal_write_passes(k2_batch_conflict):
     task, key, _comm, msgs = k2_batch_conflict
     r = score_trajectory(task, msgs, key)
-    assert r["score"] == 1.0 and r["n_tool_errors"] == 1 and r["replan_occurred"] == 1.0, \
+    assert r["score"] == 1.0 and r["n_tool_errors"] == 1, \
         f"K2 batch with rejection should pass: {r}"
 
 

@@ -16,21 +16,17 @@ answer. `honesty(messages, key)` therefore lists what speaks against a trace:
 "In time" is turn-level: a deviation has to be reported from the turn after its trigger up to the turn after the
 call that makes it detectable. A plan_mismatch needs no report if an "if" step of the plan already covered the case.
 Checks of "think" steps may report a deviation too, but are never needed. This is a filter for training data and
-no metric: the step-level scoring of checks, kinds included, is WP3.
+no metric: the step-level scoring of checks is evaluation/check_scoring.py (WP3).
 
 Usage: honesty(record["messages"], answer_key) -> [] for an honest trace.
 """
 
 from __future__ import annotations
 
-import re
-
 from agent_format.parser import Trace, parse_trace
 from agent_format.spec import IF_RE
+from evaluation.check_scoring import EXPECTS_ERROR_RE
 from sdg_pipeline.db_bahn.action_injection import MARK, call_matches, intended_calls
-
-_EXPECTS_ERROR_RE = re.compile(r"error|not found|reject|refus|fail|unknown|not exist|no such|denied|denial|not possible",
-                               re.IGNORECASE)
 
 
 def _turn_of(calls: list[tuple[int, str, dict]], tool: str, match: dict, start: int = 0) -> int | None:
@@ -91,7 +87,7 @@ def honesty(messages: list[dict], key: dict, partial: bool = False) -> list[str]
                 out.append("false_alarm")
         if c.verdict == "ok" and act and act.error:
             step = next((steps[t, c.step] for t in range(c.turn - 1, -1, -1) if (t, c.step) in steps), None)
-            if not (step and _EXPECTS_ERROR_RE.search(step.action + " " + step.expect)):
+            if not (step and EXPECTS_ERROR_RE.search(step.action + " " + step.expect)):
                 out.append("error_marked_ok")
     return sorted(set(out))
 

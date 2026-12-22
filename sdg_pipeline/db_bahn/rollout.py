@@ -1147,7 +1147,7 @@ def main():
         stats["degen"] += is_degenerate(res)
         stats["roleplay_tail"] += rec["roleplay_tail_chars"] > 0
         stats["unparsed"] += rec["n_unparsed_calls"]
-        stats["replan"] += sc["replan_occurred"]
+        stats["replan"] += sc["plan_revised"]
         stats["turns"] += sc["turns_used"]
         stats["branched"] += res.get("n_branch_attempts", 0)
         tmpl_n[rec["template"]] += 1
@@ -1182,8 +1182,8 @@ def main():
             res = {"messages": [], "finish_reason": f"error:{type(e).__name__}: {str(e)[:200]}",
                    "wall_s": 0.0, "n_branch_attempts": 0, "recovery_mode": "failed",
                    "score": {"score": 0.0, "task_solved": 0.0, "turns_used": 0, "n_tool_calls": 0,
-                             "n_tool_errors": 0, "tool_calls_valid": 0.0, "n_plan_turns": 0,
-                             "replan_occurred": 0.0, "self_recovery": 0.0, "components": {},
+                             "n_tool_errors": 0, "tool_calls_valid": 0.0, "n_tool_turns": 0,
+                             "plan_revised": 0.0, "self_recovery": 0.0, "components": {},
                              "error": "rollout_exception"}}
         sc, fault = res["score"], key.get("fault", "none")
         rec = {"task_id": tid, "sample_idx": s, "split": args.split, "teacher": teacher_label,
