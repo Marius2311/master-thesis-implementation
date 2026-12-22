@@ -40,6 +40,8 @@ import numpy as np  # noqa: E402
 from evaluation.metrics.items import QUESTIONS  # noqa: E402
 
 TYPES = ("plan", "revision", "step", "self_caused")
+# Decided by Marius on 2026-12-22, before the labelling. Not options, so that they cannot follow the result.
+TARGETS = {("A", "rules"): 0.9, ("B", "judge"): 0.8}
 
 
 def _order(seed: int, item_id: str) -> str:
@@ -187,10 +189,13 @@ def agreement(labels: list[dict], key: list[dict], judge: dict[str, str]) -> dic
     return out
 
 
-def to_markdown(res: dict, target: float) -> str:
+def to_markdown(res: dict) -> str:
     head = ["Compared", "Measure", "Cases", "Agreement", "95% interval", "Kappa", "Yes instead of no", "No instead of yes"]
     lines = ["# Validation of the rules and the judge", "",
-             f"Target: at least {target:.0%} agreement with the manual labels.", "",
+             *(f"- Target for the {what} on set {name}: at least {t:.0%} agreement with the manual labels. "
+               + ("No labels yet." if not (c := res[name][what].get("all")) else
+                  f"{'Reached' if c['agreement'] >= t else 'Missed'} ({c['agreement']:.0%} of {c['n']} cases).")
+               for (name, what), t in TARGETS.items()), "",
              "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for name, what, label in (("A", "rules", "Set A: rules against manual labels"), ("A", "judge", "Set A: judge against manual labels"),
                               ("A", "judge_against_rules", "Set A: judge against rules"), ("B", "judge", "Set B: judge against manual labels")):
@@ -228,7 +233,6 @@ def main() -> None:
     a.add_argument("--labels", required=True, type=Path)
     a.add_argument("--key", required=True, type=Path)
     a.add_argument("--judge", required=True, type=Path)
-    a.add_argument("--target", type=float, default=0.9, help="fixed before the labelling")
     a.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
     if args.cmd == "decided":
@@ -244,7 +248,7 @@ def main() -> None:
         print(f"set A: {len(sets['A'])}, set B: {len(sets['B'])} {dict(Counter((i['type'], i['run'], judge[i['id']]) for i in sets['B']))} -> {args.out}")
         return
     res = agreement(_load(args.labels), _load(args.key), judge)
-    text = to_markdown(res, args.target)
+    text = to_markdown(res)
     print(text)
     if args.out:
         args.out.write_text(json.dumps(res, indent=1), encoding="utf-8")

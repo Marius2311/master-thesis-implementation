@@ -94,7 +94,9 @@ def test_agreement_per_set_measure_and_direction():
     assert a["judge_against_rules"]["all"]["agreement"] == 1 and "rules" not in b
     assert b["judge"]["step"]["n"] == 1 and b["judge"]["step"]["too_strict"] == 1
     assert a["rules"]["all"]["ci95"] == pytest.approx([0.596, 0.982], abs=0.001)
-    assert "Target: at least 90%" in to_markdown(out, 0.9)
+    text = to_markdown(out)
+    assert "rules on set A: at least 90% agreement with the manual labels. Reached (90% of 10" in text
+    assert "judge on set B: at least 80% agreement with the manual labels. Missed (0% of 1" in text
     assert kappa([("yes", "yes")] * 3) is None
     with pytest.raises(SystemExit, match="key file"):
         agreement([{"id": "zz", "label": "yes"}], key, judge)

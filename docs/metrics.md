@@ -89,7 +89,7 @@ Neither the rules nor the judge are trusted without a check. Marius labels 100 c
 - **Self-caused deviations** are in set B because the judge decides them alone.
 - **Blind:** the page mixes both sets and shows what the judge sees. Set, model and verdicts are only in `label_key.jsonl`; do not open it, the report or `decisions.jsonl` before the labelling.
 - **Result:** share of equal answers with a 95% interval (Wilson), Cohen's kappa and the direction of the errors, per set and measure. "Not sure" is counted but does not enter the agreement. With 50 cases the interval is wide: 45 of 50 equal answers give 79% to 96%. The values per measure (about 12 to 17 cases) only show where errors concentrate.
-- **Target:** at least 90% agreement per set (proposed, not confirmed by Marius yet). It is fixed before the labelling. If it is missed, the criterion or question that causes the errors is corrected, and the check is repeated with new cases.
+- **Target** (decided by Marius on 2026-12-22, before the labelling): at least 90% agreement for the rules on set A and 80% for the judge on set B. The judge has the lower one because it only gets the hard cases; in AgentJudgeBench (arXiv 2608.26623), the best judge agreed with humans on 79% of the hard cases. The judge's agreement on set A is reported without a target. If a target is missed, the criterion or question that causes the errors is corrected, and the check is repeated with new cases.
 - **No number that used the judge is a thesis result before this is done.**
 
 ## 6. Isolated planning test
