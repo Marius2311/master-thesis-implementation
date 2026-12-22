@@ -187,6 +187,12 @@ class FatalApiError(RuntimeError):
     request would fail the same way, and error records would be counted as done by a resume."""
 
 
+class ServerUnavailable(RuntimeError):
+    """The model server failed (--generation). Nothing is written for the task, so a resume repeats it; in a run of
+    many hours one crash would otherwise mark thousands of tasks as done and failed."""
+
+
+SERVER_ERROR_STREAK = 5    # tasks in a row that hit a failing server -> stop, exit 3
 API_THINKING = {"type": "adaptive", "display": "summarized"}   # thinking ON (adaptive), summary visible
 API_ERROR_STREAK = 10   # error rollouts in a row (API backend) = systematic outage -> stop without writing them
 _CACHE = {"type": "ephemeral"}                                  # 5-min prompt cache (kept warm by the eval traffic)
@@ -919,6 +925,27 @@ def solve_task(task: dict, key: dict, make_call, args, teacher_cfg) -> dict:
     return best
 
 
+def mixed_order(ids: list[str], keys: dict, n: int | None = None) -> list[str]:
+    """The tasks in rounds over the templates, twins next to each other, each round in a fixed random order. With `n`
+    the first n tasks, plus the partner of the last one if the cut would separate a pair."""
+    from sdg_pipeline.db_bahn.seed_worldstate import rng
+    groups: dict[str, list[str]] = {}
+    for t in sorted(ids):
+        groups.setdefault(keys[t].get("pair_id") or t, []).append(t)
+    seen: Counter = Counter()
+    order = []
+    for g in sorted(groups, key=lambda g: (rng(0, "order", g).random(), g)):
+        template = keys[groups[g][0]]["template"]
+        order.append((seen[template], len(order), groups[g]))
+        seen[template] += 1
+    out: list[str] = []
+    for _, _, members in sorted(order):
+        if n and len(out) >= n:
+            break
+        out += members
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="Multi-turn teacher rollouts against the db_bahn sandbox")
     ap.add_argument("--config", default="config/pipeline_config.yaml")
@@ -972,8 +999,8 @@ def main():
                     help="schedule: task = all k samples of a task in a row (default, historical); round = sample 0 "
                          "for ALL tasks, then sample 1, ... -> an aborted run (e.g. API balance) leaves r complete "
                          "rounds over every task (clean pass^r via eval_report --max-sample r); RESUME fills the rest; "
-                         "mixed = task, but the tasks in a fixed random order with both twins in a row, so an "
-                         "interrupted data generation already holds complete pairs of every template")
+                         "mixed = task, but one twin pair of every template after the other, so --n-tasks and an "
+                         "interrupted data generation give complete pairs of every template")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--max-turns", type=int, default=20)
     ap.add_argument("--max-regen", type=int, default=2, help="re-sample a failed rollout up to N times "
@@ -1061,7 +1088,9 @@ def main():
         if not split_ids:
             ap.error(f"no valid task ids in {args.task_ids_file}")
         print(f"task-ids-file: {len(split_ids)} tasks selected (subset of --split {args.split})")
-    if args.n_tasks and args.stratify:
+    if args.order == "mixed":
+        split_ids = mixed_order(split_ids, keys, args.n_tasks)
+    elif args.n_tasks and args.stratify:
         by_tpl = {}
         for tid in split_ids:
             by_tpl.setdefault(keys[tid]["template"], []).append(tid)
@@ -1076,10 +1105,6 @@ def main():
         split_ids = picked
     elif args.n_tasks:
         split_ids = split_ids[:args.n_tasks]
-
-    if args.order == "mixed":
-        from sdg_pipeline.db_bahn.seed_worldstate import rng
-        split_ids = sorted(split_ids, key=lambda t: (rng(0, "order", keys[t].get("pair_id") or t).random(), t))
 
     teacher_label = args.teacher_name or ("oracle" if args.dry_run else
                                           "oracle_broken" if args.dry_run_broken else
@@ -1166,6 +1191,7 @@ def main():
     # wording, 429 storm after all SDK retries, network down): drop the held rows, stop, exit 3 -> RESUME continues.
     brake = teacher_cfg is not None and teacher_cfg.get("backend") == "anthropic"
     pending_err = []
+    server_errors, streak = [], [0]       # --generation: tasks left out because the server failed
 
     def emit(rec, res):
         """Write one record + update the counters (caller holds the lock)."""
@@ -1213,6 +1239,14 @@ def main():
                     print(f"  ABBRUCH (API, Account-Ebene): {e}")
                 pending_err.clear()   # held error rows of the same outage are never written
             stop.set()
+            return
+        except ServerUnavailable as e:
+            with lock:
+                server_errors.append(str(e))
+                streak[0] += 1
+                if streak[0] >= SERVER_ERROR_STREAK and not stop.is_set():
+                    print(f"  STOP: {streak[0]} tasks in a row hit a failing server: {e}")
+                    stop.set()
             return
         except Exception as e:  # per-request isolation (trace_capture lesson): never kill the pool
             res = {"messages": [], "finish_reason": f"error:{type(e).__name__}: {str(e)[:200]}",
@@ -1264,6 +1298,7 @@ def main():
             for held in pending_err:       # a non-error rollout followed -> those were isolated errors: keep them
                 emit(*held)
             pending_err.clear()
+            streak[0] = 0
             emit(rec, res)
 
     try:
@@ -1281,6 +1316,10 @@ def main():
               f"(keine Fehlerzeilen geschrieben -> RESUME=1 setzt nach der Ursache fort)\n"
               f"  vollstaendige Runden: {rounds} von {args.k} (alle Tasks mit sample_idx < {rounds})"
               + (f" -> eval_report.py --max-sample {rounds}" if 0 < rounds < args.k else ""))
+        sys.exit(3)
+    if server_errors:
+        print(f"\nINCOMPLETE -> {out_path}: {stats['n']} tasks written, {len(todo) - stats['n']} open, because the server "
+              f"failed ({server_errors[-1]}). The same command continues.")
         sys.exit(3)
 
     n = max(1, stats["n"])

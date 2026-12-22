@@ -39,6 +39,9 @@ Two training stages, both grounded in the same domain:
 
 ## Architecture
 
+> **Since 22 Dec 2026 the SFT data comes from `ops/generate_sft.sh`** ([docs/training-data.md](docs/training-data.md)): one
+> teacher run, one data set per variant, custom domain only. The three-leg path described below is the former one.
+
 Generate tasks whose correct answer is **known by construction**, let a strong teacher solve them
 against the *real* tools with thinking enabled, and keep only trajectories a deterministic verifier
 confirms. Before the student sees them, the verified German trajectories are **capped per template

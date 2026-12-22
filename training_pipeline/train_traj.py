@@ -146,7 +146,7 @@ def main():
         legs = {}
         for ex in exs:
             ids, labels = build_masked_labels(tok, ex["messages"], max_len=args.max_seq_len,
-                                              final_turns_only=final_turns_only)
+                                              final_turns_only=final_turns_only, tools=ex.get("tools"))
             if len(ids) >= args.max_seq_len:      # truncated -> mask likely broken, drop
                 dropped += 1
                 continue
