@@ -100,8 +100,8 @@ class Lab:
         self.server: subprocess.Popen | None = None
         self.served = None
         self.rows: dict[str, list[dict]] = {}
-        self.stage, self.expected_left = "", 0
-        self.started = time.time()
+        self.stage = ""
+        self.seed = SEED
 
     # --- log and progress ---
     def say(self, text: str) -> None:
@@ -243,7 +243,7 @@ class Lab:
                        "--api-base", f"http://localhost:{self.a.port}/v1", "--split", "dev", "--order", "round",
                        "--task-ids-file", str(part.with_suffix(".ids")), "--k", str(k), "--max-regen", "0", "--max-turns", "20",
                        "--max-tokens-per-turn", "3072", "--rollout-timeout-s", "1800", "--request-timeout-s", "1800",
-                       "--concurrency", str(slots // len(parts) + (i < slots % len(parts)) or 1), "--seed", str(SEED),
+                       "--concurrency", str(slots // len(parts) + (i < slots % len(parts)) or 1), "--seed", str(self.seed),
                        "--output", str(part), *rules.rollout_flags(sampling, changes)]
                 procs.append(subprocess.Popen(cmd, cwd=REPO, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL))
             try:
@@ -475,6 +475,30 @@ def replay(work: Path) -> None:
     print(f"written: {work / 'report.md'}")
 
 
+def start(a: argparse.Namespace, work: Path, now: str) -> Lab | None:
+    """The lab of a work folder, or None if the folder is in use or belongs to another version."""
+    lock = open(work / ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"another run is active in {work}")
+        return None
+    stamp = work / "version.txt"
+    if stamp.exists() and stamp.read_text().strip() != now:
+        print(f"WORK belongs to another version, use a new folder.\nthere: {stamp.read_text().strip()}\nnow:   {now}")
+        return None
+    stamp.write_text(now + "\n")
+    os.environ["DB_BAHN_DATA"] = str(Path(a.data).resolve())
+    settings = work / "settings.json"
+    if settings.exists():       # the split into processes decides which file holds a rollout, so it must not change
+        a.shards = json.loads(settings.read_text())["shards"]
+    write_atomic(settings, json.dumps(vars(a), indent=1))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # so that `finally` stops the server
+    lab = Lab(a)
+    lab.lock = lock
+    return lab
+
+
 def version(data: Path, a: argparse.Namespace) -> str:
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip()
     h = hashlib.sha256()
@@ -484,8 +508,8 @@ def version(data: Path, a: argparse.Namespace) -> str:
     return f"commit {commit or 'unknown'} pool {h.hexdigest()[:16]} models {' '.join(models)} tickets {a.n_tasks or 'all'}"
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def arguments(doc: str) -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work", required=True)
     ap.add_argument("--data", required=True, help="the task pool")
     ap.add_argument("--student", required=True)
@@ -501,27 +525,17 @@ def main() -> int:
     ap.add_argument("--n-tasks", type=int, default=None, help="only this many dev tickets (to test the script itself)")
     ap.add_argument("--n-boot", type=int, default=rules.N_BOOT)
     ap.add_argument("--poll", type=float, default=5.0, help="seconds between two looks at the processes")
-    a = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    a = arguments(__doc__).parse_args()
     work = Path(a.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    lock = open(work / ".lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print(f"another run is active in {work}")
+    now = version(Path(a.data), a)
+    lab = start(a, work, now)
+    if lab is None:
         return 1
-    now, stamp = version(Path(a.data), a), work / "version.txt"
-    if stamp.exists() and stamp.read_text().strip() != now:
-        print(f"WORK belongs to another version, use a new folder.\nthere: {stamp.read_text().strip()}\nnow:   {now}")
-        return 1
-    stamp.write_text(now + "\n")
-    os.environ["DB_BAHN_DATA"] = str(Path(a.data).resolve())
-    settings = work / "settings.json"
-    if settings.exists():       # the split into processes decides which file holds a rollout, so it must not change
-        a.shards = json.loads(settings.read_text())["shards"]
-    write_atomic(settings, json.dumps(vars(a), indent=1))
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # so that `finally` stops the server
-    lab = Lab(a)
     lab.say(f"start: {now}")
     try:
         lab.stage = "stage 0 of 4: quick check of every setting"

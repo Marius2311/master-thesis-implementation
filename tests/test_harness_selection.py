@@ -116,6 +116,63 @@ def test_flags():
     assert set(S.CANDIDATES + S.REFERENCES) - {"no_thinking"} == set(AIDS)
 
 
+# --- the follow-up (ops/harness_followup.py) ------------------------------------------------------------------------
+class FakeLab:
+    """Answers run() from invented gains and remembers what was asked for."""
+    def __init__(self, work, gain, teacher=0.9):
+        import argparse
+        self.a, self.work, self.gain = argparse.Namespace(student="s", teacher="t", n_boot=300), work, gain
+        self.stage, self.seed, self.runs, self.teacher = "", 0, [], teacher
+
+    def say(self, text):
+        pass
+
+    def name(self, model, sampling, changes):
+        return f"{model}_{sampling}_{'+'.join(changes) or 'plain'}"
+
+    def run(self, model, sampling, changes, k):
+        self.runs.append((model, changes, k, self.seed))
+        return rows(self.teacher if model == "t" else 0.4 + sum(self.gain.get(c, 0) for c in changes), k=k)
+
+
+def main_run(path, changes):
+    (path / "rows").mkdir(parents=True)
+    (path / "chosen.json").write_text(json.dumps({"sampling": "t0.6", "changes": changes}))
+    (path / "rows/t_t0.6_plain.json").write_text(json.dumps(rows(0.9, k=2)))
+    return path
+
+
+@pytest.mark.parametrize("before, gain, final, n_runs", [
+    ([], {"plan_status": 0.01, "final_check": 0.01}, [], 2),                                         # stays below the bar
+    ([], {"plan_status": 0.05, "final_check": 0.05}, ["plan_status", "final_check"], 5),
+    ([], {"plan_status": 0.0, "final_check": 0.1}, ["final_check"], 5),                              # one adds nothing
+    (["examples"], {"plan_status": 0.05, "final_check": 0.05}, ["plan_status", "final_check", "examples"], 5),
+])
+def test_follow_up(tmp_path, before, gain, final, n_runs):
+    from ops.harness_followup import FOLLOWUP_SEED, follow_up
+    from ops.harness_selection import SEED
+    lab = FakeLab(tmp_path, gain)
+    res = follow_up(lab, main_run(tmp_path / "main", before), 8)
+    assert res["chosen"]["changes"] == final == json.loads((tmp_path / "chosen.json").read_text())["changes"]
+    assert len(set(lab.runs)) == n_runs and lab.runs[0][1] == tuple(before)
+    assert FOLLOWUP_SEED != SEED
+    assert {(m, k, seed) for m, _, k, seed in lab.runs} <= {("s", 8, FOLLOWUP_SEED), ("t", 2, SEED)}
+    assert (res["teacher"] is not None) == bool(set(final) - set(before))
+
+
+def test_follow_up_waits_for_the_main_run(tmp_path):
+    import fcntl
+
+    from ops.harness_followup import finished
+    main = main_run(tmp_path / "main", [])
+    assert not finished(main)
+    (main / "result.json").write_text("{}")
+    with open(main / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert not finished(main)
+    assert finished(main)
+
+
 # --- the whole script ----------------------------------------------------------------------------------------------------
 
 

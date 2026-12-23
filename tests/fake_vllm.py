@@ -54,6 +54,8 @@ def answer(req, seed):
     # good or bad is decided by the ticket and the seed of the first turn, which the model "remembers" in its plan
     p = BASE + sum(GAINS.get(n, 0) for n in setting(req))
     bad = "(unsure)" in json.dumps(msgs[2:]) if turns else random.Random(f"{ticket}{seed}").random() > p
+    if turns and "plan_status" in setting(req):      # seen from the second turn on: it can turn a bad run into a good one
+        bad = bad and random.Random(f"{ticket}later").random() > GAINS.get("plan_status", 0)
     oracle = make_oracle(task, key)
     for i in turns:
         oracle(msgs[:i], [])

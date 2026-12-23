@@ -38,5 +38,5 @@ if [ ! -f "$DATA/.complete" ] && [ -z "${TASKS_DIR:-}" ]; then
     || { echo "building the pool failed, see $WORK/pool.log"; exit 1; }
   touch "$DATA/.complete"
 fi
-exec "$TAU2PY" ops/harness_selection.py --work "$WORK" --data "$DATA" --student "$STUDENT" --teacher "$TEACHER" \
+exec "$TAU2PY" "${SCRIPT:-ops/harness_selection.py}" --work "$WORK" --data "$DATA" --student "$STUDENT" --teacher "$TEACHER" \
   --vllm "$VLLM_BIN" --port "${PORT:-8000}" "$@"
