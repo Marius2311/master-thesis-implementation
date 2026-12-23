@@ -164,6 +164,8 @@ def test_the_example_is_right_and_right_people_are_on_duty(dom, keys):
     for i, k in keys.items():
         for c in k["choices"]:
             assert is_valid(c, c["value"]), i
+            # a change that turned out to be in place already leaves nothing to choose
+            assert c["tool"] is None or any(o["name"] == c["tool"] and o["arguments"][c["arg"]] == c["value"] for o in k["oracle_calls"]), i
             if c["tool"] == "assign_crew":
                 assert {staff[e].role for e in c["valid"]} == {c["match"]["role"]}, i
                 seen += 1
@@ -259,3 +261,17 @@ def test_onward_travel_may_be_worked_out_from_the_delays(tasks, keys):
         rec = _run(t, k, t, {**k, "oracle_calls": path})
         assert score_trajectory(t, rec["messages"], k)["score"] == score, (i, len(path))
         assert plan_quality(parse_trace(rec["messages"]), k)[0] == verdict, len(path)
+
+
+def test_assigning_a_named_person_who_is_off_duty_fails(tasks, keys):
+    """The system accepts the change, so only the grading can tell that policy rule 3 was broken."""
+    seen = set()
+    for i, k in sorted(keys.items()):
+        fork = next((f for f in k["plan_forks"] if "is not on duty" in f["reason"]), None)
+        if not fork or k["facts"].get("assigned") is not False or k["twin_role"] == "manipulated" or k["template"] in seen:
+            continue
+        seen.add(k["template"])
+        assert _run(tasks[i], k, tasks[i], k)["score"]["score"] == 1.0, i
+        rash = {**k, "plan_forks": [], "oracle_calls": k["oracle_calls"] + fork["planned"]}
+        assert _run(tasks[i], k, tasks[i], rash)["score"]["score"] == 0.0, i
+    assert seen == {"t_action_replacement", "t_info_name_search"}

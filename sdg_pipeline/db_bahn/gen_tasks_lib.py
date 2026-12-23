@@ -415,18 +415,6 @@ class Gen:
                       and (qualification is None or qualification in e.qualifications)
                       and (at is None or self.on_duty(i, at)) and i not in without)
 
-    def spare_employee(self, trip_id: str, r: random.Random, role: str,
-                       qualification: Optional[str] = None):
-        """Rule-conform reference pick: matching role (+ product qualification for a train driver on
-        ICE/IC/EC), on duty at departure, not already assigned to the trip. None if no candidate exists."""
-        at = self.master.trips[trip_id].dep_time
-        assigned = {a.emp_id for a in self.master.assignments if a.trip_id == trip_id}
-        cands = sorted(e.emp_id for e in self.master.employees.values()
-                       if e.role == role and e.emp_id not in assigned
-                       and (qualification is None or qualification in e.qualifications)
-                       and self.on_duty(e.emp_id, at))
-        return self.master.employees[r.choice(cands)] if cands else None
-
 
 def off_shift_trains(db: BahnDB) -> list[str]:
     span = {s.emp_id: (s.start, s.end) for s in db.shifts}

@@ -11,8 +11,8 @@ from __future__ import annotations
 from sdg_pipeline.db_bahn.gen_case import Case, delay_comm, is_open, most_urgent
 from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, oc, qual_for
 from sdg_pipeline.db_bahn.gen_templates import (
-    PLAN_START, TECH, crew_ids, delay, driver_of, dropout, due_date, not_assigned, pick, plan_assign,
-    plan_schedule, random_base, search_driver)
+    PLAN_START, TECH, candidate, crew_ids, delay, driver_of, dropout, due_date, not_assigned, pick,
+    plan_assign, plan_schedule, random_base, search_driver, unmet)
 from sdg_pipeline.db_bahn.tau2_domain.tools import DRIVER_ROLE
 
 OTHER_CAUSES = [c for c in DELAY_CAUSES if c != TECH]
@@ -149,7 +149,7 @@ def t_long_lookalike_train(g: Gen, pair, r, inject, twin=False):
         return None
     c.schedule(m["vehicle_id"], "inspection", due)
     c.do("get_train_crew", train_number=want)
-    res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
+    res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base, available_at=tts[want]["departure"])
     new = pick(c, res, pair.trip_a if want == a else pair.trip_b, CONDUCTOR_ROLE, base)
     if new is None:
         return None
@@ -160,7 +160,7 @@ def t_long_lookalike_train(g: Gen, pair, r, inject, twin=False):
         f"due on {due}, and one more conductor from home base {base}. For the other one I only need the current delay with "
         f"its cause. Tell me which train is which, the vehicle id and the employee id of the conductor.",
         "LONG: tell two similar train numbers apart", [want, m["vehicle_id"], new] + delay_comm(dl), conditions=1,
-        constraints=3, optional=("get_train_crew",), decides=("destination",))
+        constraints=3, optional=("get_train_crew",), decides=("destination", "departure", "shift"))
 
 
 def t_long_namesake_assignment(g: Gen, trip, r, inject, twin=False):
@@ -273,27 +273,28 @@ def t_long_crew_request_mixed(g: Gen, trip, r, inject, twin=False):
     z, orig, q = trip.train_number, driver_of(g, trip), qual_for(trip)
     if orig is None:
         return None
-    crew0 = {a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id}
     have = sorted(a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id and a.role == CONDUCTOR_ROLE)
-    ok = q is None or r.random() < 0.5
-    pool = sorted(i for i, e in g.master.employees.items() if e.role == DRIVER_ROLE and i not in crew0
-                  and (q is None or (q in e.qualifications) == ok) and g.on_duty(i, trip.dep_time))
-    if not pool:
+    emp = candidate(g, trip, r, DRIVER_ROLE, "ok" if r.random() < 0.5 else r.choice(["qual", "shift"] if q else ["shift"]))
+    if emp is None:
         return None
-    emp, there = g.master.employees[r.choice(pool)], g.master.employees[have[0]]
+    there = g.master.employees[have[0]]
     base = random_base(g, r)
     c = Case(g)
+    dep = c.do("get_timetable", train_number=z)["departure"]
     c.do("get_train_crew", train_number=z)
     driver = oc("assign_crew", train_number=z, employee_id=emp.emp_id, role=DRIVER_ROLE)
-    extra = [oc("search_employees", role=CONDUCTOR_ROLE, home_base=base), *plan_assign(z, "<first free hit>", CONDUCTOR_ROLE)]
+    extra = [oc("search_employees", role=CONDUCTOR_ROLE, home_base=base, available_at=dep),
+             *plan_assign(z, "<first free hit>", CONDUCTOR_ROLE)]
     c.rules_out(f"{there.emp_id} is already on the crew", oc("get_employee_details", employee_id=emp.emp_id), driver,
                 oc("assign_crew", train_number=z, employee_id=there.emp_id, role=CONDUCTOR_ROLE), *extra)
     p = c.do("get_employee_details", employee_id=emp.emp_id)
+    why = unmet(p, trip, DRIVER_ROLE, dep)
+    ok = why is None
     if ok:
         c.write("assign_crew", train_number=z, employee_id=emp.emp_id, role=DRIVER_ROLE)
     else:
-        c.rules_out(f"{emp.emp_id} lacks the qualification {q}", driver, *extra)
-    res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
+        c.rules_out(why, driver, *extra)
+    res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base, available_at=dep)
     new = pick(c, res, trip, CONDUCTOR_ROLE, base)
     if new is None:
         return None
@@ -303,8 +304,8 @@ def t_long_crew_request_mixed(g: Gen, trip, r, inject, twin=False):
         f"Please update the crew of {z}. {emp.name} ({emp.emp_id}) is to join as second train driver, as far as the rules "
         f"allow it. {there.name} ({there.emp_id}) is to be on board as conductor. And the train gets another conductor "
         f"from home base {base}, in addition to those it has. Tell me for each of the three how it stands, with the "
-        f"employee ids.", "LONG: three crew requests with different outcomes", comm, conditions=2, constraints=3,
-        decides=("role", "qualifications", "employee_id"), facts={"driver_ok": ok, "home_base": p["home_base"]})
+        f"employee ids.", "LONG: three crew requests with different outcomes", comm, conditions=2, constraints=4,
+        decides=("role", "qualifications", "employee_id", "departure", "shift"), facts={"driver_ok": ok, "home_base": p["home_base"]})
 
 
 def t_long_one_driver_two_trains(g: Gen, pair, r, inject, twin=False):

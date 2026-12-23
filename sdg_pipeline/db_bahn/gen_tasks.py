@@ -318,8 +318,9 @@ def finish_key(task: dict, key: dict, role: str, pair: Optional[str]) -> dict:
     k["match_id"], k["selection"] = key.get("match_id"), key.get("selection")
     k["goal_only"] = goal_only(key["template"])
     # a value that a deviation removed from the solution is no choice any more
-    left = {v for c in k["oracle_calls"] for v in c["arguments"].values()} | set(task["evaluation_criteria"]["communicate_info"] or [])
-    k["choices"] = [c for c in k.get("choices") or [] if c["value"] in left]
+    left = {(c["name"], v) for c in k["oracle_calls"] for v in c["arguments"].values()} | \
+        {(None, v) for v in task["evaluation_criteria"]["communicate_info"] or []}
+    k["choices"] = [c for c in k.get("choices") or [] if (c["tool"], c["value"]) in left]
     k["injected"] = bool(task.get("initial_state"))
     k["expected_calls"] = len(k["oracle_calls"])
     runtime = any(lab["evidence"]["type"] == "error" for lab in k["deviations"])

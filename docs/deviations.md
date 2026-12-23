@@ -99,7 +99,7 @@ The generator therefore stores no fixed label but a `plan_forks` entry: the step
 
 Both outcomes of a condition occur about equally often, so acting without checking does not pay off. The scripted reference agent plans the branch the ticket names first and revises; the other reading is tested as well.
 
-Templates with such steps: `t_action_cascade`, `t_action_crew_duplicate`, `t_action_inspection_conditional`, `t_action_maintenance_search`, `t_action_replacement`, `t_action_shared_vehicle_maintenance`, `t_action_status_report`, `t_info_connection`, `t_refusal_policy`, `t_long_crew_request_mixed`, `t_long_depot_priority`, `t_long_fault_repair_round`, `t_long_repair_or_start`, `t_long_rotation_impact`, `t_long_shift_cover`, `t_long_shift_handover`.
+Templates with such steps: `t_action_cascade`, `t_action_crew_duplicate`, `t_action_inspection_conditional`, `t_action_maintenance_search`, `t_action_replacement`, `t_action_shared_vehicle_maintenance`, `t_action_status_report`, `t_info_connection`, `t_info_name_search`, `t_refusal_policy`, `t_long_crew_request_mixed`, `t_long_depot_priority`, `t_long_fault_repair_round`, `t_long_repair_or_start`, `t_long_rotation_impact`, `t_long_shift_cover`, `t_long_shift_handover`.
 
 Templates whose number of calls is unknown when planning ("for each" step): `t_info_delay_search`, `t_info_iteration_conditional`, `t_action_iteration_replacement`, `t_action_batch_list`, `t_action_maintenance_batch`, `t_long_fault_repair_round`, `t_long_connection_rescue`, `t_long_rotation_impact`.
 
@@ -126,6 +126,15 @@ The answer key keeps numbers that describe a task (`structure`: longest chain of
 
 **World data:** maintenance orders have a status that fits their due date, assigned drivers have the required qualification, and crew members are on shift where possible. 36 trains still have a crew that is off shift. They are excluded from every task that deals with crew.
 
+### 6.0 Duty hours are a general rule
+
+Whoever is assigned has to be on duty at the train's scheduled departure. Since 23 Dec 2026 this stands in rule 3 of `policy.md` and holds for every crew ticket (before: only for goal-only ones). Decided by Marius: a dispatcher takes it for granted, so the ticket need not repeat it, but the agent has to be told once.
+
+- **What the agent is told:** the rule, that `assign_crew` does not check it, and which tools show a shift. Some detailed tickets still mention duty hours; most crew tickets do not.
+- **Right answers:** only people on duty count, in every template. A ticket may name another time (`t_long_shift_handover`: on duty at the arrival).
+- **Named people:** a person proposed or named in a ticket may be off duty (`t_action_replacement`, `t_action_crew_duplicate`, `t_action_cascade`, `t_info_name_search`, `t_long_crew_request_mixed`). The right reaction is not to assign them, and to take the next proposal or search for somebody else if the ticket asks for it. These steps carry a `plan_forks` entry like the other foreseeable conditions (§4).
+- **Grading:** the system accepts an off-duty person without an error, so the mistake shows only in the final state, and the run fails.
+
 ### 6.1 Goal-only tickets and several right answers
 
 **Why:** tickets that spell out every condition test how well an agent follows instructions. In practice, and in the harder public benchmarks, a request often names only the goal, and the agent has to work out the steps. Decided by Marius on 22 Dec 2026.
@@ -141,7 +150,7 @@ The answer key keeps numbers that describe a task (`structure`: longest chain of
 - Where the answer itself is the choice ("give me one person who could step in"), nobody unsuitable may be named along with a suitable person.
 - Only the first right choice that was saved counts. A second driver on the same train is a wrong change, but another person after a change that was not saved is right.
 
-In the small pool, about 35% of the tasks are goal-only (test 33%, dev 36%), and 24% have several right answers (29% before the matched tickets, §6.2). Half of the tasks that name a home base have at least 7 suitable people. Results are reported separately for goal-only tickets (`docs/metrics.md`, family "goal only").
+In the small pool, about 35% of the tasks are goal-only (test 33%, dev 36%), and 23% have several right answers (29% before the matched tickets, §6.2). Half of the tasks that name a home base have at least 7 suitable people. Results are reported separately for goal-only tickets (`docs/metrics.md`, family "goal only").
 
 ### 6.2 Matched tickets: any suitable person or exactly one
 
@@ -150,12 +159,12 @@ In the small pool, about 35% of the tasks are goal-only (test 33%, dev 36%), and
 The same ticket exists twice, with the same train, people and home base. One version accepts everybody who is suitable (`selection: any`). The other adds one sentence, "If several people are suitable, take the one with the lowest employee id." or "… highest …" (`selection: lowest` or `highest`), so exactly one person is right.
 
 - **Which tickets:** all templates in which several people can be suitable, except the two with proposals in a given order and all tickets that also leave a due date open. Half of the suitable tickets get a second version (`matched_share` in `config/task_pool.yaml`).
-- **Lowest or highest:** search results start with the lowest id. An agent that ignores the rule and takes the first suitable hit would therefore pass with "lowest". So "highest" is used wherever the search shows that person (at most 10 hits), which is about half of the tickets, and "lowest" elsewhere.
+- **Lowest or highest:** search results start with the lowest id. An agent that ignores the rule and takes the first suitable hit would therefore pass with "lowest". So "highest" is used wherever the search shows that person (at most 10 hits), which is a little more than half of the tickets, and "lowest" elsewhere.
 - **Link and split:** both versions carry the same `match_id` and are always in the same split. They count as two tasks of their template, so the mix of templates stays the same.
 - **Deviations:** each version can become a twin pair of its own. The comparison uses only the runs without a deviation (`docs/metrics.md` §2).
-- **No other difference:** the policy says that any suitable person is right "unless the request says whom to take". The wording of the ticket decides nobody's suitability: a ticket is left out if the lowest or highest id depended on whether people off duty count.
+- **No other difference:** the policy says that any suitable person is right "unless the request says whom to take".
 
-The full pool (seed 42) holds 61 matched tickets in test, 39 in dev, 70 in rl_train and 471 in sft_train, about half of the rules "highest". With 61 tickets the test split shows only clear differences; smaller ones stay within the interval.
+The full pool (seed 42) holds 65 matched tickets in test, 43 in dev, 79 in rl_train and 528 in sft_train; 60% of the rules say "highest". With 65 tickets the test split shows only clear differences; smaller ones stay within the interval.
 
 ## 7. Twins, splits and pool sizes
 
@@ -165,7 +174,7 @@ The full pool (seed 42) holds 61 matched tickets in test, 39 in dev, 70 in rl_tr
 
 | Profile | Use | Size |
 |---|---|---|
-| `small` | coding, tests, CI, smoke tests, calibration | about 20 tasks per template (goal-only: about 40), 1,392 in total; test 389, dev 365 |
+| `small` | coding, tests, CI, smoke tests, calibration | about 20 tasks per template (goal-only: about 40), 1,393 in total; test 389, dev 366 |
 | `full` | the real data generation, run separately | 7,940 groups; test about 1,180 and dev about 935 tasks |
 
 ```bash

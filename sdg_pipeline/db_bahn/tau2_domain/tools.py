@@ -514,7 +514,8 @@ class BahnTools(ToolKitBase):
         """
         Assigns an employee to a train in a role. Rejected if the employee is already assigned to
         the train, or if, for the role "train driver", the employee's role or the qualification
-        matching the train product (ICE/IC/EC) is missing.
+        matching the train product (ICE/IC/EC) is missing. Does NOT check whether the employee is on
+        duty when the train departs.
 
         Args:
             train_number: The train number, e.g. "ICE 1562".

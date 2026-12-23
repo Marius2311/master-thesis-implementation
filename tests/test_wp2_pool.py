@@ -156,7 +156,8 @@ def test_both_outcomes_of_a_condition_are_frequent(wp2):
     """If a condition nearly always held, a model could act without checking it."""
     for name, fact in (("t_action_inspection_conditional", "write"), ("t_action_replacement", "assigned"),
                        ("t_action_shared_vehicle_maintenance", "same"), ("t_info_connection", "reachable"),
-                       ("t_action_cascade", "proposal_ok"), ("t_action_crew_duplicate", "proposal_ok")):
+                       ("t_action_cascade", "proposal_ok"), ("t_action_crew_duplicate", "proposal_ok"),
+                       ("t_info_name_search", "assigned"), ("t_long_crew_request_mixed", "driver_ok")):
         vals = [k["facts"][fact] for k in wp2.values() if k["template"] == name and k["twin_role"] != "manipulated"]
         assert 0.2 <= sum(vals) / len(vals) <= 0.8, (name, vals)
 
@@ -298,6 +299,29 @@ def test_a_deviation_counts_only_if_missing_it_changes_the_outcome(got, delay, k
     assert chooser.dropped["tools_disagree"] == (not kept)
 
 
+def test_only_people_on_duty_at_departure_are_assigned(tasks, wp2, master):
+    """Policy rule 3 holds for every crew ticket, whether or not it mentions duty hours, and for every right answer."""
+    span = {s.emp_id: (s.start, s.end) for s in master.shifts}
+    trips = {t.train_number: t for t in master.trips.values()}
+    silent, n = set(), 0
+    for i, k in wp2.items():
+        people = [(c["arguments"]["train_number"], c["arguments"]["employee_id"]) for c in k["oracle_calls"] if c["name"] == "assign_crew"]
+        people += [(c["match"]["train_number"], e) for c in k["choices"] if c["tool"] == "assign_crew" for e in c["valid"]]
+        for z, e in people:
+            if z not in trips:      # train_renumbered: a new number, the twin holds the same people
+                assert any(lab["recipe"] == "train_renumbered" for lab in k["deviations"]), i
+                continue
+            # the only ticket that names another time: a second driver for the end of the run
+            at = trips[z].arr_time if k["template"] == "t_long_shift_handover" else trips[z].dep_time
+            assert span[e][0] <= at <= span[e][1], (i, z, e)
+            n += 1
+        if people and not re.search("on duty|shift", tasks[i]["ticket"]):
+            silent.add(k["template"])
+    assert n and len(silent) >= 10, silent
+    env = __import__("sdg_pipeline.db_bahn.tau2_domain.environment", fromlist=["x"]).get_environment(solo_mode=True)
+    assert "has to be on duty at the train's" in env.policy
+
+
 def test_an_unfit_proposal_is_no_labelled_rejection(wp2):
     """A careful run looks the proposed person up first and never meets the rejection, so these tickets carry a fork."""
     for name in ("t_action_cascade", "t_action_crew_duplicate"):
@@ -369,14 +393,16 @@ def test_a_plan_that_covers_both_cases_needs_no_revision(dom, tasks, wp2):
     from tests.db_bahn_helpers import oracle_trace
     tid = next(i for i, k in sorted(wp2.items()) if k["template"] == "t_action_replacement"
                and k["twin_role"] != "manipulated" and not k["facts"]["assigned"])
+    assert [c["name"] for c in wp2[tid]["oracle_calls"]] == ["get_train_crew", "get_timetable", "get_employee_details"]
     t, k = tasks[tid], wp2[tid]
     msgs = oracle_trace(dom, t, k)
     turns = [m for m in msgs if m["role"] == "assistant"]
     turns[0]["content"] = ("<plan>\n1. get_train_crew(...) | expect: the crew without a driver\n"
-                           "2. get_employee_details(...) | expect: role and qualifications\n"
-                           "3. if qualified: assign_crew(...), otherwise: nothing | expect: the assignment\n</plan>")
-    turns[1]["content"] = '<check step="1">ok</check>'
-    msgs.append({"role": "assistant", "content": '<check step="2">ok</check>\n' + "; ".join(t["evaluation_criteria"]["communicate_info"])})
+                           "2. get_timetable(...) | expect: the departure\n"
+                           "3. get_employee_details(...) | expect: role, qualifications and shift\n"
+                           "4. if suitable: assign_crew(...), otherwise: nothing | expect: the assignment\n</plan>")
+    turns[1]["content"], turns[2]["content"] = '<check step="1">ok</check>', '<check step="2">ok</check>'
+    msgs.append({"role": "assistant", "content": '<check step="3">ok</check>\n' + "; ".join(t["evaluation_criteria"]["communicate_info"])})
     tr = parse_trace(msgs)
     assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
     assert score_trajectory(t, msgs, k)["score"] == 1.0

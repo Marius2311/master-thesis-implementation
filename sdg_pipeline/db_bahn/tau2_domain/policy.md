@@ -42,9 +42,14 @@ These are the rules of this domain. How to plan, check and revise is described s
 3. **Assignment rules:** Only employees with the role "train driver" may be assigned as train driver;
    for ICE, IC and EC trains they additionally need the matching qualification (ICE/IC/EC). All other
    trains (ECE, RJ, EN) need no additional qualification; ECE does not count as EC. An employee cannot
-   be assigned to the same train twice. If several employees are suitable, any of them is right,
-   unless the request says whom to take. If employees are proposed, use them in the given order; if
-   none of them can be assigned, assign a suitable employee from the home base named in the request.
+   be assigned to the same train twice. **Everybody who is assigned has to be on duty at the train's
+   scheduled departure**, unless the request names another time: their shift has to cover it. This
+   holds for every crew request, also if it does not mention duty hours, and for people named in it.
+   `assign_crew` does not check it, so check the shift before (`get_employee_details`, or
+   `search_employees` with `available_at`). If several employees are suitable, any of them is right,
+   unless the request says whom to take. If employees are proposed, use the first one who meets these
+   rules, in the given order; if none does, assign a suitable employee from the home base named in
+   the request.
 4. **Maintenance rules:** "completed" is a terminal status — completed orders can no longer be
    changed. An order is open if its status is "planned" or "overdue". The most urgent order is the one
    with the highest severity; among equal severity, the one due first. Always give `due_at` as
@@ -63,9 +68,9 @@ These are the rules of this domain. How to plan, check and revise is described s
 8. **Requests that only name a problem or a goal:** work out what has to be done from these standards. What the
    request itself says always comes first, and a question alone changes nothing. If a standard is met without a
    change, say "already".
-   - *Crew:* a train needs one train driver and at least two conductors. Whoever joins the crew has to be on duty at
-     the train's scheduled departure and comes from the home base named in the request; if none is named, any home
-     base is fine. A person reported as unavailable is not assigned again.
+   - *Crew:* a train needs one train driver and at least two conductors. Whoever joins the crew or could step in
+     meets the assignment rules (rule 3) and comes from the home base named in the request; if none is named, any
+     home base is fine. A person reported as unavailable is not assigned again.
    - *Technical fault on a train:* its vehicle needs a repair. Start the open repair order (status "in_progress"); if
      there is none, schedule a repair due within the next three days. A repair in progress is enough.
    - *Ready to run:* the crew is complete, and the vehicle has no overdue order of high severity; start such orders.
