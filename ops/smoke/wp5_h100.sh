@@ -6,9 +6,15 @@
 # Continues when started again. Result: $WORK/sft_results.tgz
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-B=${B:-/data/msc}; export HF_HOME=${HF_HOME:-/data/slm/cache/hf}
+B=${B:-/data/msc}
 export TRIAL=${TRIAL:-1}
-snapshot() { ls -d "$HF_HOME/hub/models--Qwen--$1"/snapshots/*/ | head -1; }
+# the machine has two model caches, and HF_HOME of the shell may name the one without these models: look in all of them
+snapshot() {
+  local c d
+  for c in "${HF_HOME:-}" /data/slm/cache/hf "$B/cache/hf"; do
+    for d in "$c/hub/models--Qwen--$1"/snapshots/*/; do [ -e "$d/config.json" ] && { echo "$d"; return; }; done; done
+  echo "model-$1"   # reported as missing below
+}
 TEACHER=${TEACHER:-$(snapshot Qwen3.8-27B)}; STUDENT=${STUDENT:-$(snapshot Qwen3-4B)}
 export TEACHER STUDENT
 if [ -f /data/slm/cache/tiktoken/o200k_base.tiktoken ]; then export TIKTOKEN_ENCODINGS_BASE=/data/slm/cache/tiktoken; fi

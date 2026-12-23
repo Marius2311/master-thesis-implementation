@@ -4,16 +4,23 @@
 #   tmux new -d -s harness "bash ops/smoke/harness_selection.sh > /data/msc/harness.log 2>&1"
 #   cat /data/msc/harness_selection/progress.txt      what is running, how much is left
 # Continues when started again. The log ends with ALL DONE; send back $WORK/harness_results.tgz
-# Other machine: set STUDENT, TEACHER, VLLM_BIN, TAU2PY, WORK, HW_PROFILE. Further flags go to ops/harness_selection.py.
+# Finds the models in the known caches; other machine: set STUDENT, TEACHER, VLLM_BIN, TAU2PY, WORK, HW_PROFILE. Further flags go to ops/harness_selection.py.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-B=${B:-/data/msc}; export HF_HOME=${HF_HOME:-/data/slm/cache/hf}
+B=${B:-/data/msc}
 WORK=${WORK:-$B/harness_selection}; mkdir -p "$WORK"
-snapshot() { ls -d "$HF_HOME/hub/models--Qwen--$1"/snapshots/*/ 2>/dev/null | head -1 || true; }
+# the machine has two model caches, and HF_HOME of the shell may name the one without these models: look in all of them
+CACHES="${HF_HOME:-} /data/slm/cache/hf $B/cache/hf"
+snapshot() {
+  local c d
+  for c in $CACHES; do for d in "$c/hub/models--Qwen--$1"/snapshots/*/; do [ -e "$d/config.json" ] && { echo "$d"; return; }; done; done
+  return 0
+}
 TEACHER=${TEACHER:-$(snapshot Qwen3.8-27B)}; STUDENT=${STUDENT:-$(snapshot Qwen3-4B)}
 if [ -f /data/slm/cache/tiktoken/o200k_base.tiktoken ]; then export TIKTOKEN_ENCODINGS_BASE=/data/slm/cache/tiktoken; fi
 VLLM_BIN=${VLLM_BIN:-$B/wp0_smoke/venv-vllm/bin/vllm}; TAU2PY=${TAU2PY:-$B/pool2_boosted/venv-tau2/bin/python}
-for f in "$VLLM_BIN" "$TAU2PY" "${TEACHER:-teacher model}" "${STUDENT:-student model}"; do [ -e "$f" ] || { echo "missing: $f"; exit 1; }; done
+for f in "$VLLM_BIN" "$TAU2PY" "${TEACHER:-teacher model}" "${STUDENT:-student model}"; do
+  [ -e "$f" ] || { echo "missing: $f (model caches searched: $CACHES)"; exit 1; }; done
 export HW_PROFILE=${HW_PROFILE:-h100}
 HW_PYTHON="$TAU2PY" source ops/lib/hw_profile.sh
 export HW_GDN_ARGS HW_VLLM_USE_FLASHINFER_SAMPLER
