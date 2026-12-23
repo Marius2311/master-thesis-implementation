@@ -76,5 +76,11 @@ Texts and rules were fixed before the first run:
 
 By simulation (365 tickets, assumed spread of the tickets), a prompt with a true gain of 4 points is adopted in about 90% of cases, 5 points in 99%, and nothing is adopted without a gain in all of 4,000 repetitions. The tickets are those the prompts were written from, so a small optimism remains, and the thesis must report this as a second round.
 
+## 6. The other models, before the setup is frozen
+
+Prompt and harness are chosen with the 4B and checked with the 27B. `ops/smoke/model_check.sh` tries the chosen setup on SmolLM3-3B, Qwen3-1.7B and, if it is on the machine and fits, Qwen3.5-122B-A10B (4 bit): 48 dev tickets, 2 runs each. It asks whether tool calls are read, the model reasons, earlier calls, results and reasoning reach it, and the runs fit the context. It is a check of the technique: no rule depends on it, and its solved shares are no results.
+
+**SmolLM3-3B:** its published chat template renders only the text of an assistant message, so the model does not see its own earlier calls and reasoning, and it writes today's date into the system prompt. `agent_format/chat_template.py` adds the missing parts in the form the model writes them and sets the date of the policy. If the check confirms it, the patched template must be used for serving, SFT and RL alike.
+
 If no file can be sent from the machine, `ops/show_failures.py --work WORK overview` and `... part 1` (2, 3, ...) print the measures of all
 finished settings, the counted causes of failure and a sample of failed runs picked by a fixed rule. It only reads.

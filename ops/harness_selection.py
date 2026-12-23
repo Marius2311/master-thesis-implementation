@@ -144,6 +144,10 @@ class Lab:
             self.server.wait()
         self.server = self.served = None
 
+    def serve_flags(self, model: str) -> list[str]:
+        """Further flags of the server for one model; a repeated flag replaces the general one."""
+        return []
+
     def serve(self, model: str) -> None:
         if self.served == model and self.server.poll() is None and self.healthy():
             return
@@ -156,7 +160,7 @@ class Lab:
         self.say(f"serving {model} ({slots} slots)")
         cmd = [self.a.vllm, "serve", model, "--dtype", "bfloat16", "--served-model-name", model, "--max-model-len", "32768",
                "--gpu-memory-utilization", str(self.a.gpu_util), "--max-num-seqs", str(slots),
-               *shlex.split(os.environ.get("HW_GDN_ARGS", "")), "--host", "127.0.0.1", "--port", str(self.a.port)]
+               *shlex.split(os.environ.get("HW_GDN_ARGS", "")), "--host", "127.0.0.1", "--port", str(self.a.port), *self.serve_flags(model)]
         env = {**os.environ, "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
                "VLLM_USE_FLASHINFER_SAMPLER": os.environ.get("HW_VLLM_USE_FLASHINFER_SAMPLER", "0")}
         with open(self.work / "vllm.log", "ab") as log:

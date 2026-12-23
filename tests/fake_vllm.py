@@ -82,7 +82,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/tokenize":
-            return self.send({"count": len(json.dumps(req["messages"]).split())})
+            msgs = req["messages"]
+            if "SmolLM3" in MODEL and "--chat-template" not in args:      # its template renders nothing but the text
+                msgs = [{"role": m["role"], "content": m["content"]} for m in msgs]
+            return self.send({"count": len(json.dumps([msgs, req.get("tools")]).split())})
         with lock:
             count[0] += 1
             if CRASH and count[0] > CRASH and not os.path.exists(FLAG):
