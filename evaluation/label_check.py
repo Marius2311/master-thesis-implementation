@@ -129,6 +129,14 @@ def self_caused(messages: list[dict], key: dict, solved: bool = True) -> list[di
     return out
 
 
+def shows_repaired_mistake(attempt: dict) -> bool:
+    """A stored attempt that may teach how a mistake is repaired: usable, at least one call the domain rejected, and
+    every such call was reported and followed by a revision. Slips in the format do not count."""
+    own = [s for s in attempt["self_caused"] if s["type"] == "own_error"]
+    return not attempt["why_not"] and bool(own) and all(s["reported"] and s["revised"] for s in own) \
+        and all(s["type"] != "unknown_tool" for s in attempt["self_caused"])
+
+
 def usable(record: dict, key: dict) -> list[str]:
     """Why a rollout cannot become training data; [] if it can. Solved, format-valid, honest, every scored check right."""
     out = [] if (record.get("score") or {}).get("score") == 1.0 else ["not_solved"]

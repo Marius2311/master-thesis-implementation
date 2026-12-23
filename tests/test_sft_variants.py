@@ -39,12 +39,60 @@ def test_each_variant_selects_its_own_trace():
     att = [_attempt(accepted=False, why_not=["not_solved"]),
            _attempt(why_not=["format_invalid"], self_caused=own),       # solved, but the checks are wrong
            _attempt("gated", self_caused=gap), _attempt("recovery", self_caused=own), _attempt("clean")]
-    assert [select(att, v) for v in ("outcome_only", "full", "injected_only")] == [1, 3, 4]
-    assert select(att[:3], "full") == 2 and select(att[:3], "injected_only") is None
+    # without the share of mistakes, the full method trains on exactly the trace of injected_only
+    assert [select(att, v) for v in ("outcome_only", "full", "injected_only", "mistake")] == [1, 4, 4, 3]
+    assert select(att[:3], "full") is None and select(att[:3], "mistake") is None
     # a gated run was steered by the checks, so the outcome-only variant never takes it
     assert select([_attempt("gated")], "outcome_only") is None
     assert select([_attempt(unparsed=1), _attempt()], "outcome_only") == 1
     assert select([_attempt(self_caused=[(0, "unknown_tool")]), _attempt("clean")], "full") == 1
+
+
+def test_only_a_reported_and_revised_mistake_is_an_example():
+    a = _attempt("student_mistake", self_caused=[(0, "own_error")])
+    assert select([a], "mistake") == 0
+    a["self_caused"][0]["revised"] = False
+    assert select([a], "mistake") is None
+    assert select([_attempt(self_caused=[(0, "own_error"), (0, "unknown_tool")])], "mistake") is None
+    assert select([_attempt(self_caused=[(0, "plan_gap")])], "mistake") is None
+
+
+def _pool(n_single, n_pairs, own=True):
+    keys, recs = {}, []
+    for i in range(n_single):
+        keys[f"s{i:03}"] = {"twin_role": "none", "deviations": []}
+    for i in range(n_pairs):
+        keys[f"m{i:03}"] = {"pair_id": f"p{i}", "twin_role": "manipulated", "deviations": [{"kind": "failure"}]}
+        keys[f"t{i:03}"] = {"pair_id": f"p{i}", "twin_role": "twin", "deviations": []}
+    mistake = _attempt("recovery", self_caused=[(0, "own_error")])
+    return keys, [_record(t, _attempt(), *([mistake] if own else [])) for t in keys]
+
+
+def test_mistakes_reach_their_share_and_never_enter_a_twin_pair():
+    keys, recs = _pool(60, 20)                       # every task has a repaired mistake, the twins too
+    out, man = build(recs, keys, [], 0.1, 0.2)
+    assert man["mistakes"] == {"target_share": 0.2, "share": 0.2, "examples": 20, "available": 60,
+                               "by_source": {"teacher": 20}}
+    rows = {v: {r["_meta"]["task_id"]: r for part in p.values() for r in part} for v, p in out.items()}
+    differ = {t for t in rows["full"] if rows["full"][t]["messages"] != rows["injected_only"][t]["messages"]}
+    shown = {t for t, r in rows["full"].items() if r["_meta"]["self_caused"]}
+    assert differ == shown and len(shown) == 20 and all(t.startswith("s") for t in shown)
+    assert not any(r["_meta"]["self_caused"] for r in rows["injected_only"].values())
+    assert rows["full"].keys() == rows["injected_only"].keys() == rows["outcome_only"].keys()
+    assert build(recs[::-1], keys, [], 0.1, 0.2)[0] == out
+
+
+def test_mistakes_of_the_student_come_from_their_own_file():
+    keys, recs = _pool(8, 1, own=False)
+    extra = [{"task_id": t, "attempts": [_attempt("student_mistake", why_not=["not_solved"], accepted=False),
+                                         _attempt("student_mistake", self_caused=[(0, "own_error")])]}
+             for t in ("s001", "t000", "unknown")]
+    out, man = build(recs, keys, [], 0.0, 0.2, extra)
+    # two examples are wanted, one task without a twin has one: the manifest shows the gap
+    assert man["mistakes"]["examples"] == 1 and man["mistakes"]["share"] == 0.1
+    assert man["mistakes"]["by_source"] == {"student": 1} and man["tasks_kept"] == 10
+    assert [r["_meta"]["task_id"] for r in out["full"]["train"] if r["_meta"]["self_caused"]] == ["s001"]
+    assert build(recs, keys, [], 0.0, 0.0, extra)[1]["mistakes"]["examples"] == 0
 
 
 def test_masks():
@@ -68,7 +116,7 @@ def test_same_tasks_in_every_variant_and_only_whole_pairs():
     recs[2] = _record("b", _attempt(self_caused=[(0, "plan_gap")]))
     out, man = build(recs, KEYS, [], 0.0)
     assert all([r["_meta"]["task_id"] for r in p["train"]] == ["s"] for p in out.values())
-    assert man["dropped_no_trace"] == {"injected_only": 1} and man["dropped_partner_missing"] == 1
+    assert man["dropped_no_trace"] == {"full": 1, "injected_only": 1} and man["dropped_partner_missing"] == 1
     # a pair of which only one twin was generated yet
     assert build(recs[:2], KEYS, [], 0.0)[1]["tasks_kept"] == 1
 

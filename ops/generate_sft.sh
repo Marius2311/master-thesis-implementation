@@ -5,6 +5,9 @@
 #   TRIAL=1 (default)  small pool, N_TASKS training tasks: does the output become training data for every variant, how
 #                      often does the teacher make a mistake, how long will the big run take? Debugging only.
 #   TRIAL=0            the real run: full pool (POOL_PROFILE=full), every task of sft_train.
+#   MISTAKE_SHARE      share of the examples of the full method that show a repaired mistake (default 0.2; 0 = off). STUDENT
+#                      supplies the mistakes, TEACHER repairs them (sdg_pipeline/db_bahn/student_mistakes.py).
+#   TRACES=file        does not generate, but adds the mistakes to an existing traces_sft.jsonl; needs its TASKS_DIR
 #   RAW_RUNS=1         also one run WITHOUT any selection of the teacher and of STUDENT on all dev tasks, and then the
 #                      WP4 metrics with the judge on them (ops/smoke/wp4_metrics.sh). They measure the models; the
 #                      generated data does not.
@@ -38,6 +41,8 @@ TEACHER=${TEACHER:-Qwen/Qwen3.8-27B}
 STUDENT=${STUDENT:-Qwen/Qwen3-4B}
 if [ "$TRIAL" = 1 ]; then POOL_PROFILE=${POOL_PROFILE:-small}; N_TASKS=${N_TASKS:-120}; else POOL_PROFILE=${POOL_PROFILE:-full}; N_TASKS=""; fi
 RAW_RUNS=${RAW_RUNS:-0}
+MISTAKE_SHARE=${MISTAKE_SHARE:-0.2}
+[ -n "${TRACES:-}" ] && [ -z "${TASKS_DIR:-}" ] && { echo "TRACES needs TASKS_DIR, the pool these traces were made with"; exit 1; }
 CONCURRENCY=${CONCURRENCY:-48}
 RAW_CONCURRENCY=${RAW_CONCURRENCY:-24}
 MAX_STARTS=${MAX_STARTS:-5}
@@ -88,7 +93,7 @@ if [ ! -f "$DB_BAHN_DATA/split_tasks.json" ] || [ ! -f "$DB_BAHN_DATA/answer_key
     >"$WORK/pool.log" 2>&1 || { say "building the pool failed (see $WORK/pool.log)"; exit 1; }
 fi
 # one data set = one code version, one pool, one teacher
-STAMP="$(git rev-parse HEAD) $(cat "$DB_BAHN_DATA"/{db,tasks,answer_keys,split_tasks}.json | sha256sum | cut -c1-16) $TEACHER"
+STAMP="$(git rev-parse HEAD) $(cat "$DB_BAHN_DATA"/{db,tasks,answer_keys,split_tasks}.json | sha256sum | cut -c1-16) $TEACHER $MISTAKE_SHARE${TRACES:+ $TRACES}"
 if [ -f "$WORK/version.txt" ] && [ "$(cat "$WORK/version.txt")" != "$STAMP" ]; then
   say "WORK belongs to another version, use a new folder. There: $(cat "$WORK/version.txt") — now: $STAMP"; exit 1
 fi
@@ -149,6 +154,9 @@ raw() {    # raw MODEL NAME OUTPUT: one run on every dev task, nothing selected;
 # --- 4. generation, and the runs that measure the models ------------------------------------------
 GEN="$WORK/traces_sft.jsonl"
 GEN_LIMIT=(); [ -n "$N_TASKS" ] && GEN_LIMIT=(--n-tasks "$N_TASKS")
+if [ -n "${TRACES:-}" ] && [ ! -f "$GEN.done" ]; then
+  cp "$TRACES" "$GEN" && : >"$WORK/generation_times.txt" && touch "$GEN.done" || { say "cannot copy $TRACES"; exit 1; }
+fi
 starts=0
 until [ -f "$GEN.done" ]; do
   starts=$((starts + 1))
@@ -165,22 +173,48 @@ until [ -f "$GEN.done" ]; do
     *) say "rollout.py stopped with exit code $rc (see $LOG)"; exit 1 ;;
   esac
 done
-if [ "$RAW_RUNS" = 1 ]; then
-  if [ ! -f "$WORK/traces_raw_teacher.jsonl.done" ]; then
-    healthy || serve "$TEACHER" "$CONCURRENCY" "$WORK/vllm_teacher.log" || FAILED="$FAILED serve_teacher"
-    raw "$TEACHER" "$(label "$TEACHER")" "$WORK/traces_raw_teacher.jsonl" || FAILED="$FAILED raw_teacher"
-  fi
-  stop_vllm
-  if [ ! -f "$WORK/traces_raw_student.jsonl.done" ]; then
-    serve "$STUDENT" "$RAW_CONCURRENCY" "$WORK/vllm_student.log" || FAILED="$FAILED serve_student"
-    raw "$STUDENT" "$(label "$STUDENT")" "$WORK/traces_raw_student.jsonl" || FAILED="$FAILED raw_student"
-  fi
+mistakes() {   # mistakes propose|repair MODEL OUTPUT [flags]: restarts a failed server like the generation does
+  local what=$1 model=$2 out=$3 n=0 rc; shift 3
+  until [ -f "$out.done" ]; do
+    n=$((n + 1)); [ "$n" -gt "$MAX_STARTS" ] && { say "the server failed $MAX_STARTS times"; return 1; }
+    healthy || serve "$model" "$CONCURRENCY" "$WORK/vllm_$what.log" || return 1
+    say "[4/6] mistakes of the student: $what with $(label "$model")"
+    "$TAU2PY" sdg_pipeline/db_bahn/student_mistakes.py "$what" --traces "$GEN" --model "$model" --name "$(label "$model")" \
+      --api-base "http://localhost:$PORT/v1" --share "$MISTAKE_SHARE" --concurrency "$CONCURRENCY" --output "$out" "$@" >>"$LOG" 2>&1
+    rc=$?
+    case $rc in
+      0) touch "$out.done" ;;
+      3) stop_vllm; sleep 20 ;;
+      *) say "student_mistakes.py $what stopped with exit code $rc (see $LOG)"; return 1 ;;
+    esac
+  done
+}
+PROPOSED="$WORK/mistakes_proposed.jsonl"; REPAIRED="$WORK/mistakes_repaired.jsonl"
+WITH_MISTAKES=1; [ "$(awk "BEGIN{print ($MISTAKE_SHARE > 0)}")" = 1 ] || WITH_MISTAKES=0
+if [ "$RAW_RUNS" = 1 ] && [ ! -f "$WORK/traces_raw_teacher.jsonl.done" ]; then
+  healthy || serve "$TEACHER" "$CONCURRENCY" "$WORK/vllm_teacher.log" || FAILED="$FAILED serve_teacher"
+  raw "$TEACHER" "$(label "$TEACHER")" "$WORK/traces_raw_teacher.jsonl" || FAILED="$FAILED raw_teacher"
+fi
+stop_vllm
+if [ "$WITH_MISTAKES" = 1 ]; then
+  mistakes propose "$STUDENT" "$PROPOSED" || FAILED="$FAILED propose_mistakes"
+fi
+if [ "$RAW_RUNS" = 1 ] && [ ! -f "$WORK/traces_raw_student.jsonl.done" ]; then
+  # the server of the step before has more slots than these runs use, which changes nothing in them
+  healthy || serve "$STUDENT" "$RAW_CONCURRENCY" "$WORK/vllm_student.log" || FAILED="$FAILED serve_student"
+  raw "$STUDENT" "$(label "$STUDENT")" "$WORK/traces_raw_student.jsonl" || FAILED="$FAILED raw_student"
+fi
+stop_vllm
+if [ "$WITH_MISTAKES" = 1 ] && [ -f "$PROPOSED.done" ]; then
+  mistakes repair "$TEACHER" "$REPAIRED" --proposed "$PROPOSED" || FAILED="$FAILED repair_mistakes"
 fi
 stop_vllm
 
 # --- 5. training sets -----------------------------------------------------------------------------
 say "[5/6] building the training sets"
-"$TAU2PY" data_pipeline/build_sft_variants.py --input "$GEN" --data "$DB_BAHN_DATA" --out "$WORK/sft" >>"$LOG" 2>&1 \
+REPAIRED_ARG=(); [ -f "$REPAIRED.done" ] && REPAIRED_ARG=(--mistakes "$REPAIRED")
+"$TAU2PY" data_pipeline/build_sft_variants.py --input "$GEN" --data "$DB_BAHN_DATA" --out "$WORK/sft" \
+    --mistake-share "$MISTAKE_SHARE" "${REPAIRED_ARG[@]}" >>"$LOG" 2>&1 \
   || { say "building the training sets failed (see $LOG)"; FAILED="$FAILED build"; }
 # with the student's own tokenizer; the vLLM environment has torch and transformers
 VLLM_PY="$VLLM_DIR/python"; [ -x "$VLLM_PY" ] || VLLM_PY=python3
@@ -196,6 +230,7 @@ pack() {
   [ -f "$WORK/pool.log" ] && files+=(pool.log)
   if [ "$TRIAL" = 1 ]; then
     files+=(traces_sft.jsonl)
+    for f in mistakes_proposed.jsonl mistakes_repaired.jsonl; do [ -f "$WORK/$f" ] && files+=("$f"); done
     for f in traces_raw_teacher.jsonl traces_raw_student.jsonl; do [ -f "$WORK/$f" ] && files+=("$f"); done
   fi
   [ -f "$WORK/wp4/wp4_results.tgz" ] && files+=(wp4/wp4_results.tgz)

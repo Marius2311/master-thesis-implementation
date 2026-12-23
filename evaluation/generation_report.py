@@ -16,6 +16,8 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from evaluation.label_check import shows_repaired_mistake
+
 
 def _share(a: int, b: int) -> float | None:
     return round(a / b, 3) if b else None
@@ -58,6 +60,18 @@ def report(records: list[dict], keys: dict, seconds: float) -> dict:
     }
 
 
+def mistakes_report(proposed: list[dict], repaired: list[dict]) -> dict:
+    """The mistakes of the student and their repair by the teacher (student_mistakes.py)."""
+    found = [p for p in proposed if p["messages"]]
+    tools = Counter(p["messages"][-2]["tool_calls"][0]["function"]["name"] for p in found)
+    return {"tasks_asked": len(proposed), "steps_asked": sum(p.get("samples", 0) for p in proposed), "mistakes": len(found),
+            "by_tool": dict(tools.most_common()), "by_turn": dict(sorted(Counter(p["turn"] for p in found).items())),
+            "repair_tried": len(repaired), "repaired": sum(any(map(shows_repaired_mistake, r["attempts"])) for r in repaired),
+            "not_repaired": dict(Counter(w for r in repaired if not any(map(shows_repaired_mistake, r["attempts"]))
+                                         for a in r["attempts"] for w in a["why_not"] or ["not_revised"]).most_common()),
+            "harness_errors": sum("error" in r for r in proposed + repaired)}
+
+
 def server_load(log: Path) -> dict:
     """The highest cache use and the number of preemption messages in the vLLM log."""
     if not log.exists():
@@ -75,10 +89,12 @@ def main():
     work, load = Path(args.work), lambda p: json.loads(p.read_text(encoding="utf-8")) if p.exists() else None   # noqa: E731
     with open(work / "traces_sft.jsonl", encoding="utf-8") as f:
         records = [json.loads(line) for line in f if line.strip()]
+    lines = lambda p: [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []   # noqa: E731
     times = [line.split() for line in (work / "generation_times.txt").read_text().splitlines()]
     res = report(records, load(Path(args.data) / "answer_keys.json"), sum(int(b) - int(a) for a, b, _ in times))
     # rough: the last tasks of a short run leave slots empty, so a long run is a little faster per task
     res["hours_per_1000_tasks"] = round(1000 * res["hours"] / len(records), 2) if records else None
+    res["student_mistakes"] = mistakes_report(lines(work / "mistakes_proposed.jsonl"), lines(work / "mistakes_repaired.jsonl"))
     res = {"version": (work / "version.txt").read_text().strip(), "trial": os.environ.get("TRIAL") == "1",
            "gpu": os.environ.get("HW_GPU"), "concurrency": os.environ.get("CONCURRENCY"), **res,
            "server": server_load(work / "vllm_teacher.log"),
@@ -89,6 +105,10 @@ def main():
     print(f"tasks {res['tasks']}, usable {res['usable']} ({res['usable_share']:.0%}), with a deviation {res['usable_with_deviation']}")
     print(f"training sets: {sets.get('tasks_kept')} tasks in every variant, {sets.get('pairs_kept')}/{sets.get('pairs_in')} pairs complete")
     print(f"mistakes of the teacher (tasks): {json.dumps(res['tasks_with_self_caused'])}")
+    m, shown = res["student_mistakes"], sets.get("mistakes") or {}
+    print(f"mistakes of the student: {m['mistakes']} in {m['steps_asked']} steps, {m['repaired']}/{m['repair_tried']} repaired")
+    print(f"examples with a repaired mistake: {shown.get('examples')} = {shown.get('share')} of the full method "
+          f"(target {shown.get('target_share')})")
     print(f"{res['hours']} h, {res['tokens_per_second']} tokens/s, {res['hours_per_1000_tasks']} h per 1,000 tasks, "
           f"cache {res['server'].get('kv_cache_max_percent')}%")
 

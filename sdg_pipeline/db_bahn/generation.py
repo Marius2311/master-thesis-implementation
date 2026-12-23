@@ -137,6 +137,25 @@ def _behind(messages: list[dict], turn: int) -> list[dict]:
     return messages[:end]
 
 
+def stored(kind: str, parent: int | None, resumed_at: int, res: dict, key: dict, gate: TurnGate | None) -> dict:
+    """A finished rollout as it is kept in `attempts` (module docstring)."""
+    why = usable(res, key)
+    if not ro.accepted(res) and not why:
+        why = ["degenerate"]
+    return {
+        "kind": kind, "parent": parent, "resumed_at": resumed_at, "finish_reason": res["finish_reason"],
+        "solved": res["score"]["score"] == 1.0, "accepted": ro.accepted(res), "score": res["score"], "why_not": why,
+        "self_caused": self_caused(res["messages"], key, res["score"]["score"] == 1.0),
+        "n_unparsed_calls": res["n_unparsed_calls"],
+        "rejected": gate.log if gate else [], "messages": res["messages"][1:]}
+
+
+def raise_if_server_failed(res: dict) -> None:
+    """HTTP 4xx (e.g. the context is full) belongs to this run; anything else means the server is gone."""
+    if res["finish_reason"].startswith("teacher_error") and "HTTP 4" not in res["finish_reason"]:
+        raise ro.ServerUnavailable(res["finish_reason"])
+
+
 def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dict:
     """Runs the four phases for one task (module docstring). Returns the first usable rollout, or the best failed one,
     with all others in `attempts`."""
@@ -151,19 +170,9 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
         res = ro.run_rollout(task, key, make_call(), left, args.rollout_timeout_s, resume_messages=prefix,
                              native=native, gate=gate)
         usage.update(res.get("usage") or {})
-        # HTTP 4xx (e.g. the context is full) belongs to this run; anything else means the server is gone
-        if res["finish_reason"].startswith("teacher_error") and "HTTP 4" not in res["finish_reason"]:
-            raise ro.ServerUnavailable(res["finish_reason"])
-        why = usable(res, key)
-        if not ro.accepted(res) and not why:
-            why = ["degenerate"]
+        raise_if_server_failed(res)
         results.append(res)
-        attempts.append({
-            "kind": kind, "parent": parent, "resumed_at": len(prefix or []), "finish_reason": res["finish_reason"],
-            "solved": res["score"]["score"] == 1.0, "accepted": ro.accepted(res), "score": res["score"], "why_not": why,
-            "self_caused": self_caused(res["messages"], key, res["score"]["score"] == 1.0),
-            "n_unparsed_calls": res["n_unparsed_calls"],
-            "rejected": gate.log if gate else [], "messages": res["messages"][1:]})
+        attempts.append(stored(kind, parent, len(prefix or []), res, key, gate))
         return len(results) - 1
 
     def server_error(i: int) -> bool:
