@@ -102,7 +102,28 @@ Neither the rules nor the judge are trusted without a check. Marius labels 100 c
 
 The first plan of a normal run is also written before any result, so its quality is reported too. The two differ in what they show: the plan of a run is missing when a model acts without writing one, while the planning test shows whether it can plan when asked. The planning test is the measure defined in the Methodology.
 
-## 7. Limits
+## 7. Required facts in the answer
+
+The verifier component `communicate` asks whether the answer states every required fact (`missing_facts` in
+`evaluation/trajectory_reward.py`). Since 23.12.2026 an equivalent form of the same fact counts, because right answers were
+rejected for their wording. The rule was written from answers of the 4B on dev.
+
+| Required | Also accepted | Still rejected |
+|---|---|---|
+| `75 min` | 75 minutes, 75-minute delay, 1 hour 15 minutes, **75** min | 75 without a unit, 70 minutes, 1.5 hours |
+| `technical fault on the train` | technical fault (no other cause of the domain contains it) | no technical fault, a fault |
+| `08:05` | 8:05 | 18:05 |
+
+It also became stricter where the literal check accepted a wrong fact: numbers must be whole ("5 min" no longer passes in "75 min",
+"ICE 157" not in "ICE 1576"), and "not suitable" no longer passes for `suitable`.
+
+The fixed phrases of policy rule 7 ("not possible", "needs approval", "not found", ...) stay literal. Every model is told them, they
+separate outcomes that exclude each other, and a free paraphrase cannot be graded without a judge.
+
+Stored runs keep the grade they got. `evaluation/rescore_heldout.py` regrades a file, `ops/regrade_runs.py` a whole harness
+selection with its decisions.
+
+## 8. Limits
 
 - The rules know one reference solution per branch. How many plans stay undecided depends on the model, so compare plan or revision quality between models only with the judge's answers.
 - The first cause of a failure can be undecided while a plan or revision is undecided; the report counts these runs.

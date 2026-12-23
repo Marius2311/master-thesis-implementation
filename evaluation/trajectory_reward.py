@@ -17,9 +17,9 @@ Scoring (all deterministic — the P0-1/P0-2 fixes; do NOT trust tau2's read-onl
   BOTH:
       actions_pass  : answer-key expected_tools ⊆ called tools (normalized set-membership, order-free); the
                       timetable counts as a source of the next stop in place of the position report
-      communicate   : every communicate_info string is a (case-insensitive) substring of assistant text
-                      OUTSIDE the format tags (plan/check/revise of agent_format; a plan's expectation
-                      is not a reported fact)
+      communicate   : every communicate_info string stands in the assistant text (case-insensitive) or in an
+                      equivalent form of the same fact (`missing_facts`), OUTSIDE the format tags (plan/check/
+                      revise of agent_format; a plan's expectation is not a reported fact)
       grounding     : every entity-like token in the FINAL answer (ids, times, dates, train numbers)
                       appears in the grounding corpus = ticket + tool observations (+ tool-call args)
                       → hallucinated ids/times score 0.
@@ -115,6 +115,39 @@ def _visible(text) -> str:
 def _flat(s: str) -> str:
     """Lower case, no space before an opening bracket: "St. Gallen (CH)" is the station "St. Gallen(CH)"."""
     return re.sub(r"\s+\(", "(", s.translate(_TYPO_MAP).lower())
+
+
+# --- required facts: the same fact in an equivalent form -----------------------------------------------------------------
+# 23.12.2026: right answers failed because they said "a 75-minute delay" for "75 min" or "a technical fault" for the cause
+# "technical fault on the train". Accepted are only forms that state the same fact; the fixed phrases of policy rule 7
+# stay literal, because every model is told them and they separate outcomes that exclude each other.
+_MINUTES = r"[\s-]*min(?:ute)?s?(?![a-z])"
+_DURATION = re.compile(rf"(?<!\d)(?<!\d[.,:])(?:(\d+)[\s-]*(?:hours?|hrs?|h)(?![a-z])(?:[\s-]*(?:and\s+)?(\d+){_MINUTES})?|(\d+){_MINUTES})")
+_FAULT = "technical fault on the train"      # the only cause of the domain that names a technical fault
+
+
+def _fact_pattern(fact: str) -> str:
+    """Regular expression of one required fact (already _flat). Numbers must be whole, so "ICE 157" is not in "ICE 1576"."""
+    if fact == _FAULT:
+        return r"(?<!no )(?<!not a )(?<!not )(?<!not due to a )technical fault"
+    if fact in ("suitable", "reached"):      # their opposite contains them
+        return rf"(?<!not )(?<!un){fact}"
+    if re.fullmatch(r"0\d:\d\d", fact):
+        return rf"(?<!\d)0?{fact[1:]}(?!\d)"
+    return ((r"(?<!\d)" if fact[:1].isdigit() else "") + re.escape(fact) + (r"(?!\d)" if fact[-1:].isdigit() else ""))
+
+
+def missing_facts(facts: list[str], text: str) -> list[str]:
+    """The required facts that a text does not state, neither literally nor in an equivalent form."""
+    text = re.sub(r"[*`]", "", _flat(text))      # emphasis inside a fact ("**75** min") changes nothing about it
+    minutes = {int(h) * 60 + int(m or 0) if h else int(only) for h, m, only in _DURATION.findall(text)}
+    out = []
+    for fact in facts:
+        f = _flat(fact or "")
+        length = re.fullmatch(r"(\d+) min", f)
+        if not (int(length[1]) in minutes if length else re.search(_fact_pattern(f), text)):
+            out.append(fact)
+    return out
 
 
 # The next stop follows from the position report as well as from the timetable (with the delay). Whether the agent
@@ -347,12 +380,10 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         out["format_valid"] = 1.0 if trace.format_valid else 0.0
         out["n_format_errors"] = len(trace.format_errors)
 
-        # --- communicate substrings ---------------------------------------------------------
+        # --- communicate: the required facts ------------------------------------------------
         # graded on what the agent TELLS the user: the text outside plan/check/revise tags, so an
         # expectation in a plan ("expect: 45 minutes delay") can never pass for a reported fact
-        atext = _flat(_answer_text(messages))
-        comm = crit.get("communicate_info") or []
-        comp["communicate"] = all(_flat(c or "") in atext for c in comm)
+        comp["communicate"] = not missing_facts(crit.get("communicate_info") or [], _answer_text(messages))
 
         if "status" in key:
             comp["status_right"] = _status_right(_final_answer(messages), key["status"])

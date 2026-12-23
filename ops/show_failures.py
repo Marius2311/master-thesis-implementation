@@ -29,7 +29,7 @@ sys.path.insert(0, str(REPO))
 from agent_format.parser import parse_trace  # noqa: E402
 from agent_format.spec import CONTINUE_MESSAGE, answer_text  # noqa: E402
 from evaluation.metrics.episode import CAUSES, analyse  # noqa: E402
-from evaluation.trajectory_reward import _flat, _visible  # noqa: E402
+from evaluation.trajectory_reward import _visible, missing_facts  # noqa: E402
 from sdg_pipeline.db_bahn.choices import resolve  # noqa: E402
 
 WIDTH, PART_LINES, RUN_LINES = 230, 300, 75
@@ -128,16 +128,15 @@ def ending(x: tuple[dict, dict, dict]) -> tuple[str, list[str], bool]:
     task = resolve(msgs, {k: v for k, v in key.items() if k not in ("say", "task")}, key["task"])[1]
     need = (task.get("evaluation_criteria") or {}).get("communicate_info") or []
     turns = [_visible(m.get("content")) for m in msgs if m.get("role") == "assistant"]
-    outside, everything = _flat("\n".join(map(answer_text, turns))), _flat("\n".join(turns))
-    lacks = [c for c in need if _flat(c) not in outside]
+    lacks = missing_facts(need, "\n".join(map(answer_text, turns)))
     others = all(v is not False for k, v in row["components"].items() if k != "communicate")
-    inside = bool(lacks) and others and all(_flat(c) in everything for c in need)
+    inside = bool(lacks) and others and not missing_facts(need, "\n".join(turns))
     last = turns[-1] if turns else ""
     if row["components"].get("completed") is False:
         how = "cut off"
     elif answer_text(last).strip():
         how = "answer"
-    elif need and all(_flat(c) in _flat(last) for c in need):
+    elif need and not missing_facts(need, last):
         how = "facts only inside tags"
     elif "<revise" in last:
         how = "revision, next call not made"

@@ -90,7 +90,8 @@ ENVIRONMENT_BLOCK = """## How things belong together
   Go through the hits in order until somebody fits, unless the request says whom to take.
 - **Maintenance orders.** "planned" and "overdue" are open, "in_progress" is being worked on now, "completed" is done. A
   vehicle often has several orders of different types: touch only the one the request or the rules are about.
-- **Next stop.** `get_train_position` names it.
+- **Next stop.** `get_train_position` names it. The timetable also lists the stops the train has already passed.
+- **Causes.** Report the cause of a delay in the words of the tool.
 - **The answer** covers every part of the request, each with its ids and with the fixed wording of rule 7 where it applies."""
 
 VARIANTS = {"A": ("work",), "B": ("environment",), "C": ("work", "environment")}
