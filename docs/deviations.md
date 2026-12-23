@@ -71,6 +71,7 @@ An unplanned action ("departure" until 22 Dec 2026) is an action of the agent th
 | `plan_forks` | steps whose result decides between branches named in the ticket (§4) |
 | `choices` | values of the reference solution that are only examples, with every other right value (§6.1) |
 | `goal_only` | the ticket names only a goal or a problem (§6.1) |
+| `match_id`, `selection` | matched tickets: the id both versions share; `any`, `lowest` or `highest` (§6.2) |
 | `twin_role`, `pair_id` | `manipulated`, `twin` or `none`; the id shared by both members of a pair |
 | `structure` | numbers that describe how much planning the task needs (§6) |
 | `action_injections` | what the harness alters (unplanned actions only) |
@@ -131,7 +132,7 @@ The answer key keeps numbers that describe a task (`structure`: longest chain of
 
 **Goal-only tickets** (`gen_templates_goal.py`, 12 templates, `goal_only: true`) name a problem or a goal and nothing else, for example "The driver of EN 550, Rita Wagner (MA-4577), has dropped out. Please get the train a new one." What has to be done follows from the standards in rule 8 of `policy.md`: a complete crew, a technical fault, a train that is ready to run, the use of workshop time, a status report, onward travel. Everything the grading asks for stands there, so a careful agent can know it. The only thing a ticket may add is the home base, which nobody could guess. Every template has two or three wordings.
 
-**Several right answers** (`choices.py`): if ten people meet all constraints, each of them is right. No rule prefers one of them; the former tie-breaker "smallest employee id" is gone, also from the 45 detailed templates. The same holds for the due date of a repair that only has to happen within three days. It works without a judge:
+**Several right answers** (`choices.py`): if ten people meet all constraints, each of them is right. No general rule prefers one of them (a ticket may, §6.2); the former tie-breaker "smallest employee id" is gone, also from the 45 detailed templates. The same holds for the due date of a repair that only has to happen within three days. It works without a judge:
 
 - The answer key holds one reference solution and, in `choices`, which of its values are only examples and which values are just as right. The list of right people is computed from the world data, not from a search result.
 - Before a run is compared with the reference solution, `resolve` puts the agent's own choice into the reference, if it is a right one. The verifier, the check scoring, the metrics and the search for training data all do this, so another suitable person is no wrong change anywhere.
@@ -140,7 +141,21 @@ The answer key keeps numbers that describe a task (`structure`: longest chain of
 - Where the answer itself is the choice ("give me one person who could step in"), nobody unsuitable may be named along with a suitable person.
 - Only the first right choice that was saved counts. A second driver on the same train is a wrong change, but another person after a change that was not saved is right.
 
-In the small pool, 34% of the tasks are goal-only (test 34%, dev 34%), and 29% have several right answers, a third of them with a detailed ticket. Half of the tasks that name a home base have at least 7 suitable people. Results are reported separately for goal-only tickets (`docs/metrics.md`, family "goal only").
+In the small pool, about 35% of the tasks are goal-only (test 33%, dev 36%), and 24% have several right answers (29% before the matched tickets, §6.2). Half of the tasks that name a home base have at least 7 suitable people. Results are reported separately for goal-only tickets (`docs/metrics.md`, family "goal only").
+
+### 6.2 Matched tickets: any suitable person or exactly one
+
+**Why:** if a model solves goal-only tickets more or less often than others, this may lie in the ticket or in the number of right answers. Matched tickets separate the two. Asked for by Marius on 23 Dec 2026.
+
+The same ticket exists twice, with the same train, people and home base. One version accepts everybody who is suitable (`selection: any`). The other adds one sentence, "If several people are suitable, take the one with the lowest employee id." or "… highest …" (`selection: lowest` or `highest`), so exactly one person is right.
+
+- **Which tickets:** all templates in which several people can be suitable, except the two with proposals in a given order and all tickets that also leave a due date open. Half of the suitable tickets get a second version (`matched_share` in `config/task_pool.yaml`).
+- **Lowest or highest:** search results start with the lowest id. An agent that ignores the rule and takes the first suitable hit would therefore pass with "lowest". So "highest" is used wherever the search shows that person (at most 10 hits), which is about half of the tickets, and "lowest" elsewhere.
+- **Link and split:** both versions carry the same `match_id` and are always in the same split. They count as two tasks of their template, so the mix of templates stays the same.
+- **Deviations:** each version can become a twin pair of its own. The comparison uses only the runs without a deviation (`docs/metrics.md` §2).
+- **No other difference:** the policy says that any suitable person is right "unless the request says whom to take". The wording of the ticket decides nobody's suitability: a ticket is left out if the lowest or highest id depended on whether people off duty count.
+
+The full pool (seed 42) holds 61 matched tickets in test, 39 in dev, 70 in rl_train and 471 in sft_train, about half of the rules "highest". With 61 tickets the test split shows only clear differences; smaller ones stay within the interval.
 
 ## 7. Twins, splits and pool sizes
 
@@ -150,7 +165,7 @@ In the small pool, 34% of the tasks are goal-only (test 34%, dev 34%), and 29% h
 
 | Profile | Use | Size |
 |---|---|---|
-| `small` | coding, tests, CI, smoke tests, calibration | about 20 tasks per template (goal-only: about 40), 1,391 in total; test 388, dev 365 |
+| `small` | coding, tests, CI, smoke tests, calibration | about 20 tasks per template (goal-only: about 40), 1,392 in total; test 389, dev 365 |
 | `full` | the real data generation, run separately | 7,940 groups; test about 1,180 and dev about 935 tasks |
 
 ```bash

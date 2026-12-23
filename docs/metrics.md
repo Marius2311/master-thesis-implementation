@@ -43,8 +43,9 @@ Every metric is a sum of numerators divided by a sum of denominators over the ru
 - Also reported: format validity, late reports, injected deviations never reached, runs with a false alarm, how often a necessary revision is missing or written in a wrong form, how often a run ends right after a report although steps are open, and the accuracy of the named kind (diagnostic only, never scored).
 - **Unreached deviations** are left out of the detection rate and reported separately. This differs on purpose from the reward (`docs/check-scoring.md` §4), where giving up early must not pay.
 - **Groups:** domain, with and without a deviation, task family, kind of deviation, trained and held-out recipes. For a kind or recipe, the deviation metrics only count deviations of that kind.
+- **Matched tickets** (`docs/deviations.md` §6.2): the same tickets without a deviation, once with several right answers and once with a rule that leaves one, compared in pairs within each run; success is also given per rule ("lowest", "highest"). Tickets with only one version among the runs are left out.
 - **Failure causes:** each failed run is assigned to the first point at which the behaviour broke down (no plan, wrong plan, missed deviation, failed revision, unnecessary revision, plan left, cut off, wrong answer, other). A second number counts the runs that contain this breakdown at all.
-- **Uncertainty:** bootstrap with 10,000 draws over tasks. All runs of a task and both twins of a pair are drawn together. A comparison uses the same draws for both sides; it is reliable if the 95% interval excludes zero. No interval is given for fewer than 10 tasks, or where every task has the same value.
+- **Uncertainty:** bootstrap with 10,000 draws over tasks. All runs of a task, both twins of a pair and both versions of a matched ticket are drawn together. A comparison uses the same draws for both sides; it is reliable if the 95% interval excludes zero. No interval is given for fewer than 10 tasks, or where every task has the same value.
 
 ## 3. Rules for plans, revisions and adherence
 

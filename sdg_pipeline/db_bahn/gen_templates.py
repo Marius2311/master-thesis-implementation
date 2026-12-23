@@ -70,6 +70,11 @@ def pick(c: Case, res: dict, trip, role: str, base: str | None, at: str | None =
     valid = g.suitable(role, base, qual, at, c.crew_of(z) | set(without))
     if at is None and not any(g.on_duty(i, trip.dep_time) for i in valid):
         return None
+    if at is None and g.rule:
+        # nor may it depend on the reading of the ticket who has the lowest or highest id
+        best = min if g.rule == "lowest" else max
+        if best(valid) != best(i for i in valid if g.on_duty(i, trip.dep_time)):
+            return None
     return c.choose(res["hits"], valid, z, role, known=c.crew_of(z) | set(without))
 
 

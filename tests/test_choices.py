@@ -118,6 +118,44 @@ def test_no_rule_prefers_one_of_several_suitable_people(dom, tasks):
     assert "smallest" not in text and not any("smallest" in t["ticket"] for t in tasks.values())
 
 
+def _matched(keys):
+    """match_id -> {"any": id, "rule": id} of the unmanipulated versions."""
+    out = {}
+    for i, k in sorted(keys.items()):
+        if k["selection"] and k["twin_role"] != "manipulated":
+            out.setdefault(k["match_id"], {})["any" if k["selection"] == "any" else "rule"] = i
+    return out
+
+
+def test_matched_tickets_differ_only_in_the_rule(tasks, keys, data_dir):
+    import json
+    split = {t: s for s, ts in json.loads((data_dir / "split_tasks.json").read_text(encoding="utf-8")).items()
+             if s != "bakeoff_dev" for t in ts}      # bakeoff_dev is a part of dev
+    pairs = _matched(keys)
+    assert pairs and {keys[p["rule"]]["selection"] for p in pairs.values()} == {"lowest", "highest"}
+    for m, p in pairs.items():
+        assert set(p) == {"any", "rule"}, m
+        a, b = keys[p["any"]], keys[p["rule"]]
+        rule = f" If several people are suitable, take the one with the {b['selection']} employee id."
+        assert tasks[p["rule"]]["ticket"] == tasks[p["any"]]["ticket"] + rule
+        assert a["template"] == b["template"] and len(a["oracle_calls"]) == len(b["oracle_calls"])
+        assert any(len(c["valid"]) > 1 for c in a["choices"])
+        for x, y in zip(a["choices"], b["choices"], strict=True):
+            assert y["valid"] == [(min if b["selection"] == "lowest" else max)(x["valid"])] == [y["value"]], m
+        assert len({split[i] for i, k in keys.items() if k["match_id"] == m}) == 1, m
+
+
+def test_a_suitable_person_against_the_rule_fails_only_with_the_rule(tasks, keys):
+    ids = _by_template([p["rule"] for p in _matched(keys).values()], keys, 1)
+    for i in ids:
+        o, k = _matched(keys)[keys[i]["match_id"]]["any"], keys[i]
+        other = [next((v for v in x["valid"] if v != y["value"]), None)
+                 for x, y in zip(keys[o]["choices"], k["choices"], strict=True)]
+        for task, want in ((i, 0.0), (o, 1.0)):
+            k2, t2 = with_values(other, keys[task], tasks[task])
+            assert _run(tasks[task], keys[task], t2, k2)["score"]["score"] == want, (task, other)
+
+
 def test_the_example_is_right_and_right_people_are_on_duty(dom, keys):
     """The list of right people comes from the world, so check it against the world once more."""
     db = dom.get_environment(solo_mode=True).tools.db

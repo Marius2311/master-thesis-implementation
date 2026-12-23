@@ -134,9 +134,19 @@ def pairs_of(rows: list[dict], **restrict) -> list[tuple[str, dict]]:
     return [(r["cluster"], measures(r, **restrict)) for r in rows] + reliability(rows)
 
 
+def matched(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Runs of the matched tickets (docs/deviations.md §6.2) without a deviation: (any suitable person is right, exactly
+    one is). Only tickets with both versions among the rows, so the two sides differ in nothing but the rule."""
+    rs = [r for r in rows if r["selection"] and not r["kinds"]]
+    open_ = {r["cluster"] for r in rs if r["selection"] == "any"}
+    both = open_ & {r["cluster"] for r in rs if r["selection"] != "any"}
+    return tuple([r for r in rs if r["cluster"] in both and (r["selection"] == "any") == flag] for flag in (True, False))
+
+
 def groups(rows: list[dict]) -> dict[str, dict[str, tuple[list[dict], dict]]]:
     """Breakdown -> group -> (rows, restriction of the deviation metrics)."""
     kinds = sorted({k for r in rows for k in r["kinds"]})
+    any_, one = matched(rows)
     out = {
         "domain": {d: ([r for r in rows if r["domain"] == d], {}) for d in sorted({r["domain"] for r in rows})},
         "tasks": {"without deviation": ([r for r in rows if not r["kinds"]], {}),
@@ -145,6 +155,8 @@ def groups(rows: list[dict]) -> dict[str, dict[str, tuple[list[dict], dict]]]:
         "kind": {k: ([r for r in rows if k in r["kinds"]], {"kind": k}) for k in kinds},
         "recipes": {name: ([r for r in rows if r["kinds"] and r["held_out"] == flag], {"held_out": flag})
                     for name, flag in (("trained", False), ("held out", True))},
+        "matched": {"any suitable person": (any_, {}), "exactly one person": (one, {}),
+                    **{f"exactly one: {s} id": ([r for r in one if r["selection"] == s], {}) for s in ("lowest", "highest")}},
     }
     return {b: {g: v for g, v in by.items() if v[0]} for b, by in out.items()}
 
@@ -184,6 +196,7 @@ def summarise(rows: list[dict], n_boot: int = N_BOOT) -> dict:
         "metrics": estimate(pairs_of(rows), n_boot),
         "by": {b: {g: {"runs": len(rs), "metrics": estimate(pairs_of(rs, **how), n_boot)} for g, (rs, how) in by.items()}
                for b, by in groups(rows).items()},
+        "one_vs_any": difference(*(pairs_of(rs) for rs in matched(rows)), n_boot),
         "templates": {t: {"runs": len(rs), "solved": sum(r["solved"] for r in rs)} for t in sorted({r["template"] for r in rows})
                       if (rs := [r for r in rows if r["template"] == t])},
         "failures": failure_causes(rows),
@@ -225,6 +238,13 @@ def _cell(m: dict | None, how: str, open_: dict | None = None) -> str:
     return f"{_num(m['value'], how)}{ci}{left}, n={m['n']:g}"
 
 
+def _diff(d: dict, m: str) -> list[str]:
+    """Difference, interval and reliability of a paired comparison as table cells."""
+    how = METRICS[m][2]
+    return [_num(d["diff"], how, True), f"[{_num(d['ci95'][0], how, True)}, {_num(d['ci95'][1], how, True)}]" if d["ci95"] else "–",
+            {True: "yes", False: "no", None: "–"}[d["reliable"]]]
+
+
 def _table(head: list[str], rows: list[list[str]]) -> list[str]:
     return ["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(r) + " |" for r in rows), ""]
 
@@ -264,6 +284,17 @@ def to_markdown(res: dict) -> str:
         rows = [[g, n, *(_cell(r["by"][by][g]["metrics"].get(m), METRICS[m][2]) for m in metrics)]
                 for g in gs for n, r in res["runs"].items() if g in r["by"][by]]
         out += [f"## {title}", "", *_table(["Group", "Run", *(METRICS[m][1].lstrip("– ") for m in metrics)], rows)]
+    rows = [[METRICS[m][1].lstrip("– "), n, _num(d["base"], METRICS[m][2]), _num(d["cand"], METRICS[m][2]), *_diff(d, m)]
+            for m in PER_GROUP for n, r in res["runs"].items() if (d := r["one_vs_any"].get(m))]
+    if rows:
+        out += ["## Matched tickets: any suitable person or exactly one", "",
+                "The same tickets without a deviation, once with several right answers and once with a rule that leaves one. "
+                "Compared in pairs; reliable = the interval does not include zero.", "",
+                *_table(["Metric", "Run", "Any suitable", "Exactly one", "Difference", "95% interval", "Reliable"], rows)]
+        gs = [f"exactly one: {s} id" for s in ("lowest", "highest")]
+        out += ["By rule (search results start with the lowest id, so whoever takes the first hit fails only for the highest):", "",
+                *_table(["Rule", *names], [[g, *(_cell(r["by"]["matched"].get(g, {"metrics": {}})["metrics"].get("task_success"), "share")
+                                                 for r in res["runs"].values())] for g in gs])]
     rows = [[c.replace("_", " "), *(f"{r['failures']['first'].get(c, 0)} / {r['failures']['any'].get(c, 0)}"
                                     for r in res["runs"].values())]
             for c in CAUSES if any(c in r["failures"]["any"] for r in res["runs"].values())]
@@ -272,9 +303,7 @@ def to_markdown(res: dict) -> str:
     out += ["## Why runs fail", "", "First point at which the behaviour broke down / runs that contain this breakdown at all.", "",
             *_table(["Cause", *names], rows)]
     for name, c in res["comparisons"].items():
-        rows = [[METRICS[m][1], _num(d["base"], METRICS[m][2]), _num(d["cand"], METRICS[m][2]), _num(d["diff"], METRICS[m][2], True),
-                 f"[{_num(d['ci95'][0], METRICS[m][2], True)}, {_num(d['ci95'][1], METRICS[m][2], True)}]" if d["ci95"] else "–",
-                 {True: "yes", False: "no", None: "–"}[d["reliable"]]]
+        rows = [[METRICS[m][1], _num(d["base"], METRICS[m][2]), _num(d["cand"], METRICS[m][2]), *_diff(d, m)]
                 for m in METRICS if (d := c["metrics"].get(m))]
         out += [f"## Comparison {name}", "", "Paired on the same tasks; reliable = the interval does not include zero.", "",
                 *_table(["Metric", "Base", "Candidate", "Difference", "95% interval", "Reliable"], rows)]

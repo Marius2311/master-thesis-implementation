@@ -40,6 +40,11 @@ def family(template: str) -> str:
     return next((name for prefix, name in FAMILIES.items() if template.startswith(prefix)), "other")
 
 
+def cluster_of(record: dict, key: dict) -> str:
+    """Tasks that are drawn together: both versions of a matched ticket, both twins of a pair, all runs of a task."""
+    return key.get("match_id") or key.get("pair_id") or record["task_id"]
+
+
 def intended(messages: list[dict]) -> list[tuple[int, str, dict]]:
     turns = [m for m in messages if m.get("role") == "assistant"]
     return [(t, name, args) for t, m in enumerate(turns) for name, args in intended_calls(m)]
@@ -87,7 +92,7 @@ def analyse_plan(record: dict, key: dict, twin: dict | None = None, decisions: d
     """One row of the isolated planning test (plan_test.py): only the plan counts, whatever else the model wrote."""
     tr = parse_trace(record["messages"])
     items: list[Item] = []
-    cluster = key.get("pair_id") or record["task_id"]
+    cluster = cluster_of(record, key)
     plan = _settler(record, cluster, decisions, items, decided)(
         plan_quality(tr, key, twin), lambda: plan_item(record["messages"], tr, key, twin))
     plan_errors = {"empty_plan", "step_without_expect", "unparsed_step_line", "step_numbering", "malformed_for_each",
@@ -108,7 +113,7 @@ def analyse(record: dict, key: dict, twin: dict | None = None, decisions: dict[s
     tr, calls = parse_trace(messages), intended(messages)
     checks = score_checks(messages, key, solved)
     items: list[Item] = []
-    settle = _settler(record, key.get("pair_id") or record["task_id"], decisions, items, decided)
+    settle = _settler(record, cluster_of(record, key), decisions, items, decided)
 
     plan = settle(plan_quality(tr, key, twin), lambda: plan_item(messages, tr, key, twin))
     steps = [settle(v, lambda j=j: step_item(messages, tr, calls, j)) for j, v in enumerate(adherence(tr, calls))]
@@ -148,7 +153,7 @@ def analyse(record: dict, key: dict, twin: dict | None = None, decisions: dict[s
     row = {
         "task_id": record["task_id"], "sample": record.get("sample_idx") or 0, "split": record.get("split"),
         "domain": record.get("domain", "db_bahn"), "template": key["template"], "family": family(key["template"]),
-        "role": key.get("twin_role", "none"), "cluster": key.get("pair_id") or record["task_id"],
+        "role": key.get("twin_role", "none"), "cluster": cluster_of(record, key), "selection": key.get("selection"),
         "kinds": sorted({d["kind"] for d in key.get("deviations") or []}),
         "held_out": any(d.get("held_out") for d in key.get("deviations") or []),
         "solved": solved, "format_valid": tr.format_valid, "components": score.get("components") or {},

@@ -130,6 +130,7 @@ class Group(NamedTuple):
     twin: Optional[tuple[dict, dict]]
     naive: Callable[[dict], Optional[tuple[dict, dict]]]     # act_naively for this task
     usable: bool = True     # False: the valid twin involves a train whose crew is off shift
+    mate: Optional["Group"] = None      # the same ticket with a rule that leaves one right person (matched)
 
 
 def act_naively(g: Gen, act: Callable, trial: dict) -> Optional[tuple[dict, dict]]:
@@ -144,7 +145,33 @@ def act_naively(g: Gen, act: Callable, trial: dict) -> Optional[tuple[dict, dict
         g.trial = None
 
 
-def template_groups(g: Gen, spec: Spec, limit: int, stats: dict) -> list[Group]:
+def matched(g: Gen, gid: str, act: Callable, open_: tuple[dict, dict]) -> Optional[Group]:
+    """The ticket once more, now with a rule that decides between the suitable people (docs/deviations.md §6.2).
+    None if only one person is suitable anyway or something else is left open. The highest id is asked for
+    wherever the search shows that person (about half of the tickets): results start with the lowest id, so an agent
+    that ignores the rule and takes the first hit fails there."""
+    task, key = open_
+    if any("range" in c for c in key["choices"]) or not any(len(c.get("valid", ())) > 1 for c in key["choices"]):
+        return None
+    for rule in ("highest", "lowest"):
+        def ruled(twin: bool, rule=rule):
+            g.rule = rule
+            try:
+                return act(twin)
+            finally:
+                g.rule = None
+        res = ruled(False)
+        if res is not None and len(res[1]["oracle_calls"]) == len(key["oracle_calls"]):
+            res[0]["id"] = f"{gid}__rule"
+            res[1].update(template=key["template"], match_id=gid, selection=rule)
+            if key.get("atomic"):
+                res[1]["atomic"] = True
+            key.update(match_id=gid, selection="any")
+            return Group(res[0]["id"], key["template"], *res, None, lambda trial: act_naively(g, ruled, trial))
+    return None
+
+
+def template_groups(g: Gen, spec: Spec, limit: int, stats: dict, matched_share: float = 0.0) -> list[Group]:
     """Up to `limit` clean tasks of one template, and the share of its entities that qualify."""
     name = spec.fn.__name__
     pool = [(item, v) for v in range(spec.variants) for item in g.pool(spec.pool)]
@@ -181,8 +208,11 @@ def template_groups(g: Gen, spec: Spec, limit: int, stats: dict) -> list[Group]:
             if spec.fn in PROPOSALS:
                 k["proposals"] = True
         seen.add(task["ticket"])
+        mate = None
+        if twin is None and spec.fn not in PROPOSALS and rng(g.seed, "matched", gid).random() < matched_share:
+            mate = matched(g, gid, act, res)
         out.append(Group(gid, name, task, key, twin, lambda trial, act=act: act_naively(g, act, trial),
-                         twin is None or not crew_off_shift(*twin, g.off_shift)))
+                         twin is None or not crew_off_shift(*twin, g.off_shift), mate))
     stats[name] = {"pool": len(pool), "tried": tried, "eligible": len(out),
                    "capacity": round(len(pool) * len(out) / max(1, tried))}
     return out
@@ -219,20 +249,27 @@ def split_groups(groups: list[Group], sizes: dict, seed: int) -> dict[str, list[
         xs[:] = [x for x in xs if x.usable]
         assert len(xs) >= len(SPLITS), f"HARD-FAIL: template {name} has only {len(xs)} tasks for {len(SPLITS)} splits"
     out = {s: [] for s in SPLITS}
+
+    def take(s: str, x: Group) -> int:
+        """Both versions of a matched ticket go into the same split and count like two tasks."""
+        both = [x] + ([x.mate] if x.mate else [])
+        out[s].extend(both)
+        return len(both)
     for s in SPLITS:
         for name, xs in sorted(left.items()):
             i = next((i for i, x in enumerate(xs) if may_enter(s, x.gid)), None)
             assert i is not None, f"HARD-FAIL: template {name} has no task for {s}"
-            out[s].append(xs.pop(i))
+            take(s, xs.pop(i))
     for s in SPLITS:
-        used = Counter({x.template: weight(x.template) for x in out[s]})
+        used: Counter = Counter()
+        for x in out[s]:
+            used[x.template] += weight(x.template)
         while len(out[s]) < sizes[s]:
             opts = [n for n, xs in left.items() if any(may_enter(s, x.gid) for x in xs)]
             if not opts:
                 break
             n = min(opts, key=lambda n: (used[n], rng(seed, "tie", s, n, used[n]).random()))
-            out[s].append(left[n].pop(next(i for i, x in enumerate(left[n]) if may_enter(s, x.gid))))
-            used[n] += weight(n)
+            used[n] += weight(n) * take(s, left[n].pop(next(i for i, x in enumerate(left[n]) if may_enter(s, x.gid))))
     return out
 
 
@@ -278,6 +315,7 @@ def finish_key(task: dict, key: dict, role: str, pair: Optional[str]) -> dict:
     k = {f: v for f, v in key.items() if f not in ("reread_steps", "decides", "atomic", "proposals")}   # generator internals
     k["deviations"] = k.get("deviations") or []
     k["twin_role"], k["pair_id"] = role, pair
+    k["match_id"], k["selection"] = key.get("match_id"), key.get("selection")
     k["goal_only"] = goal_only(key["template"])
     # a value that a deviation removed from the solution is no choice any more
     left = {v for c in k["oracle_calls"] for v in c["arguments"].values()} | set(task["evaluation_criteria"]["communicate_info"] or [])
@@ -395,7 +433,7 @@ def build(seed: int, profile: str, per_template: Optional[int] = None, cfg: Opti
     limit = per_template or prof["max_per_template"]
     groups = {}
     for spec in TEMPLATES:
-        groups[spec.fn.__name__] = template_groups(g, spec, limit, stats)
+        groups[spec.fn.__name__] = template_groups(g, spec, limit, stats, cfg.get("matched_share", 0.0))
         print(f"  {spec.fn.__name__:40s} {stats[spec.fn.__name__]}", file=sys.stderr, flush=True)
     every = [x for xs in groups.values() for x in xs]
     if per_template:        # a quick look: the splits only take turns

@@ -246,7 +246,8 @@ def test_targets_notice_every_kind_of_gap(wp2, splits):
 
 def test_every_split_has_the_same_mix_of_templates(wp2, splits):
     """No difficulty levels: a split is a fair sample because every template is about equally frequent. The goal-only
-    templates come twice as often as the others, so that they make up about a third."""
+    templates come twice as often as the others, so that they make up about a third. A matched ticket brings both its
+    versions into the split, so a template can end up one task further ahead."""
     if len(wp2) > 5000:
         pytest.skip("in the full pool some templates run out of different tasks")
     for name in SPLITS:
@@ -254,7 +255,7 @@ def test_every_split_has_the_same_mix_of_templates(wp2, splits):
         always_paired = {s.__name__ for s in gt.TWIN_TEMPLATES}
         rest = [v for k, v in n.items() if k not in always_paired and not k.startswith("t_goal")]
         goal = [v for k, v in n.items() if k.startswith("t_goal")]
-        assert max(rest) - min(rest) <= 1 and max(goal) - min(goal) <= 1, (name, n)
+        assert max(rest) - min(rest) <= 2 and max(goal) - min(goal) <= 2, (name, n)
         assert 2 * min(rest) - 1 <= min(goal) and max(goal) <= 2 * max(rest) + 1, (name, n)
         assert all("level" not in wp2[t] for t in splits[name])
 
@@ -308,7 +309,7 @@ def test_an_unfit_proposal_is_no_labelled_rejection(wp2):
 
 def test_dev_and_test_never_share_a_task_across_pool_sizes(wp2, splits):
     """The base model is checked on the small pool's dev tasks, so none may become a test task of the full pool."""
-    gid = {i: k["pair_id"] or i for i, k in wp2.items()}
+    gid = {i: k["match_id"] or k["pair_id"] or i for i, k in wp2.items()}
     for name, other in (("dev", "test"), ("test", "dev")):
         assert all(gt.may_enter(name, gid[i]) and not gt.may_enter(other, gid[i]) for i in splits[name])
 

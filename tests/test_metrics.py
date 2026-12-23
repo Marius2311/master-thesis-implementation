@@ -359,6 +359,26 @@ def test_the_report_end_to_end(pool):
     assert "Task success" in (tmp / "report.md").read_text() and (tmp / "items.jsonl").exists()
 
 
+def test_matched_tickets_are_compared_in_pairs(tmp_path):
+    from evaluation.metrics.report import summarise, to_markdown
+    rows = []
+    for i in range(12):
+        for sel in ("any", "highest" if i % 2 else "lowest"):
+            key = {**_task(template="t_goal_x"), "match_id": f"g{i}", "selection": sel}
+            rows.append({**analyse(_run(CLEAN, solved=sel != "highest", task=f"g{i}{sel}"), key), "file": 0})
+    # left out: a ticket whose other version was not run, and a manipulated one
+    lone = {**_task(template="t_goal_x"), "match_id": "lone", "selection": "any"}
+    dev = {**_task("manipulated", _label(kind="failure"), template="t_goal_x", pair="p"), "match_id": "g0", "selection": "any"}
+    rows += [{**analyse(_run(CLEAN, solved=False, task=t), k), "file": 0} for t, k in (("lone", lone), ("dev", dev))]
+    res = summarise(rows, 500)
+    d = res["one_vs_any"]["task_success"]
+    assert (d["base"], d["cand"], d["reliable"]) == (1.0, 0.5, True)
+    by = res["by"]["matched"]
+    assert (by["exactly one: lowest id"]["metrics"]["task_success"]["value"], by["exactly one: highest id"]["runs"]) == (1.0, 6)
+    text = to_markdown({"runs": {"m": res}, "plan_test": {}, "warnings": [], "comparisons": {}})
+    assert "| Task success | m | 100.0 | 50.0 | -50.0 |" in text
+
+
 @pytest.mark.parametrize("change, message", [
     (lambda r: {**r, "split": "test"}, "final evaluation"), (lambda r: {**r, "generation": {}}, "training-data"),
     (lambda r: {**r, "task_id": "zz"}, "not in the answer keys"), (lambda r: {**r, "plan_test": True}, "planning test"),

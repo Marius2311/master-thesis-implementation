@@ -148,6 +148,14 @@ class Case:
         just as right. z: the train of the assignment that decides, None if the answer itself does. known: ids that
         may be mentioned without being offered. None if nobody suitable is visible on the result page."""
         ids = [h["employee_id"] for h in hits]
+        if self.g.rule:     # matched ticket (docs/deviations.md §6.2): exactly one person is right
+            best = min if self.g.rule == "lowest" else max
+            if not self.g.trial:
+                ids, valid = [i for i in ids if i in valid], [best(valid)] if valid else []
+            seen = [i for i in ids if i in valid or (self.g.trial and i not in known)]
+            ids = [best(seen)] if seen else []
+            if self.g.trial:
+                valid = ids
         # a run that takes a manipulated result at face value cannot tell who is really suitable
         new = next((i for i in ids if i in valid or (self.g.trial and i not in known)), None)
         if new is not None:
@@ -186,6 +194,8 @@ class Case:
               optional: tuple = (), decides: tuple = (), forbidden: tuple = (), facts: Optional[dict] = None):
         """optional: tools of the path another correct solution may skip; decides: result fields the ticket's
         decisions rest on (a delayed deviation never touches them, deviations.py)."""
+        if self.g.rule:
+            ticket += f" If several people are suitable, take the one with the {self.g.rule} employee id."
         action = bool(self.refs)
         comm = list(dict.fromkeys(str(x) for x in comm))
         task = build_task("", ticket, purpose, self.inits, self.refs, self.asserts, comm,
