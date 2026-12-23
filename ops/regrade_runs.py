@@ -1,7 +1,7 @@
 """
 ops/regrade_runs.py
 ===================
-Grades the stored runs of a harness selection or its follow-up again with the current verifier and repeats the comparisons
+Grades the stored runs of a harness selection again with the current verifier and repeats the comparisons
 and the adoption decisions, old and new side by side. CPU only, no model. Only reads WORK, so it can run next to a selection
 that is still going; everything goes to the terminal.
 
@@ -138,7 +138,7 @@ def decisions(a: argparse.Namespace, rows: dict[str, list[dict]], folder: Path) 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--work", required=True, help="work folder of the selection or the follow-up; it is only read")
+    ap.add_argument("--work", required=True, help="work folder of the selection; it is only read")
     ap.add_argument("--out", help="also write the new rows here (another folder)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--examples", type=int, default=6, help="changed answers to print, picked by position")
@@ -172,7 +172,7 @@ def main() -> int:
             answer = " ".join(c[6].split()).encode("ascii", "replace").decode()
             print(f"  e.g. {c[0]} {c[1][0]} run {c[1][1]}: {'; '.join(c[at])} | {answer[-300:]}")
 
-    if any(n.endswith(f"_{rules.NO_THINKING}") for n in names):        # the main run; the follow-up has no stages of its own here
+    if any(n.endswith(f"_{rules.NO_THINKING}") for n in names):
         for w in ("old", "new"):
             with tempfile.TemporaryDirectory() as tmp:
                 print("\n".join([f"\ndecisions of the main run, {w} answer check", *(f"  {x}" for x in decisions(settings, both[w], Path(tmp)))]))

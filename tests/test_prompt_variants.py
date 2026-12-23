@@ -1,8 +1,11 @@
-"""The drafts of the prompt round: same format as the prompt in use, domain-neutral work block, no hint at manipulated results."""
+"""The variants of the prompt round: same format as the prompt in use, domain-neutral work block, no hint at manipulated results."""
 
 import re
 
-from agent_format.prompt import FORMAT_BLOCK
+import pytest
+
+from agent_format.harness import REACT_BLOCK, parse_aids, with_prompt_aids
+from agent_format.prompt import FORMAT_BLOCK, build_system_prompt
 from agent_format.prompt_variants import ENVIRONMENT_BLOCK, WORK_BLOCK
 from agent_format.spec import DEVIATION_KINDS
 
@@ -30,3 +33,22 @@ def test_environment_block_names_only_real_tools_and_the_real_limit():
     named = {n for n in re.findall(r"`([a-z_]+)`", ENVIRONMENT_BLOCK) if n not in ("total_hits", "available_at")}
     assert named and all(hasattr(BahnTools, n) for n in named)
     assert f"at most {MAX_HITS} hits" in ENVIRONMENT_BLOCK
+
+
+@pytest.mark.parametrize("mode", ["native", "text"])
+def test_variants_change_only_their_part(mode):
+    base = build_system_prompt("POLICY", [{"name": "t"}], mode)
+    a, b, c = (with_prompt_aids(base, (v,)) for v in ("prompt_A", "prompt_B", "prompt_C"))
+    assert a == base.replace(FORMAT_BLOCK, WORK_BLOCK) != base
+    assert b.startswith(f"POLICY\n\n{ENVIRONMENT_BLOCK}\n\n") and b.replace(ENVIRONMENT_BLOCK + "\n\n", "") == base
+    assert c == b.replace(FORMAT_BLOCK, WORK_BLOCK)
+    react = with_prompt_aids(base, ("prompt_B", "react"))
+    assert ENVIRONMENT_BLOCK in react and REACT_BLOCK in react and "<plan>" not in react
+
+
+def test_only_one_system_prompt_at_a_time():
+    assert parse_aids("final_check,prompt_C,plan_status") == ("prompt_C", "plan_status", "final_check")
+    assert parse_aids("react,prompt_B") == ("prompt_B", "react")
+    for wrong in ("prompt_A,prompt_B", "prompt_A,react", "prompt_C,react"):
+        with pytest.raises(ValueError, match="one system prompt"):
+            parse_aids(wrong)

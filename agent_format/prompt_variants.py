@@ -1,22 +1,24 @@
 """
 agent_format/prompt_variants.py
 ===============================
-DRAFTS of the prompt round (docs/harness-selection.md): two changes of the one system prompt, written from the failures of the
-untrained Qwen3-4B in the main run on dev, before any of them was run.
+The prompt round (docs/harness-selection.md, §5): two changes of the one system prompt, written from the failures of the
+untrained Qwen3-4B in the main run on dev. Texts and rules were final before any of them was run.
 
     A  working instructions: replaces FORMAT_BLOCK. Same format, same meaning of every tag, shorter, ordered by message.
     B  environment: a section after the domain policy. Explains how trains, vehicles, people and orders belong together.
     C  both
 
 At most one of them replaces the prompt, for every condition and model (CLAUDE.md hard rule 2); this file goes then.
+Until then they are switched on like an aid of the harness: rollout.py --harness prompt_A[,AID].
 B holds only facts of the tools and the policy and no word about manipulated results: noticing them is what is measured.
 
-Stdlib only.
+Stdlib only (+ data_pipeline.common).
 """
 
 from __future__ import annotations
 
-from agent_format.prompt import FORMAT_BLOCK
+from agent_format.prompt import _TOOL_RULE_NATIVE, FORMAT_BLOCK
+from data_pipeline.common import TOOLS_BLOCK_TMPL
 
 # The worked example stays word for word: calls stand only in its headings, because models copied them from the text
 _EXAMPLE = FORMAT_BLOCK[FORMAT_BLOCK.index("Example with placeholder tools"):FORMAT_BLOCK.index("\n\nThink before each step")]
@@ -94,4 +96,21 @@ ENVIRONMENT_BLOCK = """## How things belong together
 - **Causes.** Report the cause of a delay in the words of the tool.
 - **The answer** covers every part of the request, each with its ids and with the fixed wording of rule 7 where it applies."""
 
-VARIANTS = {"A": ("work",), "B": ("environment",), "C": ("work", "environment")}
+VARIANTS = {"prompt_A": ("work",), "prompt_B": ("environment",), "prompt_C": ("work", "environment")}
+
+
+def _swap(prompt: str, old: str, new: str) -> str:
+    if prompt.count(old) != 1:
+        raise ValueError("the system prompt does not have the expected parts")
+    return prompt.replace(old, new)
+
+
+def apply(system_prompt: str, variant: str) -> str:
+    """The prompt of agent_format.prompt.build_system_prompt with the parts of one variant."""
+    if "work" in VARIANTS[variant]:
+        system_prompt = _swap(system_prompt, FORMAT_BLOCK, WORK_BLOCK)
+    if "environment" in VARIANTS[variant]:
+        tools = TOOLS_BLOCK_TMPL.split("{tools_block}")[0].strip()     # what follows the policy: the tools or the rule for calls
+        behind = tools if tools in system_prompt else _TOOL_RULE_NATIVE
+        system_prompt = _swap(system_prompt, behind, f"{ENVIRONMENT_BLOCK}\n\n{behind}")
+    return system_prompt

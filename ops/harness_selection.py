@@ -475,7 +475,7 @@ def replay(work: Path) -> None:
     print(f"written: {work / 'report.md'}")
 
 
-def start(a: argparse.Namespace, work: Path, now: str) -> Lab | None:
+def start(a: argparse.Namespace, work: Path, now: str, kind: type = Lab) -> Lab | None:
     """The lab of a work folder, or None if the folder is in use or belongs to another version."""
     lock = open(work / ".lock", "w")
     try:
@@ -494,7 +494,7 @@ def start(a: argparse.Namespace, work: Path, now: str) -> Lab | None:
         a.shards = json.loads(settings.read_text())["shards"]
     write_atomic(settings, json.dumps(vars(a), indent=1))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # so that `finally` stops the server
-    lab = Lab(a)
+    lab = kind(a)
     lab.lock = lock
     return lab
 
