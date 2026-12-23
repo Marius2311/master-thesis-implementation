@@ -1,0 +1,76 @@
+# Training data for SFT (WP5)
+
+One teacher run produces the demonstrations of every trained variant. The teacher solves each training task, every rollout is stored, and the training sets are selected afterwards. Code: `sdg_pipeline/db_bahn/generation.py` (rollouts), `data_pipeline/build_sft_variants.py` (selection), `training_pipeline/collator_multiturn.py` (masking), `ops/generate_sft.sh` (the run).
+
+## 1. What the teacher does for each task
+
+| Phase | When | What for |
+|---|---|---|
+| `free` | always; up to 3 rollouts, until one solves the task | No check influences these runs, so they show what a filter by outcome alone would see (ablation A1). A good one also serves the full method |
+| `gated` | if the free run is not usable; up to 8 rollouts | The search goes back to the last good turn and continues. Each turn is tested before it is executed; a broken or dishonest one is sampled again. A change that the reference solution does not contain is found when the run is over, and the search goes back before it |
+| `clean` | if the usable run contains a mistake of the teacher; up to 3 rollouts | One branch continues **before** the mistake, so that the demonstration does not show it |
+
+The teacher never gets a hint; it only continues from an unchanged history.
+
+**Usable** means: solved, format-valid, and every scored check right (`evaluation/label_check.py`). A **demonstration** is a usable run without a mistake of the teacher.
+
+Nothing is thrown away: the record holds all rollouts in `attempts`, with every rejected turn. Another filter therefore needs no new GPU run.
+
+## 2. Mistakes of the teacher are replaced, not shown
+
+Decided by Marius on 23 Dec 2026: the demonstrations contain **no mistake of the teacher, not even a repaired one**. The model meets its own mistakes in RL.
+
+A mistake is a wrong action: a call the domain rejects (`own_error`), a change the reference solution does not contain (`wrong_write`), or a call of a tool that does not exist (`unknown_tool`).
+
+A **plan gap** is no mistake and stays: a correct result shows a case the plan did not cover, the teacher reports it and revises. That is the target behaviour, and many tasks need it, because the plan is written before the facts are known. In a check with one training task per template and twin role, the reference agent itself had to do it in 15 templates.
+
+Reasons for the decision:
+
+- **Too rare to matter.** The 27B made a rejected call in 5 of 288 runs without retries (dev, 22 Dec 2026, debug only).
+- **No reliable way to add more.** No paper read tests which share of repaired mistakes is best for agents. The shares used differ widely: about 20% in STeP (arXiv 2505.20023, calculated from its counts), about 67 to 90% in Agent-R (2501.11425), 80% in PALADIN (2509.25238). Taking the mistakes from the small model would mix a second source into the demonstrations of the teacher.
+- **Twins.** A mistake in the clean twin would put a deviation on both sides of the pair.
+
+The behaviour is still taught in SFT through injected deviations: an unplanned action replaces the call of the teacher by a wrong one, and an injected failure rejects a call.
+
+**Limitation to state:** STeP performed better with repaired mistakes than without them (0.672 against 0.624 on average), and artificial mistakes transferred poorly to a model's own ones in another study (2512.02389). SFT-only is therefore not trained on real mistakes.
+
+## 3. What each variant trains on
+
+| File | Conditions | Selected trace |
+|---|---|---|
+| `full` | C1, C3, A2 | the first demonstration (§1) |
+| `outcome_only` | A1 | the first free rollout that solved the task, whatever its checks and format look like |
+
+Both files hold **one trace of exactly the same tasks**, so the amount of data and the tasks cannot explain a difference. A task that has no trace for one variant leaves both, and its twin with it. `manifest.json` counts what was lost and why.
+
+**A2** starts from the same SFT model as C3 and differs only in the RL reward: deviations that the model caused itself are not scored. Outcome, clean tasks and injected deviations count in both. For SFT alone there is no such ablation. A2 only shows something if the model still causes deviations itself after SFT, so count them on dev before spending GPU time on it.
+
+A consequence for the interpretation of **A1**: about half of the teacher's free runs that solve the task break the format somewhere (dev, 22 Dec 2026, debug only: 27B solved 262 of 288 runs, 143 were usable). A1 therefore also learns from imperfect formats, and from the few mistakes of the teacher. This is part of what "outcome only" means and has to be stated with the results.
+
+## 4. What gives no loss
+
+| Tokens | Why |
+|---|---|
+| system, ticket, tool results | not written by the model |
+| a call the harness altered (`injected_action`) | the agent did not choose it; the rest of the turn is trained |
+
+This holds for both variants. A message marks an altered call with the key `mask` (`{"calls": [i]}`). The collator finds the text in the rendered conversation, checks that the token ids are the same as without a mask, and fails if it cannot place one.
+
+The tool schemas are rendered by the chat template (`tools` in each row), as at inference (`docs/agent-format.md`, canonical student rendering).
+
+## 5. How to run
+
+```bash
+WORK=/data/x bash ops/generate_sft.sh            # trial: small pool, 120 training tasks
+WORK=/data/y TRIAL=0 bash ops/generate_sft.sh    # the real run: full pool, all of sft_train
+```
+
+The trial takes the same steps with the same settings as the real run, on fewer tasks.
+
+The same command continues after an interruption. A task that was hit by a server failure is not written and is repeated. The tasks run in rounds over the templates with both twins next to each other, so an unfinished run already holds complete pairs of every template. The script refuses to mix two code versions or pools in one folder.
+
+`RAW_RUNS=1` adds the runs **without** any selection on dev and the WP4 metrics. Only those measure the models: the generated data was selected with the answer key.
+
+`training_pipeline/check_sft_data.py` reports the token lengths. Set `--max-seq-len` of `train_traj.py` so that no trace is dropped, because a dropped trace breaks its pair.
+
+The former three-leg data path (`format_traj_for_training.py`, `build_sft_mix.py`, `derive_db_caps.py`, the ToolACE and AReaL converters, `ops/build_sft_data.sh`) is no longer used: Marius decided on 22 Dec 2026 that every variant trains on the custom domain only.

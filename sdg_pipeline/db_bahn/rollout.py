@@ -1015,8 +1015,8 @@ def main():
     ap.add_argument("--free-runs", type=int, default=3,
                     help="--generation: rollouts without any selection, until one solves the task (the data of the "
                          "outcome-only ablation)")
-    ap.add_argument("--mistake-tries", type=int, default=2,
-                    help="--generation: branches per task behind a mistake of the teacher, and before it")
+    ap.add_argument("--clean-tries", type=int, default=3,
+                    help="--generation: branches per task that replace a mistake of the teacher")
     ap.add_argument("--branch-on-fail", action="store_true",
                     help="A1: on a failed rollout, keep the gold-path prefix and resample only the tail")
     ap.add_argument("--branch-attempts", type=int, default=2,

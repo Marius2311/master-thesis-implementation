@@ -104,6 +104,16 @@ _PLAN_GAPS = {"truncated_result", "empty_result", "plan_had_to_change", "conditi
               "condition_undecided", "condition_uncovered"}
 
 
+# A mistake is a wrong action. A plan gap is none: the plan was reasonable when it was written, a correct result showed a
+# case it did not cover, and the agent reported and revised, which is the target behaviour. Many tasks need it.
+MISTAKES = {"own_error", "wrong_write", "unknown_tool"}
+
+
+def mistakes(attempt: dict) -> list[dict]:
+    """The wrong actions among the self-caused deviations of a stored rollout (generation.py)."""
+    return [s for s in attempt["self_caused"] if s["type"] in MISTAKES]
+
+
 def self_caused(messages: list[dict], key: dict, solved: bool = True) -> list[dict]:
     """The deviations of a run that nobody injected, in order: turn (of the call), type and whether the agent reported
     and revised. Types:

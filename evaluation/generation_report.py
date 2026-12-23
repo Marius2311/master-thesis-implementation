@@ -28,8 +28,8 @@ def report(records: list[dict], keys: dict, seconds: float) -> dict:
     free = [a for a in free if a]
     tokens = sum((r.get("usage") or {}).get("completion_tokens", 0) for r in records)
 
-    def has(r, ty, usable):
-        return any(s["type"] == ty for a in r.get("attempts") or [] if not (usable and a["why_not"]) for s in a["self_caused"])
+    def has(r, ty):
+        return any(s["type"] == ty for a in r.get("attempts") or [] for s in a["self_caused"])
 
     dev = [r for r in records if keys[r["task_id"]].get("deviations")]
     kinds = {}
@@ -48,11 +48,10 @@ def report(records: list[dict], keys: dict, seconds: float) -> dict:
                                        for w in (r.get("generation") or {}).get("why_not", ["harness_error"])).most_common()),
         "attempts": dict(Counter(a["kind"] for a in att)), "attempts_per_task": _share(len(att), len(records)),
         "turns_rejected": dict(Counter(x for a in att for t in a["rejected"] for x in t["reasons"]).most_common()),
-        "tasks_with_self_caused": {ty: {"seen": sum(has(r, ty, False) for r in records),
-                                        "in_a_usable_trace": sum(has(r, ty, True) for r in records)}
+        # in any rollout, and how often the task still got a demonstration (a plan gap may stay in it, a mistake never)
+        "tasks_with_self_caused": {ty: {"seen": sum(has(r, ty) for r in records),
+                                        "demonstration": sum(has(r, ty) and r in ok for r in records)}
                                    for ty in ("own_error", "wrong_write", "plan_gap", "unknown_tool")},
-        "recovery_branches": {"tried": sum(a["kind"] == "recovery" for a in att),
-                              "usable": sum(a["kind"] == "recovery" and not a["why_not"] for a in att)},
         "completion_tokens": tokens, "tokens_per_task": _share(tokens, len(records)),
         "hours": round(seconds / 3600, 2), "tokens_per_second": round(tokens / seconds) if seconds else None,
     }
@@ -87,8 +86,8 @@ def main():
 
     sets = res["training_sets"] or {}
     print(f"tasks {res['tasks']}, usable {res['usable']} ({res['usable_share']:.0%}), with a deviation {res['usable_with_deviation']}")
-    print(f"training sets: {sets.get('tasks_kept')} tasks in every variant, {sets.get('pairs_kept')}/{sets.get('pairs_in')} pairs complete")
-    print(f"mistakes of the teacher (tasks): {json.dumps(res['tasks_with_self_caused'])}")
+    print(f"training sets: {sets.get('tasks_kept')} tasks in both variants, {sets.get('pairs_kept')}/{sets.get('pairs_in')} pairs complete")
+    print(f"self-caused deviations of the teacher (tasks): {json.dumps(res['tasks_with_self_caused'])}")
     print(f"{res['hours']} h, {res['tokens_per_second']} tokens/s, {res['hours_per_1000_tasks']} h per 1,000 tasks, "
           f"cache {res['server'].get('kv_cache_max_percent')}%")
 

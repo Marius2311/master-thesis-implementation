@@ -4,19 +4,16 @@ data_pipeline/build_sft_variants.py
 Turns ONE run of the training-data mode (rollout.py --generation) into the SFT data of every trained variant
 (Methodology §3.4 and §3.6; spec: docs/training-data.md).
 
-  full           plan, check, revise; preferably with a mistake of the teacher and its recovery     (SFT, SFT→RL)
-  injected_only  the same, but no trace holds a deviation the teacher caused itself                 (ablation A2)
+  full           plan, check, revise: solved, every check right, no mistake of the teacher in the trace
+                 (SFT, SFT→RL, and the ablation without self-caused deviations, which differs only in its RL reward)
   outcome_only   the first free run that solved the task, whatever its checks and its format look like (ablation A1)
 
-Every variant gets exactly one trace of exactly the same tasks, so the variants differ in the traces and not in the
-tasks or the amount of data. A task is dropped from all of them if one has no trace for it; a twin whose partner is
-dropped goes too, because the pairs only teach the difference between a deviation and none when both sides are there.
+Both variants get exactly one trace of exactly the same tasks, so they differ in the traces and not in the tasks or the
+amount of data. A task is dropped from both if one has no trace for it; a twin whose partner is dropped goes too,
+because the pairs only teach the difference between a deviation and none when both sides are there.
 
-What gives no loss (message key "mask", training_pipeline/collator_multiturn.py), while the model still sees it:
-  - a call the harness altered (unplanned action): the agent did not choose it; masked in every variant
-  - a turn with a mistake of the teacher (full only): everything but its checks. The next turn, which reports the
-    mistake and revises the plan, is trained. This is the only role of mistakes: they are no negative examples.
-  - outcome_only masks no mistakes: knowing which step was wrong is the step-level signal this ablation leaves out.
+A call the harness altered (unplanned action) gives no loss, while the model still sees it (message key "mask",
+training_pipeline/collator_multiturn.py): the agent did not choose it. The same in both variants.
 
 Deterministic: same input, same bytes. The validation share is drawn per pair and is the same in every variant.
 
@@ -33,13 +30,9 @@ from collections import Counter
 from pathlib import Path
 
 from data_pipeline.common import args_dict, write_jsonl
+from evaluation.label_check import mistakes
 
-VARIANTS = ("full", "injected_only", "outcome_only")
-MISTAKES = {"own_error", "wrong_write", "unknown_tool"}     # self-caused deviations that lie in the action itself
-
-
-def _types(attempt: dict) -> set[str]:
-    return {s["type"] for s in attempt["self_caused"]}
+VARIANTS = ("full", "outcome_only")
 
 
 def select(attempts: list[dict], variant: str) -> int | None:
@@ -47,32 +40,23 @@ def select(attempts: list[dict], variant: str) -> int | None:
     if variant == "outcome_only":
         return next((i for i, a in enumerate(attempts)
                      if a["kind"] == "free" and a["accepted"] and not a["n_unparsed_calls"]), None)
-    good = [i for i, a in enumerate(attempts) if not a["why_not"]]
-    if variant == "injected_only":
-        return next((i for i in good if not attempts[i]["self_caused"]), None)
-    # a recovered mistake first; a call of a tool that does not exist last, it is a slip in the format
-    return min(good, key=lambda i: ("own_error" not in _types(attempts[i]), "unknown_tool" in _types(attempts[i]), i),
-               default=None)
+    return next((i for i, a in enumerate(attempts) if not a["why_not"] and not mistakes(a)), None)
 
 
-def to_messages(system: dict, attempt: dict, variant: str) -> list[dict]:
+def to_messages(system: dict, attempt: dict) -> list[dict]:
     """The chat messages of an attempt, with arguments as dicts (as the chat template needs them) and masks."""
-    bad = {s["turn"] for s in attempt["self_caused"] if s["type"] in MISTAKES} if variant != "outcome_only" else set()
-    out, turn = [], -1
+    out = []
     for m in [system, *attempt["messages"]]:
         e = {"role": m["role"], "content": m.get("content") or ""}
         if m.get("tool_call_id"):
             e["tool_call_id"] = m["tool_call_id"]
         if m["role"] == "assistant":
-            turn += 1
             calls = m.get("tool_calls") or []
             if calls:
                 e["tool_calls"] = [{"id": c.get("id", ""), "type": "function", "function": {
                     "name": c["function"]["name"], "arguments": args_dict(c["function"].get("arguments"))}} for c in calls]
             altered = {x["call_id"] for x in m.get("injected_action") or []}
-            if turn in bad:
-                e["mask"] = {"all_but_checks": True}
-            elif altered:
+            if altered:
                 e["mask"] = {"calls": [i for i, c in enumerate(calls) if c.get("id") in altered]}
         out.append(e)
     return out
@@ -109,7 +93,7 @@ def build(records: list[dict], keys: dict, tools: list[dict], val_share: float) 
         for v in VARIANTS:
             i = chosen[t][v]
             a = r["attempts"][i]
-            msgs = to_messages(r["messages"][0], a, v)
+            msgs = to_messages(r["messages"][0], a)
             out[v][part].append({"messages": msgs, "tools": tools, "_meta": {
                 "task_id": t, "template": r["template"], "pair_id": keys[t].get("pair_id"),
                 "twin_role": keys[t].get("twin_role"), "teacher": r["teacher"], "variant": v, "attempt": i,
@@ -118,8 +102,8 @@ def build(records: list[dict], keys: dict, tools: list[dict], val_share: float) 
             st["traces"] += 1
             st["usable"] += not a["why_not"]
             st["from_" + a["kind"]] += 1
-            st["masked_turns"] += sum("mask" in m for m in msgs)
-            for ty in _types(a):
+            st["turns_with_a_masked_call"] += sum("mask" in m for m in msgs)
+            for ty in {s["type"] for s in a["self_caused"]}:
                 st["with_" + ty] += 1
     pairs = Counter(group[t] for t in kept if keys[t].get("pair_id"))
     manifest = {
