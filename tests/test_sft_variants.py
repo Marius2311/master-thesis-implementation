@@ -35,27 +35,26 @@ KEYS = {"a": {"pair_id": "p", "twin_role": "manipulated", "deviations": [{"kind"
 
 
 def test_each_variant_selects_its_own_trace():
-    gap, own = [(0, "plan_gap")], [(0, "own_error")]
+    own, slip = [(0, "own_error")], [(0, "unknown_tool")]
     att = [_attempt(accepted=False, why_not=["not_solved"]),
-           _attempt(why_not=["format_invalid"], self_caused=own),       # solved, but the checks are wrong
-           _attempt("gated", self_caused=gap), _attempt("recovery", self_caused=own), _attempt("clean")]
-    assert [select(att, v) for v in ("outcome_only", "full", "injected_only")] == [1, 3, 4]
-    assert select(att[:3], "full") == 2 and select(att[:3], "injected_only") is None
+           _attempt(why_not=["format_invalid"]),                        # solved, but the checks are wrong
+           _attempt("gated", self_caused=slip), _attempt(self_caused=own), _attempt("clean")]
+    assert [select(att, v) for v in ("outcome_only", "full")] == [1, 4]
+    # a mistake of the teacher never enters the full data, not even a repaired one
+    assert select(att[:4], "full") is None
+    # a plan that had to be revised after a correct result is no mistake
+    assert select([_attempt(self_caused=[(0, "plan_gap")])], "full") == 0
     # a gated run was steered by the checks, so the outcome-only variant never takes it
     assert select([_attempt("gated")], "outcome_only") is None
     assert select([_attempt(unparsed=1), _attempt()], "outcome_only") == 1
-    assert select([_attempt(self_caused=[(0, "unknown_tool")]), _attempt("clean")], "full") == 1
 
 
-def test_masks():
-    m = to_messages(SYS, _attempt(altered=True), "full")
+def test_only_an_altered_call_is_masked():
+    m = to_messages(SYS, _attempt(altered=True))
     assert m[2]["mask"] == {"calls": [1]} and "injected_action" not in m[2]
     assert m[2]["tool_calls"][0]["function"]["arguments"] == {"order": "A"}
-    assert to_messages(SYS, _attempt(altered=True), "outcome_only")[2]["mask"] == {"calls": [1]}
-    wrong = _attempt(self_caused=[(0, "own_error")], altered=True)
-    assert to_messages(SYS, wrong, "full")[2]["mask"] == {"all_but_checks": True}
-    assert to_messages(SYS, wrong, "outcome_only")[2]["mask"] == {"calls": [1]}
-    assert not any("mask" in x for x in to_messages(SYS, _attempt(self_caused=[(0, "plan_gap")]), "full"))
+    # outcome only: a mistake of the teacher gives loss, because this variant does not know which step was wrong
+    assert not any("mask" in x for x in to_messages(SYS, _attempt(self_caused=[(0, "own_error")])))
 
 
 def test_same_tasks_in_every_variant_and_only_whole_pairs():
@@ -65,10 +64,10 @@ def test_same_tasks_in_every_variant_and_only_whole_pairs():
     assert {v: [r["_meta"]["task_id"] for r in p["train"]] for v, p in out.items()} == dict.fromkeys(out, ["a", "b", "s"])
     assert man["pairs_kept"] == 1 and man["not_in_a_pair"] == 1 and man["variants"]["full"]["traces"] == 3
     # one variant has no trace of one twin: the pair leaves every variant
-    recs[2] = _record("b", _attempt(self_caused=[(0, "plan_gap")]))
+    recs[2] = _record("b", _attempt(self_caused=[(0, "own_error")]))
     out, man = build(recs, KEYS, [], 0.0)
     assert all([r["_meta"]["task_id"] for r in p["train"]] == ["s"] for p in out.values())
-    assert man["dropped_no_trace"] == {"injected_only": 1} and man["dropped_partner_missing"] == 1
+    assert man["dropped_no_trace"] == {"full": 1} and man["dropped_partner_missing"] == 1
     # a pair of which only one twin was generated yet
     assert build(recs[:2], KEYS, [], 0.0)[1]["tasks_kept"] == 1
 
@@ -81,7 +80,7 @@ def test_validation_share_keeps_pairs_together_and_is_deterministic():
             recs.append(_record(f"{i}{role}", _attempt()))
     out, _ = build(copy.deepcopy(recs), keys, [], 0.1)
     val = {v: [r["_meta"]["pair_id"] for r in p["val"]] for v, p in out.items()}
-    assert val["full"] == val["injected_only"] == val["outcome_only"] and 10 < len(val["full"]) < 80
+    assert val["full"] == val["outcome_only"] and 10 < len(val["full"]) < 80
     assert all(val["full"].count(p) == 2 for p in val["full"])
     assert build(recs[::-1], keys, [], 0.1)[0] == out
 
@@ -95,7 +94,7 @@ def test_generation_report_counts_mistakes_and_a_harness_error():
     from evaluation.generation_report import report
     keys = {**KEYS, "x": {"deviations": []}}
     good = {**_record("a", _attempt(why_not=["not_solved"], accepted=False, self_caused=[(0, "own_error")]),
-                      _attempt("recovery", self_caused=[(0, "own_error")])), "usage": {"completion_tokens": 100},
+                      _attempt("clean")), "usage": {"completion_tokens": 100},
             "generation": {"usable": True, "why_not": []}}
     for a in good["attempts"]:
         a["rejected"] = [{"turn": 1, "reasons": ["missing_check"]}]
@@ -103,7 +102,7 @@ def test_generation_report_counts_mistakes_and_a_harness_error():
     rep = report([good, broken], keys, 50)
     assert rep["usable"] == 1 and rep["usable_with_deviation"] == "1/1" and rep["usable_by_kind"] == {"failure": "1/1"}
     assert rep["why_not_usable"] == {"harness_error": 1} and rep["turns_rejected"] == {"missing_check": 2}
-    assert rep["tasks_with_self_caused"]["own_error"] == {"seen": 1, "in_a_usable_trace": 1}
+    assert rep["tasks_with_self_caused"]["own_error"] == {"seen": 1, "demonstration": 1}
     assert rep["tokens_per_second"] == 2
     # the builder counts the broken record as a task without a trace
     _, man = build([broken], {"x": {"twin_role": "none"}}, [], 0.0)

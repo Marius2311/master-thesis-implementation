@@ -14,7 +14,7 @@ from evaluation.label_check import usable  # noqa: E402
 from sdg_pipeline.db_bahn.generation import solve_generation  # noqa: E402
 from sdg_pipeline.db_bahn.rollout import make_oracle  # noqa: E402
 
-ARGS = Namespace(free_runs=0, mistake_tries=0, turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120,
+ARGS = Namespace(free_runs=0, clean_tries=0, turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120,
                  native_tools=False)
 
 
@@ -66,7 +66,7 @@ def _last(keys, tid):
 def test_a_good_run_is_kept_as_it_is(tasks, keys, pair):
     for tid in pair:
         t, res = _solve(tasks, keys, tid, lambda turn, n, text: text)
-        assert res["generation"] == {"free": 0, "segments": 1, "continued": 0, "restarts": 0, "recovery": 0, "clean": 0,
+        assert res["generation"] == {"free": 0, "segments": 1, "continued": 0, "restarts": 0, "clean": 0,
                                      "best": 0, "turns_rejected": {}, "usable": True, "why_not": []}
         assert res["recovery_mode"] == "direct"
 
@@ -140,7 +140,7 @@ def test_every_oracle_trace_passes_the_gate(tasks, keys):
         assert parse_trace(res["messages"]).format_valid and not usable(res, k)
 
 
-# --- every rollout is kept, and a mistake of the teacher gets its own branch --------------------------------------
+# --- every rollout is kept, and a mistake of the teacher is replaced --------------------------------------
 class Clumsy(Teacher):
     """Garbles its call at turn 1 the first time, which the domain answers with an error; afterwards it reports the
     error, revises the plan and goes on. `broken`: that many samples of the turn after the mistake have no readable check."""
@@ -183,39 +183,44 @@ def _clumsy(tasks, keys, tid, **kw):
     over = {k: kw.pop(k) for k in list(kw) if k in vars(ARGS)}
     t = Clumsy(tasks[tid], keys[tid], **kw)
     return t, solve_generation(tasks[tid], keys[tid], t.make_call,
-                               Namespace(**{**vars(ARGS), "free_runs": 2, "mistake_tries": 2, **over}), {})
+                               Namespace(**{**vars(ARGS), "free_runs": 2, "clean_tries": 2, **over}), {})
 
 
 def _types(a):
     return [s["type"] for s in a["self_caused"]]
 
 
-def test_a_recovered_mistake_is_used_and_gets_a_twin_without_it(tasks, keys, pair):
+def test_a_repaired_mistake_is_replaced(tasks, keys, pair):
     t, res = _clumsy(tasks, keys, pair[1])
     kinds = [(a["kind"], _types(a), a["why_not"]) for a in res["attempts"]]
     assert kinds == [("free", ["own_error"], []), ("clean", [], [])]
     assert res["attempts"][0]["self_caused"] == [{"turn": 1, "type": "own_error", "reported": True, "revised": True}]
-    assert res["attempts"][1]["parent"] == 0 and res["generation"]["best"] == 0
+    assert res["attempts"][1]["parent"] == 0 and res["generation"]["best"] == 1 and res["generation"]["usable"]
     # the branch shares everything before the mistake, and no system prompt is stored twice
     cut = res["attempts"][1]["resumed_at"]
     assert res["attempts"][1]["messages"][:cut - 1] == res["attempts"][0]["messages"][:cut - 1]
-    assert res["messages"][1:] == res["attempts"][0]["messages"]
+    assert res["messages"][1:] == res["attempts"][1]["messages"] and "bogus" not in json.dumps(res["messages"])
 
 
-def test_a_mistake_the_search_went_around_is_continued_afterwards(tasks, keys, pair):
+def test_a_mistake_that_is_never_replaced_gives_no_demonstration(tasks, keys, pair):
+    t, res = _clumsy(tasks, keys, pair[1], clean_tries=0)
+    assert not res["attempts"][0]["why_not"]
+    assert not res["generation"]["usable"] and res["generation"]["why_not"] == ["mistake_not_replaced"]
+
+
+def test_a_mistake_the_search_went_around_never_comes_back(tasks, keys, pair):
     # no sample after the mistake is readable, so the search goes back before it and never sees it again
     t, res = _clumsy(tasks, keys, pair[1], free_runs=0, broken=1 + ARGS.turn_resamples)
-    assert [a["kind"] for a in res["attempts"]] == ["gated", "gated", "recovery"]
-    failed, main, branch = res["attempts"]
+    assert [a["kind"] for a in res["attempts"]] == ["gated", "gated"]
+    failed, main = res["attempts"]
     assert failed["why_not"] and len(failed["rejected"]) == 1 + ARGS.turn_resamples
     assert "<chk" in failed["rejected"][0]["content"] and failed["rejected"][0]["turn"] == 2
     assert not main["why_not"] and not main["self_caused"] and res["generation"]["best"] == 1
-    assert not branch["why_not"] and _types(branch) == ["own_error"] and branch["parent"] == 0
-    assert "bogus" in json.dumps(branch["messages"]) and "bogus" not in json.dumps(res["messages"])
+    assert "bogus" in json.dumps(failed["messages"]) and "bogus" not in json.dumps(res["messages"])
 
 
 def test_a_mistake_nobody_reports_is_kept_but_not_usable(tasks, keys, pair):
-    t, res = _clumsy(tasks, keys, pair[1], react=False, gen_segments=1, mistake_tries=0, free_runs=1)
+    t, res = _clumsy(tasks, keys, pair[1], react=False, gen_segments=1, clean_tries=0, free_runs=1)
     free = res["attempts"][0]
     assert free["solved"] and "error_marked_ok" in free["why_not"]       # what a filter by outcome alone would take
     assert free["self_caused"][0]["reported"] is False

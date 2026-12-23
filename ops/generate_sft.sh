@@ -2,7 +2,7 @@
 # =============================================================================
 # ops/generate_sft.sh — WP5: generates the SFT data with the teacher (docs/training-data.md)
 #
-#   TRIAL=1 (default)  small pool, N_TASKS training tasks: does the output become training data for every variant, how
+#   TRIAL=1 (default)  small pool, N_TASKS training tasks: does the output become training data for both variants, how
 #                      often does the teacher make a mistake, how long will the big run take? Debugging only.
 #   TRIAL=0            the real run: full pool (POOL_PROFILE=full), every task of sft_train.
 #   RAW_RUNS=1         also one run WITHOUT any selection of the teacher and of STUDENT on all dev tasks, and then the

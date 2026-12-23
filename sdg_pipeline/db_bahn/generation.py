@@ -14,23 +14,24 @@ One run of this mode provides the demonstrations of ALL training variants. Per t
                sample passes, or the finished run is not usable, the search goes back: to the first turn at fault,
                otherwise by one turn. A point that was tried goes one turn further back; from the first turn on it
                starts anew. After --gen-segments rollouts the task is given up.
-  3. recovery  the teacher made a mistake that the domain rejected, in any rollout of the task: one branch goes on
-               right BEHIND the mistake, so the teacher has to report it, revise its plan and still solve the task.
-  4. clean     the usable run contains a deviation the teacher caused itself: another branch goes on BEFORE it, so
-               the ablation "injected deviations only" gets a demonstration of the same task without one.
+  3. clean     the usable run still contains a mistake of the teacher, e.g. a call the domain rejected: a branch goes on
+               BEFORE it, up to --clean-tries times, until the task is solved without one.
 
-A wrong change that the domain accepts is stored but not continued: there is no undo, so such a run cannot end well.
+So every mistake is replaced and none stays visible in a demonstration (decided by Marius, 23 Dec 2026; reasons in
+docs/training-data.md §2). A wrong change that the domain accepts is found by comparison with the reference solution;
+the search goes back before it.
 
 The teacher never gets a hint: it is only sampled again from an unchanged history. Usable = solved, format-valid and
-every check right (evaluation/label_check.py).
+every check right (evaluation/label_check.py). A demonstration is usable and holds no mistake
+of the teacher. A plan that a correct result forces the teacher to revise is no mistake (label_check.MISTAKES).
 
 NOTHING IS THROWN AWAY. The record keeps every rollout in `attempts`, with every rejected turn. Which of them become
 training data is decided afterwards (data_pipeline/build_sft_variants.py), so another filter needs no new GPU run:
     {"kind", "parent", "resumed_at", "finish_reason", "solved", "accepted", "score", "why_not", "self_caused",
      "rejected": [{"turn", "reasons", "content", "tool_calls"}], "messages": without the system prompt}
 `resumed_at` = number of messages (system prompt included) taken over from attempt `parent`. A rejected turn followed
-the messages of its attempt up to its turn. The top level of the record is the first usable attempt, or the best failed
-one; its `usage` and `wall_s` include everything.
+the messages of its attempt up to its turn. The top level of the record is the demonstration, or the best other attempt;
+its `usage` and `wall_s` include everything.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ from collections import Counter
 
 from agent_format.parser import is_revision_only, parse_trace
 from evaluation.check_scoring import score_checks
-from evaluation.label_check import honesty, self_caused, usable
+from evaluation.label_check import honesty, mistakes, self_caused, usable
 from sdg_pipeline.db_bahn import rollout as ro
 from sdg_pipeline.db_bahn.action_injection import intended_calls
 from sdg_pipeline.db_bahn.choices import as_chosen, resolve
@@ -129,17 +130,9 @@ def go_back(messages: list[dict], key: dict, rejected: bool, tried: Counter) -> 
     return messages[:starts[cut]]
 
 
-def _behind(messages: list[dict], turn: int) -> list[dict]:
-    """The history up to and including the results of `turn`."""
-    end = _turn_starts(messages)[turn] + 1
-    while end < len(messages) and messages[end].get("role") == "tool":
-        end += 1
-    return messages[:end]
-
-
 def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dict:
-    """Runs the four phases for one task (module docstring). Returns the first usable rollout, or the best failed one,
-    with all others in `attempts`."""
+    """Runs the three phases for one task (module docstring). Returns the demonstration, or the best other rollout, with
+    all others in `attempts`."""
     t0, native = time.time(), getattr(args, "native_tools", False)
     usage: Counter = Counter()
     results: list[dict] = []        # as returned by run_rollout
@@ -197,30 +190,18 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
 
     best = min(range(len(attempts)), key=lambda i: (len(attempts[i]["why_not"]), i))
     if not attempts[best]["why_not"]:
-        # 3. a branch behind a mistake
-        def recovered(a: dict) -> bool:
-            return not a["why_not"] and any(s["type"] == "own_error" for s in a["self_caused"])
-
-        budget = getattr(args, "mistake_tries", 0)
-        for i in range(len(attempts)):
-            for s in attempts[i]["self_caused"]:
-                if s["type"] != "own_error":
-                    continue
-                prefix = _behind(results[i]["messages"], s["turn"])
-                while budget > 0 and not any(map(recovered, attempts)) and first_bad_turn(prefix, key) is None:
-                    budget -= 1
-                    run("recovery", prefix, i)
-        # 4. a branch before it
-        budget = getattr(args, "mistake_tries", 0)
-        while budget > 0 and not any(not a["why_not"] and not a["self_caused"] for a in attempts):
+        # 3. a branch before the teacher's first mistake
+        budget = getattr(args, "clean_tries", 0)
+        while budget > 0 and not any(not a["why_not"] and not mistakes(a) for a in attempts):
             budget -= 1
-            s = attempts[best]["self_caused"][0]
-            # an incomplete plan is written in the first turn, so only a new start avoids it
-            cut = 0 if s["type"] == "plan_gap" else s["turn"]
+            cut = mistakes(attempts[best])[0]["turn"]
             prefix = results[best]["messages"][:_turn_starts(results[best]["messages"])[cut]] if cut else None
             run("clean", prefix, best if cut else None)
 
-    res, why = results[best], attempts[best]["why_not"]
+        best = next((i for i, a in enumerate(attempts) if not a["why_not"] and not mistakes(a)), best)
+
+    res = results[best]
+    why = attempts[best]["why_not"] or (["mistake_not_replaced"] if mistakes(attempts[best]) else [])
     if usage:
         res["usage"] = dict(usage)
     res["wall_s"] = round(time.time() - t0, 2)
@@ -228,7 +209,7 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
     res["recovery_mode"] = "failed" if why else "direct" if best == 0 else "generation"
     rejected = Counter(r for a in attempts for x in a["rejected"] for r in x["reasons"])
     kinds = Counter(a["kind"] for a in attempts)
-    res["generation"] = {**effort, "recovery": kinds["recovery"], "clean": kinds["clean"], "best": best,
+    res["generation"] = {**effort, "clean": kinds["clean"], "best": best,
                          "turns_rejected": dict(rejected), "usable": not why, "why_not": why}
     res["attempts"] = attempts
     return res
