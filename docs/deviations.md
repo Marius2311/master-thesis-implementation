@@ -164,7 +164,7 @@ The same ticket exists twice, with the same train, people and home base. One ver
 - **Deviations:** each version can become a twin pair of its own. The comparison uses only the runs without a deviation (`docs/metrics.md` §2).
 - **No other difference:** the policy says that any suitable person is right "unless the request says whom to take".
 
-The full pool (seed 42) holds 65 matched tickets in test, 43 in dev, 79 in rl_train and 528 in sft_train; 60% of the rules say "highest". With 65 tickets the test split shows only clear differences; smaller ones stay within the interval.
+The full pool (seed 42) holds 62 matched tickets in test, 42 in dev, 79 in rl_train and 526 in sft_train; 60% of the rules say "highest". With 62 tickets the test split shows only clear differences; smaller ones stay within the interval.
 
 ## 7. Twins, splits and pool sizes
 
