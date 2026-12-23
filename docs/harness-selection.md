@@ -1,0 +1,80 @@
+# Selection of the harness and the test-time computation
+
+Which aids the harness gives the model, and with which sampling it answers, is decided once, on the dev tickets, with untrained models, before the training data are generated. The result then holds for the teacher, the base models, every trained variant, the RL environment and the final tests (hard rule 2). Evidence and reasons for the choice of candidates: Experimental Setup, table "Harness and test-time compute".
+
+Code: `agent_format/harness.py` (aids), `sdg_pipeline/db_bahn/rollout.py --harness AID[,AID] --seed N`, `evaluation/harness_selection.py` (rules, report), `ops/harness_selection.py` (runs), `ops/smoke/harness_selection.sh` (one command on the H100).
+
+## 1. Settings
+
+The **plain harness** is the agent loop, the prompt with the plan and check format, "Please continue." (once after a message with only a plan, once with only a revision) and nothing else. Sampling: top-p 0.95, top-k 20, 3,072 tokens per turn, 20 turns.
+
+| Change | What it does |
+|---|---|
+| `no_thinking` | thinking mode off |
+| `drop_thinking` | the reasoning of earlier turns is not sent again |
+| `reminder` | short reminder of the format after the ticket and after the tool results of every turn |
+| `plan_status` | the agent's own plan after every result: steps to check now, steps still open; no judgement |
+| `format_fix` | a call without a plan or without its checks is not executed but returned as an error, once per kind |
+| `final_check` | the first final answer is answered once with "is everything done?" |
+| `examples` | two worked examples of the domain (training tickets) in the system prompt |
+
+Reference runs, **never adopted**: `verifier` (the same model judges every result in a separate call; it would take over the self-reflection that is to be trained), `vote` (5 candidates per turn, the most frequent action is executed), `react` (no plan and check format).
+
+What the harness adds to a tool result is stored apart (`harness_note`) and joined only in the request, so neither the verifier nor the metrics read it. A turn returned by `format_fix` is stored in `context`, not in the scored `messages`. Every request has a seed made from ticket, sample and turn, so two settings draw the same random numbers.
+
+## 2. Procedure and rules (fixed before the first run)
+
+A setting is judged once, after all dev tickets were run K times with it. K = 3 for the 4B, 2 for reference runs and the 27B. Differences are paired over tickets (cluster bootstrap, 95% interval).
+
+1. **Sampling:** 0.6, 1.0, and 1.0 with presence penalty 1.5. 0.6 stays unless another one solves reliably more.
+2. **Single changes** against the plain harness. Adopted if at least 3 points more are solved, the interval is above 0, false alarms on tickets without a deviation rise by at most 5 points, the detection of injected deviations is not reliably lower, and at most twice the tokens are generated.
+3. **Combination:** all adopted changes together, then backward elimination: the change whose removal costs least goes while that costs less than 2 points (or a limit is broken). Number of extra runs for 2 / 3 / 4 / 5 / 7 adopted changes: 1 / 4 / 8 / 13 / 19 at most (7: `drop_thinking` goes at once, because it has no effect without thinking).
+4. **Large model:** plain harness at 0.6 and 1.0, and the chosen setup. The lower end of its interval must be above -5 points; otherwise Marius decides. (First plan: -3. With two runs per ticket that would fail about half the time without any real loss.)
+
+Also reported: the share of tickets solved in at least one of the K runs, the upper limit of every method that chooses among complete runs, and how many votes an adaptive number of candidates would save.
+
+**Limits:** seven comparisons at 95% can adopt a change by chance; the 3 points and the elimination reduce this. The gain is measured on the tickets it was selected on, so its size is only reported from the final test. The false alarm limit can reject a change that makes the model write checks at all; the report shows both numbers.
+
+## 3. Running it
+
+    bash ops/smoke/harness_selection.sh      # in tmux; the same command continues after an interruption
+
+Progress: `$WORK/progress.txt`. Result: `$WORK/harness_results.tgz` with the report, the compact rows of all runs (`python evaluation/harness_selection.py --work FOLDER` repeats every decision from them) and complete rollouts of 15 tickets per setting. All rollouts stay in `$WORK/runs`. `$WORK/chosen.json` holds the setup and the flags for `rollout.py`.
+
+CPU test of the whole script with a simulated model, a server crash and a killed script (about 10 min): `HARNESS_E2E=1 pytest tests/test_harness_selection.py`.
+
+## 4. Afterwards
+
+- `ops/generate_sft.sh`, the GRPO loop, the benchmarks and the evaluation get the chosen flags. `agent_format/harness.py` is domain-neutral except for `EXAMPLES`.
+- Training on episodes with notes needs `wire_view()` in the conversion of the SFT data, otherwise the model is trained on inputs without them.
+- `--harness verifier` can be reused for a possible later comparison "base model with an external verifier" against the trained model (idea of Marius, 23 Dec 2026, not decided).
+- Idea of Marius, 23 Dec 2026, not decided: repeat the harness checks with the fine-tuned 4B, to see whether an aid helps it that did not help the base model. All conditions must then get the same aids again (hard rule 2).
+
+**Answer check.** The main run graded its runs with the literal answer check, which rejected some right answers
+for their wording (docs/metrics.md §7). `ops/regrade_runs.py --work WORK` grades the stored runs again and prints solved shares,
+comparisons and decisions, old and new. The rules stay the same; the regraded numbers are the ones that count.
+
+## 5. Prompt round: new system prompts, crossed with two aids
+
+No change was adopted in the main run, but the runs of the 4B showed failures that a clearer prompt may prevent, and `plan_status` (+1.5 points) and `final_check` (+2.2) looked helpful without reaching the bar. Decided by Marius, 23 Dec 2026: one round of new prompts, and both aids together with the old and the new prompt, so that the source of a gain can be told apart. Afterwards prompt, harness and sampling are frozen. `ops/smoke/prompt_round.sh`; texts in `agent_format/prompt_variants.py`; it replaces the separate follow-up planned before, which never ran.
+
+| Prompt | What changes |
+|---|---|
+| `prompt_A` | shorter working instructions, ordered by message; same format, same example |
+| `prompt_B` | a section after the policy that explains how trains, vehicles, people and orders belong together |
+| `prompt_C` | both |
+
+Texts and rules were fixed before the first run:
+
+1. **Choice:** each prompt with 3 runs per ticket and seeds of its own. One that breaks a limit of §2 against the old prompt is out; the one that solves most goes on. No text is changed afterwards.
+2. **Two by two:** old and chosen prompt, each without and with both aids, 8 runs per ticket, the same fresh seeds in all four cells.
+   a. The prompt is adopted under the rule of §2 (new against old, without aids).
+   b. The two aids are judged within the prompt that a. leaves, under the same rule. If adopted, each also runs alone, and one whose removal costs less than 2 points goes; the one that is left must pass the rule alone, otherwise both stay.
+   c. If neither a. nor b. adopts anything, prompt and aids together are judged once against the old prompt without aids.
+3. **Large model:** the final setup under the check of §2.
+4. **Reference, decides nothing:** `react` with 8 runs and the same seeds, with the environment section if the final prompt has it. It shows what planning and checking cost the untrained 4B. `REACT=0` leaves it out.
+
+By simulation (365 tickets, assumed spread of the tickets), a prompt with a true gain of 4 points is adopted in about 90% of cases, 5 points in 99%, and nothing is adopted without a gain in all of 4,000 repetitions. The tickets are those the prompts were written from, so a small optimism remains, and the thesis must report this as a second round.
+
+If no file can be sent from the machine, `ops/show_failures.py --work WORK overview` and `... part 1` (2, 3, ...) print the measures of all
+finished settings, the counted causes of failure and a sample of failed runs picked by a fixed rule. It only reads.
