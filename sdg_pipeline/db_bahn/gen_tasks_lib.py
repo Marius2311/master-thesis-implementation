@@ -216,11 +216,18 @@ class Gen:
                     for i in range(0, len(vids) - 1, 2)]
             return same + diff[:len(same)]
         # ------------------------------ WP2 pools (long templates) -------------------------
-        if kind == "trip_pairs":
-            trips = list(self.pool("trips_driver"))
-            order = rng(self.seed, "pool_trip_pairs").sample(range(len(trips)), len(trips))
-            return [TripPair(f"{sid(trips[i].train_number)}+{sid(trips[j].train_number)}", trips[i], trips[j])
-                    for i, j in zip(order, order[1:] + order[:1])]
+        if kind == "consecutive_trips":
+            # two trains that one person can really work on: the second departs after the first has arrived and within
+            # the length of a shift (8 hours) after the first departure
+            trips, r = self.pool("trips_driver"), rng(self.seed, "pool_consecutive_trips")
+            pairs = {}
+            for t in r.sample(trips, len(trips)):
+                last = f"{int(t.dep_time[:2]) + 8:02d}{t.dep_time[2:]}"
+                later = [u for u in trips if t.dep_time < t.arr_time < u.dep_time <= last]
+                if later:
+                    u = r.choice(later)
+                    pairs[t.train_number] = TripPair(f"{sid(t.train_number)}+{sid(u.train_number)}", t, u)
+            return list(pairs.values())
         if kind == "lookalike_pairs":
             # same product, two neighbouring digits swapped, different final stops
             by = {t.train_number: t for t in self.pool("trips")}

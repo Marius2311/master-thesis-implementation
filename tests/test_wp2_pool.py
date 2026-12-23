@@ -322,6 +322,18 @@ def test_only_people_on_duty_at_departure_are_assigned(tasks, wp2, master):
     assert "has to be on duty at the train's" in env.policy
 
 
+def test_one_driver_for_two_trains_can_really_do_both(wp2, master):
+    trips = {t.train_number: t for t in master.trips.values()}
+    seen = 0
+    for i, k in wp2.items():
+        if k["template"] == "t_long_one_driver_two_trains" and k["twin_role"] != "manipulated":
+            a, b = sorted((trips[c["arguments"]["train_number"]] for c in k["oracle_calls"] if c["name"] == "assign_crew"),
+                          key=lambda t: t.dep_time)
+            assert a.arr_time < b.dep_time, i
+            seen += 1
+    assert seen
+
+
 def test_an_unfit_proposal_is_no_labelled_rejection(wp2):
     """A careful run looks the proposed person up first and never meets the rejection, so these tickets carry a fork."""
     for name in ("t_action_cascade", "t_action_crew_duplicate"):

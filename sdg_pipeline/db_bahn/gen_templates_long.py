@@ -22,7 +22,7 @@ POOLS = {
     "t_long_shift_cover": "trips_driver", "t_long_lookalike_train": "lookalike_pairs",
     "t_long_namesake_assignment": "trips_driver", "t_long_depot_priority": "depot_pairs",
     "t_long_rotation_impact": "veh_pairs_mixed", "t_long_crew_request_mixed": "trips_driver",
-    "t_long_one_driver_two_trains": "trip_pairs", "t_long_repair_or_start": "trips_orders",
+    "t_long_one_driver_two_trains": "consecutive_trips", "t_long_repair_or_start": "trips_orders",
     "t_long_depot_balance": "trips", "t_long_shift_handover": "trips_driver",
 }
 
@@ -309,7 +309,7 @@ def t_long_crew_request_mixed(g: Gen, trip, r, inject, twin=False):
 
 
 def t_long_one_driver_two_trains(g: Gen, pair, r, inject, twin=False):
-    """One person for two trains: both qualifications and both departure times have to fit."""
+    """One person for two trains: both qualifications and both departure times have to fit, and the runs do not overlap."""
     ta, tb = pair.trip_a, pair.trip_b
     za, zb, qa, qb = ta.train_number, tb.train_number, qual_for(ta), qual_for(tb)
     if qa is None and qb is not None:

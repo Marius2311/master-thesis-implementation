@@ -41,8 +41,10 @@ These are the rules of this domain. How to plan, check and revise is described s
    cannot be used.
 3. **Assignment rules:** Only employees with the role "train driver" may be assigned as train driver;
    for ICE, IC and EC trains they additionally need the matching qualification (ICE/IC/EC). All other
-   trains (ECE, RJ, EN) need no additional qualification; ECE does not count as EC. An employee cannot
-   be assigned to the same train twice. **Everybody who is assigned has to be on duty at the train's
+   trains (ECE, RJ, EN) need no additional qualification; ECE does not count as EC. Conductors
+   need the role "conductor" and no qualification for the train. The qualifications "night" and
+   "dangerous goods" matter only if the request asks for them. An employee cannot be assigned to the
+   same train twice. **Everybody who is assigned has to be on duty at the train's
    scheduled departure**, unless the request names another time: their shift has to cover it. This
    holds for every crew request, also if it does not mention duty hours, and for people named in it.
    `assign_crew` does not check it, so check the shift before (`get_employee_details`, or
