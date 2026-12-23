@@ -42,6 +42,7 @@ BASE = rows()
     (rows(0.6), True, "all limits kept"),
     (rows(0.51), False, "gain"),
     (rows(0.5), False, "contains 0"),
+    (rows(0.4), False, "reliably worse"),
     (rows(0.6, alarm=0.2), False, "false alarms"),
     (rows(0.6, detected=0.5), False, "detection"),
     (rows(0.6, tokens=2100), False, "tokens"),

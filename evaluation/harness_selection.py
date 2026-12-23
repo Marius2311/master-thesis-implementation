@@ -114,7 +114,7 @@ def adopt(c: dict) -> tuple[bool, str]:
     if s["diff"] < MIN_GAIN - 1e-9:
         why.append(f"gain {s['diff'] * 100:+.1f} points, needed {MIN_GAIN * 100:+.0f}")
     if not (s["ci95"] and s["ci95"][0] > 0):
-        why.append("the interval contains 0")
+        why.append("reliably worse" if s["ci95"] and s["ci95"][1] < 0 else "the interval contains 0")
     why += broken_limits(c)
     return not why, "; ".join(why) or "gain large enough and reliable, all limits kept"
 
