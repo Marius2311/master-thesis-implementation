@@ -45,3 +45,25 @@ def test_other_splits_are_refused(tmp_path):
     (tmp_path / "runs/x.jsonl").write_text('{"split": "test", "task_id": "a"}\n')
     with pytest.raises(SystemExit, match="dev"):
         show.load(tmp_path, "x")
+
+
+def ended(last: str, components: dict, need=("MA-1", "already")):
+    msgs = [{"role": "user", "content": "x"}, {"role": "assistant", "content": f"<think>MA-1 already</think>{last}"}]
+    key = {"task": {"evaluation_criteria": {"communicate_info": list(need)}}, "say": list(need)}
+    return show.ending(({"messages": msgs}, {"components": components}, key))
+
+
+def test_ending_tells_missing_work_from_an_answer_in_the_wrong_place():
+    only = {"communicate": False, "completed": True, "db_match": True}
+    assert ended('<check step="1">ok – MA-1 already there</check>', only) == ("facts only inside tags", ["MA-1", "already"], True)
+    assert ended('<check step="1">ok – MA-1 already there</check>', {**only, "db_match": False})[2] is False
+    assert ended('<check step="1">ok</check>\nMA-1 is there.', only) == ("answer", ["already"], False)
+    assert ended('<revise from="2">\n2. a(b="c") | expect: d\n</revise>', only)[0] == "revision, next call not made"
+    assert ended('<check step="1">ok</check>', only)[0] == "checks only"
+    assert ended("MA-1", {**only, "completed": False})[0] == "cut off"
+
+
+def test_checks_without_a_result_count_as_invented():
+    check = {"role": "assistant", "content": '<check step="1">ok</check>'}
+    assert show.invented([{"role": "user", "content": "Please continue."}, check])
+    assert not show.invented([{"role": "tool", "content": "{}"}, check])

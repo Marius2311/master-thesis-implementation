@@ -6,6 +6,7 @@ Only reads WORK, so it can run next to a selection that is still going. CPU only
 
     python ops/show_failures.py --work /data/msc/harness_selection overview    # all settings, failures of one setting
     python ops/show_failures.py --work /data/msc/harness_selection part 1      # failed runs, first portion
+    python ops/show_failures.py --work /data/msc/harness_selection endings     # how runs end, what answers lack (needs numpy)
 
 The failed runs shown are picked by a fixed rule, not by hand: in turn from every first cause of failure (docs/metrics.md),
 within a cause one per template before a template repeats, the rest in the order of a hash. A ticket appears once.
@@ -26,7 +27,10 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from agent_format.parser import parse_trace  # noqa: E402
+from agent_format.spec import CONTINUE_MESSAGE, answer_text  # noqa: E402
 from evaluation.metrics.episode import CAUSES, analyse  # noqa: E402
+from evaluation.trajectory_reward import _flat, _visible  # noqa: E402
+from sdg_pipeline.db_bahn.choices import resolve  # noqa: E402
 
 WIDTH, PART_LINES, RUN_LINES = 230, 300, 75
 MEASURES = (("task_success", "solved"), ("format_valid", "format"), ("plan_quality", "plan ok"), ("adherence", "adhere"),
@@ -52,6 +56,7 @@ def load(work: Path, name: str) -> list[tuple[dict, dict, dict]]:
     tasks = json.loads((work / "data" / "tasks.json").read_text(encoding="utf-8"))
     say = {t["id"]: (t.get("evaluation_criteria") or {}).get("communicate_info") or [] for t in tasks}
     twins = {k["pair_id"]: k for k in keys.values() if k.get("twin_role") == "twin"}
+    full = {t["id"]: t for t in tasks}
     out = []
     with open(work / "runs" / f"{name}.jsonl", encoding="utf-8") as f:
         for line in f:
@@ -60,7 +65,7 @@ def load(work: Path, name: str) -> list[tuple[dict, dict, dict]]:
                 raise SystemExit("only dev runs may be looked at")
             key = keys[r["task_id"]]
             twin = twins.get(key.get("pair_id")) if key.get("twin_role") == "manipulated" else None
-            out.append((r, analyse(r, key, twin), {**key, "say": say[r["task_id"]]}))
+            out.append((r, analyse(r, key, twin), {**key, "say": say[r["task_id"]], "task": full[r["task_id"]]}))
     return out
 
 
@@ -109,6 +114,103 @@ def overview(work: Path, name: str) -> list[str]:
     out += solved_by("ticket type", runs, lambda x: [x[1]["family"]])
     out += solved_by("template", runs, lambda x: [x[1]["template"]])
     out += counts("format errors (runs that contain them)", Counter(c for e in errors for c in e))
+    return out
+
+
+ENDINGS = ("answer", "facts only inside tags", "revision, next call not made", "plan only", "checks only", "cut off", "nothing")
+
+
+def ending(x: tuple[dict, dict, dict]) -> tuple[str, list[str], bool]:
+    """(how the run ended, required facts its answer lacks, solved if text inside the tags counted as well). The last one
+    only separates "did not do the work" from "did it and wrote the answer in the wrong place"; it changes no score."""
+    record, row, key = x
+    msgs = record["messages"]
+    task = resolve(msgs, {k: v for k, v in key.items() if k not in ("say", "task")}, key["task"])[1]
+    need = (task.get("evaluation_criteria") or {}).get("communicate_info") or []
+    turns = [_visible(m.get("content")) for m in msgs if m.get("role") == "assistant"]
+    outside, everything = _flat("\n".join(map(answer_text, turns))), _flat("\n".join(turns))
+    lacks = [c for c in need if _flat(c) not in outside]
+    others = all(v is not False for k, v in row["components"].items() if k != "communicate")
+    inside = bool(lacks) and others and all(_flat(c) in everything for c in need)
+    last = turns[-1] if turns else ""
+    if row["components"].get("completed") is False:
+        how = "cut off"
+    elif answer_text(last).strip():
+        how = "answer"
+    elif need and all(_flat(c) in _flat(last) for c in need):
+        how = "facts only inside tags"
+    elif "<revise" in last:
+        how = "revision, next call not made"
+    elif "<plan" in last:
+        how = "plan only"
+    else:
+        how = "checks only" if "<check" in last else "nothing"
+    return how, lacks, inside
+
+
+def invented(messages: list[dict]) -> bool:
+    """A message checks results although no tool answered since the last message: the results are made up."""
+    return any(m["role"] == "assistant" and "<check" in _visible(m.get("content")) and messages[i - 1]["role"] != "tool"
+               for i, m in enumerate(messages))
+
+
+def looping(messages: list[dict]) -> bool:
+    return any(m["role"] == "assistant" and _visible(m.get("content")).count("<check") > 30 for m in messages)
+
+
+def endings(work: Path, base: str) -> list[str]:
+    """Settings side by side: planning and solving, how failed runs end, which facts answers lack; then answers to read."""
+    from evaluation.harness_selection import first_samples
+    from evaluation.metrics.stats import difference
+    prefix = base.rsplit("_", 1)[0]
+    names = [n for n in (base, *(f"{prefix}_{c}" for c in ("react", "examples", "final_check", "plan_status", "format_fix", "reminder")))
+             if (work / "rows" / f"{n}.json").exists()]
+    out = [f"-- solved minus {base}, same tickets and same number of runs: points, 95% interval"]
+    rows = {n: json.loads((work / "rows" / f"{n}.json").read_text(encoding="utf-8")) for n in names}
+    goal = {k: v["goal_only"] for k, v in json.loads((work / "data" / "answer_keys.json").read_text(encoding="utf-8")).items()}
+    for n in names[1:]:
+        k = 1 + min(max(r["sample"] for r in rows[x]) for x in (base, n))
+        for label, keep in (("all", None), ("detailed", False), ("goal only", True)):
+            a, b = ([(r["cluster"], {"s": tuple(r["m"]["task_success"])}) for r in first_samples(rows[x], k)
+                     if keep is None or goal[r["task_id"]] == keep] for x in (base, n))
+            if a and b:
+                d = difference(a, b)["s"]
+                ci = f"[{100 * d['ci95'][0]:+.1f}, {100 * d['ci95'][1]:+.1f}]" if d["ci95"] else "[no interval]"
+                out.append(f"   {n:<24}{label:<11}{100 * d['diff']:+6.1f}  {ci}  {k} runs per ticket")
+    show_runs = []
+    for n in names:
+        runs = load(work, n)
+        ends = [ending(x) for x in runs]
+        failed = [(x, e) for x, e in zip(runs, ends) if not x[1]["solved"]]
+        out += ["", f"== {n}: {len(runs)} runs, {len(failed)} failed"]
+        when = {"no_plan": "never a plan", "plan_after_action": "plan only after the first call"}
+        for label in ("plan in the first message", *when.values()):
+            some = [x for x in runs if when.get(x[1]["plan"][1], "plan in the first message") == label]
+            if some:
+                out.append(f"   {label:<34}{len(some):>5} runs, solved {100 * sum(x[1]['solved'] for x in some) / len(some):5.1f}%")
+        asked = [x for x in runs if any(m["role"] == "user" and m.get("content") == CONTINUE_MESSAGE for m in x[0]["messages"])]
+        out.append(f"   {'asked to continue':<34}{len(asked):>5} runs, solved {sum(x[1]['solved'] for x in asked)}")
+        for label, test in (("checks although no result came", invented), ("one message repeats checks (over 30)", looping)):
+            some = [x for x in runs if test(x[0]["messages"])]
+            out.append(f"   {label:<38}{len(some):>5} runs, solved {sum(x[1]['solved'] for x in some)}")
+        count = Counter(e[0] for _, e in failed)
+        out += [f"   failed, ended with: {how:<30}{count[how]:>5}" for how in ENDINGS if count[how]]
+        out.append(f"   {'failed, solved if tags counted':<50}{sum(e[2] for _, e in failed):>5}")
+        only = [(x, e) for x, e in failed if [k for k, v in x[1]["components"].items() if v is False] == ["communicate"]]
+        real = [(x, e) for x, e in only if e[0] == "answer"]
+        out.append(f"   {'failed only by missing facts':<50}{len(only):>5}")
+        out.append(f"   {'  of these with a real answer':<50}{len(real):>5}")
+        words = Counter(c if not any(ch.isdigit() for ch in c) and c[:1].islower() else "(an id, name, time or number)"
+                        for _, e in real for c in set(e[1]))
+        out.append("   facts these answers lack: " + "; ".join(f"{plain(w, 40)} {c}" for w, c in words.most_common(14)))
+        if n == base:
+            show_runs = real
+    out += ["", f"-- answers of {base} that fail only by missing facts, picked by hash"]
+    for x, e in sorted(show_runs, key=lambda y: hashlib.sha256(f"end|{y[0][1]['task_id']}|{y[0][1]['sample']}".encode()).hexdigest())[:16]:
+        answer = answer_text(_visible(x[0]["messages"][-1].get("content")))
+        ticket = next(m["content"] for m in x[0]["messages"] if m["role"] == "user")
+        out += [f"## {x[1]['task_id']} run {x[1]['sample']}", "TICKET " + plain(ticket, 420), "LACKS " + plain("; ".join(e[1])),
+                "ANSWER " + middle_out(answer, 500, 150)]
     return out
 
 
@@ -175,6 +277,8 @@ def show(x: tuple[dict, dict, dict]) -> list[str]:
             if sep:
                 body.append("  THINK " + middle_out(think.replace("<think>", ""), 250, 250))
             lines = [line for line in visible.splitlines() if line.strip()]
+            if len(lines) > 40:
+                lines = [*lines[:25], f"[.. {len(lines) - 30} lines ..]", *lines[-5:]]
             body += ["  | " + (middle_out(line, 500, 200) if i == last else plain(line, WIDTH - 4)) for line in lines]
             for c in m.get("tool_calls") or []:
                 f = c.get("function", c)
@@ -203,10 +307,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--run", default="4B_t0.6_plain", help="name of the setting, as in WORK/rows")
-    ap.add_argument("what", choices=("overview", "part"))
+    ap.add_argument("what", choices=("overview", "part", "endings"))
     ap.add_argument("n", type=int, nargs="?", default=1)
     a = ap.parse_args()
-    lines = overview(a.work, a.run) if a.what == "overview" else portion(load(a.work, a.run), a.n)
+    lines = (overview(a.work, a.run) if a.what == "overview" else endings(a.work, a.run) if a.what == "endings" else
+             portion(load(a.work, a.run), a.n))
     print("\n".join([f"===== START {a.what} {a.n}", *lines, f"===== END {a.what} {a.n}, {len(lines)} lines"]))
 
 
