@@ -140,14 +140,13 @@ class BahnDB(DB):
         return hashlib.sha256(json.dumps(state).encode()).hexdigest()
 
     def replay_copy(self) -> "BahnDB":
-        """A copy for generation and replay that duplicates only what tools.py mutates — maintenance
-        orders and delays at row level, the assignment and position lists — and shares the static world
-        (stations, lines, trips, vehicles, employees, schedule, shifts). A full deep copy takes ~0.9 s,
-        this one a few ms. Pending injections start empty. Byte-identical pools with either copy are
-        checked by tests/test_wp2_pool.py::test_replay_copy_isolates_every_mutation."""
+        """A copy for generation and replay that shares every row with the original. Only the lists and dicts that
+        tools.py changes are new, and tools.py replaces a row instead of changing it. A full deep copy takes ~0.9 s,
+        copying the rows of orders and delays 0.1 s (most of the time of a pool build), this one far below 1 ms.
+        Pending injections start empty. tests/test_wp2_pool.py::test_replay_copy_isolates_every_mutation."""
         db = self.model_copy()
-        db.maintenance_orders = {k: o.model_copy() for k, o in self.maintenance_orders.items()}
-        db.delays = [d.model_copy() for d in self.delays]
+        db.maintenance_orders = dict(self.maintenance_orders)
+        db.delays = list(self.delays)
         db.assignments = list(self.assignments)
         db.positions = list(self.positions)
         db._deviations = []

@@ -158,7 +158,9 @@ PYTHONPATH=. .venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42 -
 PYTHONPATH=. .venv-tau2/bin/python sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile full
 ```
 
-The full build has to reach at least 100 pairs per kind in test and in dev with trained recipes, 25 held-out pairs per kind in test, and 100 (test) and 50 (dev) clean unpaired tasks. **If one target is missed, it stops and writes nothing.** Four kinds with these numbers need more than the 800 test tasks first planned. `pool_report.md` holds the counts per kind, recipe, position and subtlety, and estimates whether every template has enough entities.
+The full build has to reach at least 100 pairs per kind in test and in dev with trained recipes, 25 held-out pairs per kind in test, and 100 (test) and 50 (dev) clean unpaired tasks. **If one target is missed, it stops and writes nothing.** Four kinds with these numbers need more than the 800 test tasks first planned. The targets are checked after every split, test and dev first. `pool_report.md` holds the counts per kind, recipe, position and subtlety, and estimates whether every template has enough entities.
+
+In the full test split, a held-out kind that lags behind the others gets every task that can carry it (`even_held_out`). Few tasks can carry `stale_data`, and without this rule trained recipes used them up: 23 pairs instead of 31. The full pool was built twice on 23 Dec 2026 as a trial (seed 42, about 2 minutes, byte-identical): all targets met, test 1,178, dev 935, rl_train 1,215 and sft_train 7,965 tasks.
 
 **Calibration:** `ops/smoke/wp2_calibration.sh` runs the untrained Qwen3-4B and one large open model on dev. Targets: the base model solves 20-50% overall, and the large model solves most tasks and at least some of every template. If a target is missed, the templates behind it are changed. The pool is frozen before any training. If the teacher comparison (`ops/smoke/wp1_format_validity.sh` with `SPLIT=dev`) already ran both models on the same pool, no second GPU run is needed, because the report reads those traces too:
 

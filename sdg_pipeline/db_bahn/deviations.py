@@ -816,8 +816,8 @@ class Chooser:
     """Greedy balance over kinds, recipes, position, delay and subtlety within one split. The numbers are
     targets of config/task_pool.yaml; gen_tasks.py checks the result."""
 
-    def __init__(self, world: World, split: str, cfg: dict):
-        self.w, self.split, self.cfg = world, split, cfg
+    def __init__(self, world: World, split: str, cfg: dict, even_held_out: bool = False):
+        self.w, self.split, self.cfg, self.even_held_out = world, split, cfg, even_held_out
         self.dropped = Counter()    # recipe -> candidates left out because they do not change the outcome
         self.n = Counter()      # (dimension, value) -> labels so far
 
@@ -868,7 +868,20 @@ class Chooser:
         r = rng(self.w.seed, "dev", self.split, task["id"])
         self.length = len(key["oracle_calls"])
         held = self.split == "test" and self.n["held_out", True] < self.cfg["held_out_share"] * (self.n["all"] + 1)
-        cands = [c for c in Finder(self.w, task, key).find() if (c.recipe in HELD_OUT) == held and c.impact is not False]
+        every = [c for c in Finder(self.w, task, key).find() if c.impact is not False]
+        cands = [c for c in every if (c.recipe in HELD_OUT) == held]
+        if self.even_held_out and self.split == "test" and not held:
+            # Few tasks can carry some held-out recipes (stale_data). A kind that lags behind the others gets every
+            # task that fits, or its tasks would be used up by trained recipes. It fills up the same held-out share.
+            most = max(self.n["kind", k, True] for k in KINDS)
+            late = [c for c in every if c.recipe in HELD_OUT and self.n["kind", c.kind, True] < most]
+            made = self._first(task, key, new_id, naive, late, r)
+            if made:
+                return made
+        return self._first(task, key, new_id, naive, cands, r)
+
+    def _first(self, task, key, new_id, naive, cands: list[Cand], r) -> Optional[tuple[dict, dict]]:
+        """The task with the first of these candidates, in order of cost, that changes the outcome."""
         if self.n["step1"] + 1 > (self.cfg["max_step1"] - 0.03) * (self.n["all"] + 1):
             cands = [c for c in cands if c.start > 1]
         cands.sort(key=lambda c: self._cost(c, r))

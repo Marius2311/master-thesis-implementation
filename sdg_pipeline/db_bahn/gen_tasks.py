@@ -46,6 +46,7 @@ from sdg_pipeline.db_bahn.seed_worldstate import rng
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR, DB_PATH
 
 SPLITS = ("test", "dev", "rl_train", "sft_train")
+MISSED = "HARD-FAIL: the pool misses its targets, nothing was written:\n  "
 CONFIG = Path(__file__).resolve().parents[2] / "config" / "task_pool.yaml"
 
 
@@ -128,6 +129,7 @@ class Group(NamedTuple):
     key: dict
     twin: Optional[tuple[dict, dict]]
     naive: Callable[[dict], Optional[tuple[dict, dict]]]     # act_naively for this task
+    usable: bool = True     # False: the valid twin involves a train whose crew is off shift
 
 
 def act_naively(g: Gen, act: Callable, trial: dict) -> Optional[tuple[dict, dict]]:
@@ -179,7 +181,8 @@ def template_groups(g: Gen, spec: Spec, limit: int, stats: dict) -> list[Group]:
             if spec.fn in PROPOSALS:
                 k["proposals"] = True
         seen.add(task["ticket"])
-        out.append(Group(gid, name, task, key, twin, lambda trial, act=act: act_naively(g, act, trial)))
+        out.append(Group(gid, name, task, key, twin, lambda trial, act=act: act_naively(g, act, trial),
+                         twin is None or not crew_off_shift(*twin, g.off_shift)))
     stats[name] = {"pool": len(pool), "tried": tried, "eligible": len(out),
                    "capacity": round(len(pool) * len(out) / max(1, tried))}
     return out
@@ -213,6 +216,7 @@ def split_groups(groups: list[Group], sizes: dict, seed: int) -> dict[str, list[
         left[x.template].append(x)
     for name, xs in left.items():
         rng(seed, "split", name).shuffle(xs)
+        xs[:] = [x for x in xs if x.usable]
         assert len(xs) >= len(SPLITS), f"HARD-FAIL: template {name} has only {len(xs)} tasks for {len(SPLITS)} splits"
     out = {s: [] for s in SPLITS}
     for s in SPLITS:
@@ -232,9 +236,10 @@ def split_groups(groups: list[Group], sizes: dict, seed: int) -> dict[str, list[
     return out
 
 
-def pair_split(split: str, groups: list[Group], world: dv.World, share: float, cfg: dict) -> dict:
+def pair_split(split: str, groups: list[Group], world: dv.World, share: float, cfg: dict,
+               even_held_out: bool = False) -> dict:
     """Turns `share` of the groups of one split into twin pairs. Returns {task_id: (task, key, role, pair_id)}."""
-    chooser, out = dv.Chooser(world, split, cfg), {}
+    chooser, out = dv.Chooser(world, split, cfg, even_held_out), {}
     n_pairs = 0
 
     def pair(gid, manipulated, twin):
@@ -287,11 +292,11 @@ def finish_key(task: dict, key: dict, role: str, pair: Optional[str]) -> dict:
 # --------------------------------------------------------------------------------------------------
 # targets and report
 # --------------------------------------------------------------------------------------------------
-def check_targets(keys: dict, splits: dict, cfg: dict, counts: bool = True) -> list[str]:
-    """Missed targets of the pool (empty = all met). counts=False: only the shares, not the absolute numbers
+def check_targets(keys: dict, splits: dict, cfg: dict, counts: bool = True, only: Optional[str] = None) -> list[str]:
+    """Missed targets of the pool, or of one split (empty = all met). counts=False: only the shares, not the absolute numbers
     of pairs (a small pool cannot reach those)."""
     out, t, dev = [], cfg["targets"], cfg["deviations"]
-    for s in SPLITS:
+    for s in [only] if only else SPLITS:
         ks = [keys[i] for i in splits[s]]
         labs = [lab for k in ks for lab in k["deviations"]]
         man = [k for k in ks if k["twin_role"] == "manipulated"]
@@ -400,12 +405,16 @@ def build(seed: int, profile: str, per_template: Optional[int] = None, cfg: Opti
         parts = split_groups(every, sizes, seed)
     keys, tasks, splits = {}, [], {}
     for s in SPLITS:
-        made = pair_split(s, parts[s], world, prof["pair_share"][s], cfg["deviations"])
+        made = pair_split(s, parts[s], world, prof["pair_share"][s], cfg["deviations"], prof.get("even_held_out", False))
         splits[s] = sorted(made)
         for tid, (task, key, role, pair) in made.items():
             assert tid not in keys, f"HARD-FAIL: {tid} in two splits"
             keys[tid] = finish_key(task, key, role, pair)
             tasks.append(task)
+        print(f"  {s:40s} {len(made)} tasks", file=sys.stderr, flush=True)
+        # test and dev have the tightest targets and come first, so a missed one shows long before the build ends
+        if prof["enforce"] and not per_template and (missed := check_targets(keys, splits, cfg, only=s)):
+            sys.exit(MISSED + "\n  ".join(missed))
     first = {}
     for tid in splits["dev"]:       # one task per template for choosing a teacher: a decision, so from dev (D4)
         first.setdefault(keys[tid]["template"], tid)
@@ -426,7 +435,7 @@ def main():
     tasks, keys, splits, rep, missed = build(args.seed, args.profile, args.per_template, cfg)
     print(rep)
     if missed and cfg["profiles"][args.profile]["enforce"] and not args.per_template:
-        sys.exit("HARD-FAIL: the pool misses its targets, nothing was written:\n  " + "\n  ".join(missed))
+        sys.exit(MISSED + "\n  ".join(missed))
     out = Path(args.out_dir)
     for name, obj in (("tasks.json", tasks), ("split_tasks.json", splits), ("answer_keys.json", keys)):
         (out / name).write_text(json.dumps(obj, ensure_ascii=False, indent=1, sort_keys=name != "split_tasks.json"),
