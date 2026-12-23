@@ -22,7 +22,7 @@ Decided by Marius on 23 Dec 2026: the demonstrations contain **no mistake of the
 
 A mistake is a wrong action: a call the domain rejects (`own_error`), a change the reference solution does not contain (`wrong_write`), or a call of a tool that does not exist (`unknown_tool`).
 
-A **plan gap** is no mistake and stays: a correct result shows a case the plan did not cover, the teacher reports it and revises. That is the target behaviour, and many tasks need it, because the plan is written before the facts are known. In a check with one training task per template and twin role, the reference agent itself had to do it in 15 templates.
+A **plan gap** is no mistake and stays: a correct result shows a case the plan did not cover, the teacher reports it and revises. That is the target behaviour, and many tasks need it, because the plan is written before the facts are known. In a check with one training task per template and twin role, the reference agent itself had to do it in 19 of 56 templates.
 
 Reasons for the decision:
 
