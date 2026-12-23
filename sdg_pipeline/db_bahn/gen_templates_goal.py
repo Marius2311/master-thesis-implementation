@@ -15,11 +15,11 @@ Every ticket exists in several wordings, because a short ticket would otherwise 
 from __future__ import annotations
 
 from sdg_pipeline.db_bahn.gen_case import Case, delay_comm, is_open, most_urgent
-from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, oc, qual_for
+from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, departed, oc, qual_for
 from sdg_pipeline.db_bahn.gen_templates import (
-    TECH, delay, driver_of, dropout, not_assigned, pick, plan_assign, random_base)
+    CREW_DECIDES, TECH, base_for, delay, driver_of, dropout, find_person, not_assigned, plan_assign, staff, word_for)
 from sdg_pipeline.db_bahn.seed_worldstate import SIM_DATE, SIM_NOW
-from sdg_pipeline.db_bahn.tau2_domain.tools import DRIVER_ROLE
+from sdg_pipeline.db_bahn.tau2_domain.tools import DRIVER_ROLE, TERMINAL_STATUS
 
 OTHER_CAUSES = [c for c in DELAY_CAUSES if c != TECH]
 MIN_CONDUCTORS = 2                                               # policy rule 8, crew
@@ -41,11 +41,10 @@ def say(w: float, wordings: list[str]) -> str:
     return wordings[int(w * len(wordings))]
 
 
-def _base(g: Gen, r, trip, orig=None) -> str | None:
-    """Half of the tickets name a home base, the others leave it open."""
-    if r.random() < 0.5:
-        return None
-    return orig.home_base if orig else random_base(g, r)
+def _base(g: Gen, r, trip, orig=None, role: str = DRIVER_ROLE) -> str | None:
+    """Half of the tickets name a home base, the others leave it open. orig: who dropped out."""
+    base = base_for(g, trip, r, role, without={orig.emp_id} if orig else (), default=orig.home_base if orig else None)
+    return None if r.random() < 0.4 else base
 
 
 def _from(base: str | None) -> str:
@@ -61,13 +60,6 @@ def _search_args(trip, role: str, base: str | None) -> dict:
     return args
 
 
-def _find(c: Case, trip, role: str, base: str | None, without=(), departure: str | None = None) -> str | None:
-    """Look up the departure (unless it is known already) and somebody who is suitable and on duty then."""
-    at = departure or c.do("get_timetable", train_number=trip.train_number)["departure"]
-    res = c.do("search_employees", **{**_search_args(trip, role, base), "available_at": at})
-    return pick(c, res, trip, role, base, at=trip.dep_time, without=without)
-
-
 def _plan_find(trip, role: str, base: str | None) -> list[dict]:
     """The same as planned steps that a lookup may rule out."""
     return [oc("get_timetable", train_number=trip.train_number), oc("search_employees", **_search_args(trip, role, base)),
@@ -75,7 +67,7 @@ def _plan_find(trip, role: str, base: str | None) -> list[dict]:
 
 
 def _repair_state(m: dict) -> tuple[str, dict | None] | None:
-    """What the standard asks for: start the open repair order, schedule one, or nothing. None if that is unclear."""
+    """What the standard asks for: have the open repair order carried out, schedule one, or nothing. None if that is unclear."""
     reps = [o for o in m["maintenance_orders"] if o["type"] == "repair"]
     if not reps:
         return "schedule", None
@@ -85,7 +77,7 @@ def _repair_state(m: dict) -> tuple[str, dict | None] | None:
 
 
 def _plan_start(vid: str = "<vehicle>", what: str = "<open repair order>") -> list[dict]:
-    return [oc("set_maintenance_status", order_id=what, status="in_progress"), oc("get_maintenance_status", identifier=vid)]
+    return [oc("set_maintenance_status", order_id=what, status=TERMINAL_STATUS), oc("get_maintenance_status", identifier=vid)]
 
 
 def _due(r) -> str:
@@ -101,7 +93,7 @@ def _repair(c: Case, due: str, m: dict, after: tuple = (), step: int | None = No
     what, order = state
     vid = m["vehicle_id"]
     if what == "start":
-        c.start(order)
+        c.carry_out(order)
         return [order["order_id"]]
     if what == "schedule":
         c.rules_out("the vehicle has no open repair order to start", *_plan_start(vid), *after, step=step)
@@ -119,39 +111,41 @@ def t_goal_driver(g: Gen, trip, r, inject, twin=False):
         return None
     base = _base(g, r, trip, orig)
     c = Case(g, [dropout(z)])
-    new = _find(c, trip, DRIVER_ROLE, base, {orig.emp_id})
-    if new is None:
+    got = staff(c, trip, DRIVER_ROLE, base, without={orig.emp_id})
+    if got is None:
         return None
-    c.assign(z, new, DRIVER_ROLE)
     c.no_change(not_assigned(z, orig.emp_id))
     who = f"{orig.name} ({orig.emp_id})"
     return c.build(say(w, [
         f"The driver of {z}, {who}, has dropped out. Please get the train a new one.",
         f"{who} called in sick and was supposed to drive {z}. Please find somebody else.",
         f"{z} has no driver any more: {who} is unavailable. Please take care of it.",
-    ]) + _from(base), "GOAL: replace a driver", [new], constraints=3, decides=("departure", "shift"),
-        facts={"replacement_id": new, "base_named": bool(base)})
+    ]) + _from(base), "GOAL: replace a driver", got[0], constraints=4, decides=CREW_DECIDES,
+        facts={**got[1], "base_named": bool(base)})
 
 
 def t_goal_staffing(g: Gen, trip, r, inject, twin=False):
     """A driver is missing, a conductor is missing, or nobody is."""
     w = r.random()
-    z, base = trip.train_number, _base(g, r, trip)
-    orig = driver_of(g, trip)
+    z, orig = trip.train_number, driver_of(g, trip)
     n = sum(a.trip_id == trip.trip_id and a.role == CONDUCTOR_ROLE for a in g.master.assignments)
     if orig is None:
         return None
     gone = n >= MIN_CONDUCTORS and r.random() < 0.55
+    if departed(trip.dep_time) and n >= MIN_CONDUCTORS and not gone:
+        return None     # nothing is missing on a train that has left: too easy to be useful
+    base = _base(g, r, trip, role=DRIVER_ROLE if gone else CONDUCTOR_ROLE)
     c = Case(g, [dropout(z)] if gone else [])
     crew = c.do("get_train_crew", train_number=z)["crew"]
     role = DRIVER_ROLE if not any(p["role"] == DRIVER_ROLE for p in crew) else \
         CONDUCTOR_ROLE if sum(p["role"] == CONDUCTOR_ROLE for p in crew) < MIN_CONDUCTORS else None
+    facts = {"missing": role or "nobody"}
     if role:
-        new = _find(c, trip, role, base)
-        if new is None:
+        got = staff(c, trip, role, base, crew={p["employee_id"] for p in crew})
+        if got is None:
             return None
-        c.assign(z, new, role)
-        comm = [new]
+        comm = got[0]
+        facts.update(got[1])
     else:
         c.rules_out("the crew is complete", *_plan_find(trip, CONDUCTOR_ROLE, base))
         comm = ["already"]
@@ -159,8 +153,7 @@ def t_goal_staffing(g: Gen, trip, r, inject, twin=False):
         f"Please make sure that {z} is fully staffed.",
         f"Is anyone missing on {z}? If so, please sort it out.",
         f"{z} has to run with a complete crew today. Please take care of it.",
-    ]) + _from(base), "GOAL: complete a crew", comm, conditions=2, constraints=3, decides=("role", "departure", "shift"),
-        facts={"missing": role or "nobody"})
+    ]) + _from(base), "GOAL: complete a crew", comm, conditions=2, constraints=4, decides=CREW_DECIDES, facts=facts)
 
 
 def t_goal_station_gap(g: Gen, grp, r, inject, twin=False):
@@ -181,17 +174,19 @@ def t_goal_station_gap(g: Gen, grp, r, inject, twin=False):
         crew = c.do("get_train_crew", train_number=h["train_number"])
         if not any(p["role"] == DRIVER_ROLE for p in crew["crew"]):
             gap = h
-    new = _find(c, trip, DRIVER_ROLE, base, departure=gap["departure"])
-    if new is None:
+    if gap is None or gap["train_number"] != z:
         return None
-    c.assign(z, new, DRIVER_ROLE)
+    got = staff(c, trip, DRIVER_ROLE, base)
+    if got is None:
+        return None
     word = "start in" if grp.direction == "origin" else "end in"
     return c.build(say(w, [
         f"One of the trains that {word} {grp.station} has no driver. Please fix that and tell me which train it was.",
         f"None of the trains that {word} {grp.station} may be without a driver today. Please see to it and tell me "
         f"where one was missing.",
-    ]) + _from(base), "GOAL: find and close a gap", [z, new], conditions=1, constraints=3, decides=("departure", "shift"),
-        facts={"train": z, "replacement_id": new})
+    ]) + _from(base), "GOAL: find and close a gap", [z] + got[0], conditions=1, constraints=4, decides=CREW_DECIDES,
+        # the list of trains shows the departure already
+        optional=("get_timetable",) if got[1]["crew_case"] == "departed" else (), facts={"train": z, **got[1]})
 
 
 def t_goal_stand_in(g: Gen, trip, r, inject, twin=False):
@@ -200,19 +195,20 @@ def t_goal_stand_in(g: Gen, trip, r, inject, twin=False):
     z, orig = trip.train_number, driver_of(g, trip)
     if orig is None:
         return None
-    base = orig.home_base if r.random() < 0.7 else random_base(g, r)
+    if departed(trip.dep_time):
+        return None
+    base = base_for(g, trip, r, DRIVER_ROLE, without={orig.emp_id}, default=orig.home_base)
     c = Case(g)
-    at = c.do("get_timetable", train_number=z)["departure"]
-    hits = c.do("search_employees", **{**_search_args(trip, DRIVER_ROLE, base), "available_at": at})["hits"]
-    out = c.crew_of(z)
-    new = c.choose(hits, g.suitable(DRIVER_ROLE, base, qual_for(trip), trip.dep_time, out), None, DRIVER_ROLE, known=out)
-    if new is None:
+    got = find_person(c, trip, DRIVER_ROLE, base, without=c.crew_of(z), answer=True)
+    if got is None:
         return None
     who = f"{orig.name} ({orig.emp_id})"
     return c.build(say(w, [
-        f"{who} may not make it to {z} today. Who could drive the train instead? One employee id is enough.",
-        f"In case {who} cannot drive {z}: give me the employee id of one person who could step in.",
-    ]) + _from(base), "GOAL: name a possible stand-in", [new], constraints=4, decides=("departure", "shift"))
+        f"{who} may not make it to {z} today. Who could drive the train instead? Please name exactly one "
+        f"employee id.",
+        f"In case {who} cannot drive {z}: name exactly one person who could step in (employee id).",
+    ]) + _from(base), "GOAL: name a possible stand-in", [got[0] or word_for(got[1])], constraints=5, decides=CREW_DECIDES,
+        facts={"crew_case": got[1]})
 
 
 # --- vehicles ---------------------------------------------------------------------------------------
@@ -267,25 +263,24 @@ def t_goal_fault_and_driver(g: Gen, trip, r, inject, twin=False):
     comm = _repair(c, due, c.do("get_maintenance_status", identifier=z), after=tuple(_plan_find(trip, DRIVER_ROLE, base)))
     if comm is None:
         return None
-    new = _find(c, trip, DRIVER_ROLE, base, {orig.emp_id})
-    if new is None:
+    got = staff(c, trip, DRIVER_ROLE, base, without={orig.emp_id})
+    if got is None:
         return None
-    c.assign(z, new, DRIVER_ROLE)
     c.no_change(not_assigned(z, orig.emp_id))
     who = f"{orig.name} ({orig.emp_id})"
     return c.build(say(w, [
         f"{z} has two problems: a technical fault, and its driver {who} has dropped out. Please solve both.",
         f"Bad news about {z}: {who} cannot drive it today, and the train reports a technical fault. Please take care of "
         f"everything.",
-    ]) + _from(base), "GOAL: technical fault and missing driver", comm + [new], conditions=2, constraints=3,
-        decides=("status", "type", "departure", "shift"), facts={"case": _case_of(c), "replacement_id": new})
+    ]) + _from(base), "GOAL: technical fault and missing driver", comm + got[0], conditions=2, constraints=4,
+        decides=("status", "type", *CREW_DECIDES), facts={"case": _case_of(c), **got[1]})
 
 
 def t_goal_ready(g: Gen, trip, r, inject, twin=False):
     """Crew and vehicle against the standard; at most one gap in the crew."""
     w = r.random()
     z, orig = trip.train_number, driver_of(g, trip)
-    if orig is None:
+    if orig is None or departed(trip.dep_time):
         return None
     n = sum(a.trip_id == trip.trip_id and a.role == CONDUCTOR_ROLE for a in g.master.assignments)
     late = [o for o in g.master.maintenance_orders.values()
@@ -293,7 +288,8 @@ def t_goal_ready(g: Gen, trip, r, inject, twin=False):
     # few vehicles have such an order; without a preference for them the second half of the task would hardly matter
     if len(late) > 2 or (not late and r.random() < 0.75):
         return None
-    gone, base = n >= MIN_CONDUCTORS and r.random() < 0.5, _base(g, r, trip)
+    gone = n >= MIN_CONDUCTORS and r.random() < 0.5
+    base = _base(g, r, trip, role=DRIVER_ROLE if gone else CONDUCTOR_ROLE)
     c = Case(g, [dropout(z)] if gone else [])
     crew = c.do("get_train_crew", train_number=z)["crew"]
     m = c.do("get_maintenance_status", identifier=z)
@@ -307,20 +303,20 @@ def t_goal_ready(g: Gen, trip, r, inject, twin=False):
     if not start:
         c.rules_out("the vehicle has no overdue order of high severity",
                     *plan, *(_plan_find(trip, role, base) if role else ()), step=2)
-    c.start(*start)
-    comm = [o["order_id"] for o in start]
+    c.carry_out(*start)
+    comm, facts = [o["order_id"] for o in start], {"missing": role or "nobody", "orders": len(start)}
     if role:
-        new = _find(c, trip, role, base)
-        if new is None:
+        got = staff(c, trip, role, base, crew={p["employee_id"] for p in crew})
+        if got is None:
             return None
-        c.assign(z, new, role)
-        comm.append(new)
+        comm += got[0]
+        facts.update(got[1])
     return c.build(say(w, [
         f"Please get {z} ready to run.",
         f"Is {z} ready to run? If anything is missing, please put it right.",
         f"{z} has to be ready to run today. Please make sure that nothing stands in the way.",
-    ]) + _from(base), "GOAL: a train that is ready to run", comm or ["already"], conditions=3, constraints=3,
-        decides=("role", "status", "severity", "departure", "shift"), facts={"missing": role or "nobody", "orders": len(start)})
+    ]) + _from(base), "GOAL: a train that is ready to run", comm or ["already"], conditions=3, constraints=4,
+        decides=("status", "severity", *CREW_DECIDES), facts=facts)
 
 
 def t_goal_late_trains(g: Gen, batch, r, inject, twin=False):
@@ -356,7 +352,7 @@ def t_goal_workshop(g: Gen, trip, r, inject, twin=False):
     top = most_urgent(opened)
     if len(opened) < 2 or top is None:
         return None
-    c.start(top)
+    c.carry_out(top)
     return c.build(say(w, [
         f"The workshop has time for one job on the vehicle of {z}. Please make use of it.",
         f"There is a free slot in the workshop for the vehicle of {z}, enough for one job. Please get the right one going.",

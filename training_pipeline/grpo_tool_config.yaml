@@ -16,6 +16,8 @@ tools:
     config: {type: native, tool_name: get_train_crew}
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
     config: {type: native, tool_name: get_employee_details}
+  - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
+    config: {type: native, tool_name: get_employee_assignments}
   # --- Search (READ, by filter) ---
   - class_name: "training_pipeline.grpo_db_bahn_tools.DbBahnTool"
     config: {type: native, tool_name: search_trains}

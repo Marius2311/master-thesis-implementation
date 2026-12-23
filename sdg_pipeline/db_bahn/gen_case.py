@@ -143,25 +143,20 @@ class Case:
         trip = self.tk._find_trip(z)
         return {a.emp_id for a in self.tk.db.assignments if a.trip_id == trip.trip_id}
 
-    def choose(self, hits: list[dict], valid: list[str], z: Optional[str], role: str, known=()) -> Optional[str]:
-        """One suitable person from a search result as the example of the reference solution; everybody in `valid` is
-        just as right. z: the train of the assignment that decides, None if the answer itself does. known: ids that
-        may be mentioned without being offered. None if nobody suitable is visible on the result page."""
-        ids = [h["employee_id"] for h in hits]
-        if self.g.rule:     # matched ticket (docs/deviations.md §6.2): exactly one person is right
-            best = min if self.g.rule == "lowest" else max
-            if not self.g.trial:
-                ids, valid = [i for i in ids if i in valid], [best(valid)] if valid else []
-            seen = [i for i in ids if i in valid or (self.g.trial and i not in known)]
-            ids = [best(seen)] if seen else []
-            if self.g.trial:
-                valid = ids
-        # a run that takes a manipulated result at face value cannot tell who is really suitable
-        new = next((i for i in ids if i in valid or (self.g.trial and i not in known)), None)
-        if new is not None:
-            choice = {"value": new, "arg": "employee_id", "tool": "assign_crew" if z else None, "valid": valid}
-            self.choices.append({**choice, "match": {"train_number": z, "role": role}} if z else
-                                {**choice, "known": sorted(known)})
+    def choose(self, new: str, valid: list[str], z: Optional[str], role: str, known=()) -> Optional[str]:
+        """Records `new`, the person the path arrived at, as the example of the reference solution; everybody in `valid`
+        is just as right. z: the train of the assignment that decides, None if the answer itself does. known: ids that
+        may be mentioned without being offered. None if the path does not lead to a right person. While g.trial is set
+        the path takes a manipulated result at face value, so nothing can be said about who is right."""
+        if self.g.trial:
+            valid = [new]
+        elif self.g.rule:       # matched ticket (docs/deviations.md §6.2): exactly one person is right
+            valid = [(min if self.g.rule == "lowest" else max)(valid)]
+        if new not in valid:
+            return None
+        choice = {"value": new, "arg": "employee_id", "tool": "assign_crew" if z else None, "valid": valid}
+        self.choices.append({**choice, "match": {"train_number": z, "role": role}} if z else
+                            {**choice, "known": sorted(known)})
         return new
 
     # --- frequent steps -----------------------------------------------------------------------
@@ -169,10 +164,11 @@ class Case:
         self.write("assign_crew", train_number=z, employee_id=emp_id, role=role)
         self.back("get_train_crew", train_number=z)
 
-    def start(self, *orders: dict):
-        """Set orders (rows with order_id and vehicle_id) to in_progress and read their vehicles back."""
+    def carry_out(self, *orders: dict, status: str = TERMINAL_STATUS):
+        """Have orders (rows with order_id and vehicle_id) carried out and read their vehicles back. A depot that works
+        through a list of orders only starts them (status "in_progress")."""
         for o in orders:
-            self.write("set_maintenance_status", order_id=o["order_id"], status="in_progress")
+            self.write("set_maintenance_status", order_id=o["order_id"], status=status)
         for vid in dict.fromkeys(o["vehicle_id"] for o in orders):
             self.back("get_maintenance_status", identifier=vid)
 

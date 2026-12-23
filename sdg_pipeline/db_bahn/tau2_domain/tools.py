@@ -373,7 +373,7 @@ class BahnTools(ToolKitBase):
     @is_tool(ToolType.READ)
     def get_employee_details(self, employee_id: str) -> dict:
         """
-        Returns the master data of ONE employee by id (role, home base, qualifications, shift).
+        Returns the master data of ONE employee by id (role, home base, qualifications, today's shift).
         Use this to check a KNOWN person (e.g. an id from the request) — instead of guessing via
         search_employees (its hit list is cut at 10 and is not suited to verifying a specific id).
 
@@ -390,6 +390,33 @@ class BahnTools(ToolKitBase):
         return {"employee_id": e.emp_id, "name": e.name, "role": e.role,
                 "home_base": e.home_base, "qualifications": e.qualifications,
                 "shift": f"{sh.start}–{sh.end}" if sh else None}
+
+    @is_tool(ToolType.READ)
+    def get_employee_assignments(self, employee_id: str) -> dict:
+        """
+        Returns what ONE employee is assigned to today and on the next two days: the trains with their
+        scheduled departure and arrival, "no assignment" or "day off".
+
+        Args:
+            employee_id: The employee id, e.g. "MA-4471".
+
+        Returns:
+            employee_id, name and one entry per day (date, status, trains with train_number, role,
+            departure and arrival).
+        """
+        e = self.db.employees.get(employee_id.strip())
+        if e is None:
+            raise ValueError(f"Employee '{employee_id}' not found.")
+        role = {a.trip_id: a.role for a in self.db.assignments if a.emp_id == e.emp_id}
+        days = [(self._now()[:10], False, list(role))]
+        days += [(d.date, d.day_off, d.trip_ids) for d in self.db.duty_days if d.emp_id == e.emp_id]
+        schedule = []
+        for date, off, trip_ids in days:
+            trips = sorted((self.db.trips[i] for i in trip_ids), key=lambda t: (t.dep_time, t.train_number))
+            schedule.append({"date": date, "status": "day off" if off else "assigned" if trips else "no assignment",
+                             "trains": [{"train_number": t.train_number, "role": role.get(t.trip_id, e.role),
+                                         "departure": t.dep_time, "arrival": t.arr_time} for t in trips]})
+        return {"employee_id": e.emp_id, "name": e.name, "schedule": schedule}
 
     @is_tool(ToolType.READ)
     def list_maintenance_orders(self, status: Optional[str] = None, depot: Optional[str] = None,
@@ -514,8 +541,8 @@ class BahnTools(ToolKitBase):
         """
         Assigns an employee to a train in a role. Rejected if the employee is already assigned to
         the train, or if, for the role "train driver", the employee's role or the qualification
-        matching the train product (ICE/IC/EC) is missing. Does NOT check whether the employee is on
-        duty when the train departs.
+        matching the train product (ICE/IC/EC) is missing. Does NOT check whether the train has
+        left already, whether the employee's shift covers the run or whether they have another train.
 
         Args:
             train_number: The train number, e.g. "ICE 1562".

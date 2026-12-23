@@ -299,10 +299,14 @@ def test_a_deviation_counts_only_if_missing_it_changes_the_outcome(got, delay, k
     assert chooser.dropped["tools_disagree"] == (not kept)
 
 
-def test_only_people_on_duty_at_departure_are_assigned(tasks, wp2, master):
-    """Policy rule 3 holds for every crew ticket, whether or not it mentions duty hours, and for every right answer."""
+def test_nobody_is_assigned_against_the_time_rules(tasks, wp2, master):
+    """Policy rule 3 holds for every crew ticket, whether or not it mentions shifts, and for every right answer: on duty at
+    the departure, at most 60 minutes missing at the arrival, no other train. test_crew_rules.py checks the exact cases."""
     span = {s.emp_id: (s.start, s.end) for s in master.shifts}
     trips = {t.train_number: t for t in master.trips.values()}
+    runs = {}
+    for a in master.assignments:
+        runs.setdefault(a.emp_id, []).append(master.trips[a.trip_id])
     silent, n = set(), 0
     for i, k in wp2.items():
         people = [(c["arguments"]["train_number"], c["arguments"]["employee_id"]) for c in k["oracle_calls"] if c["name"] == "assign_crew"]
@@ -311,15 +315,17 @@ def test_only_people_on_duty_at_departure_are_assigned(tasks, wp2, master):
             if z not in trips:      # train_renumbered: a new number, the twin holds the same people
                 assert any(lab["recipe"] == "train_renumbered" for lab in k["deviations"]), i
                 continue
-            # the only ticket that names another time: a second driver for the end of the run
-            at = trips[z].arr_time if k["template"] == "t_long_shift_handover" else trips[z].dep_time
-            assert span[e][0] <= at <= span[e][1], (i, z, e)
+            t, (start, end) = trips[z], span[e]
+            assert start <= t.dep_time <= end, (i, z, e)
+            late = (int(t.arr_time[:2]) - int(end[:2])) * 60 + int(t.arr_time[3:]) - int(end[3:])
+            assert late <= (60 if k["facts"].get("crew_case") == "late" else 0), (i, z, e)
+            assert not [u for u in runs.get(e, []) if u is not t and u.dep_time < t.arr_time and t.dep_time < u.arr_time], (i, z, e)
             n += 1
         if people and not re.search("on duty|shift", tasks[i]["ticket"]):
             silent.add(k["template"])
     assert n and len(silent) >= 10, silent
     env = __import__("sdg_pipeline.db_bahn.tau2_domain.environment", fromlist=["x"]).get_environment(solo_mode=True)
-    assert "has to be on duty at the train's" in env.policy
+    assert "covers the whole run" in env.policy and "60 minutes" in env.policy and "no other train" in env.policy
 
 
 def test_one_driver_for_two_trains_can_really_do_both(wp2, master):
@@ -404,7 +410,7 @@ def test_a_plan_that_covers_both_cases_needs_no_revision(dom, tasks, wp2):
     from evaluation.trajectory_reward import score_trajectory
     from tests.db_bahn_helpers import oracle_trace
     tid = next(i for i, k in sorted(wp2.items()) if k["template"] == "t_action_replacement"
-               and k["twin_role"] != "manipulated" and not k["facts"]["assigned"])
+               and k["twin_role"] != "manipulated" and k["status"] == ["needs approval"])
     assert [c["name"] for c in wp2[tid]["oracle_calls"]] == ["get_train_crew", "get_timetable", "get_employee_details"]
     t, k = tasks[tid], wp2[tid]
     msgs = oracle_trace(dom, t, k)

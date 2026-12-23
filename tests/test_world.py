@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from sdg_pipeline.db_bahn.seed_worldstate import SIM_DATE, SIM_NOW, off_shift_trips
+from sdg_pipeline.db_bahn.seed_worldstate import SHIFT_HOURS, SIM_DATE, SIM_NOW, off_shift_trips
 
 DB = Path("data/raw/db_sandbox/db.json")
 NOW = f"{SIM_DATE} {SIM_NOW[:5]}"
@@ -51,27 +51,54 @@ def test_nobody_is_twice_on_one_crew(db):
     assert max(n.values()) == 1
 
 
-def test_crews_are_on_shift_at_departure(db, span):
-    """Exceptions are only trains that depart when no shift runs at all."""
-    lo, hi = min(s for s, _ in span.values()), max(e for _, e in span.values())
+def _overlap(runs):
+    runs = sorted(runs)
+    return any(b[0] < a[1] for a, b in zip(runs, runs[1:]))
+
+
+def test_nobody_and_no_vehicle_is_on_two_trains_at_once(db):
+    runs = {}
+    for a in db["assignments"]:
+        t = db["trips"][a["trip_id"]]
+        runs.setdefault(a["emp_id"], []).append((t["dep_time"], t["arr_time"]))
+    for t in db["trips"].values():
+        runs.setdefault(t["vehicle_id"], []).append((t["dep_time"], t["arr_time"]))
+    assert not [k for k, v in runs.items() if _overlap(v)]
+    assert sum(len(v) > 1 for v in runs.values()) > 300
+
+
+def test_crews_are_on_shift_for_the_whole_run(db):
+    """Exceptions are only the few trains that run longer than a shift."""
     off = off_shift_trips(list(db["trips"].values()), db["shifts"], db["assignments"])
     for tid in off:
-        dep = db["trips"][tid]["dep_time"]
-        assert not lo <= dep <= hi, f"{db['trips'][tid]['train_number']} departs {dep} with an off-shift crew"
-    assert len(off) <= 0.05 * len(db["trips"])
+        t = db["trips"][tid]
+        assert _minutes(t["arr_time"]) - _minutes(t["dep_time"]) > (SHIFT_HOURS - 1) * 60, t["train_number"]
+    assert len(off) <= 0.03 * len(db["trips"])
 
 
-def test_enough_stand_ins_on_shift(db, span):
-    """Every train inside the shift windows has at least five other suitable drivers on shift."""
-    crew = {}
+def _minutes(t):
+    return int(t[:2]) * 60 + int(t[3:])
+
+
+def test_the_next_days_are_consistent(db):
+    """Two entries per person, no train on a day off, and nobody on two trains at once."""
+    assert len(db["duty_days"]) == 2 * len(db["employees"])
+    for d in db["duty_days"]:
+        assert not (d["day_off"] and d["trip_ids"])
+        assert not _overlap([(db["trips"][t]["dep_time"], db["trips"][t]["arr_time"]) for t in d["trip_ids"]])
+
+
+def test_somebody_is_free_for_almost_every_train(db, span):
+    """Trains that have not left yet: for more than 9 of 10 a suitable driver is on duty for the whole run and has no other train."""
+    busy = {}
     for a in db["assignments"]:
-        crew.setdefault(a["trip_id"], set()).add(a["emp_id"])
+        t = db["trips"][a["trip_id"]]
+        busy.setdefault(a["emp_id"], []).append((t["dep_time"], t["arr_time"]))
     drivers = [e for e in db["employees"].values() if e["role"] == "train driver"]
-    lo, hi = min(s for s, _ in span.values()), max(e for _, e in span.values())
-    for tid, t in db["trips"].items():
-        if not lo <= t["dep_time"] <= hi:
-            continue
-        free = [e for e in drivers if e["emp_id"] not in crew[tid]
-                and (t["product"] not in GATED or t["product"] in e["qualifications"])
-                and span[e["emp_id"]][0] <= t["dep_time"] <= span[e["emp_id"]][1]]
-        assert len(free) >= 5, t["train_number"]
+    ahead = [t for t in db["trips"].values() if t["dep_time"] >= SIM_NOW[:5]]
+    none = [t["train_number"] for t in ahead if not any(
+        (t["product"] not in GATED or t["product"] in e["qualifications"])
+        and span[e["emp_id"]][0] <= t["dep_time"] and t["arr_time"] <= span[e["emp_id"]][1]
+        and not any(t["dep_time"] < b and a < t["arr_time"] for a, b in busy.get(e["emp_id"], [])) for e in drivers)]
+    # the rest are long runs: the tickets with a missing shift hour or "needs approval" come from them
+    assert 0 < len(none) <= 0.1 * len(ahead), none

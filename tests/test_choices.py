@@ -138,7 +138,8 @@ def test_matched_tickets_differ_only_in_the_rule(tasks, keys, data_dir):
         a, b = keys[p["any"]], keys[p["rule"]]
         rule = f" If several people are suitable, take the one with the {b['selection']} employee id."
         assert tasks[p["rule"]]["ticket"] == tasks[p["any"]]["ticket"] + rule
-        assert a["template"] == b["template"] and len(a["oracle_calls"]) == len(b["oracle_calls"])
+        # the named person may sit at another place of the hit list, which changes the number of lookups by at most one
+        assert a["template"] == b["template"] and abs(len(a["oracle_calls"]) - len(b["oracle_calls"])) <= 1
         assert any(len(c["valid"]) > 1 for c in a["choices"])
         for x, y in zip(a["choices"], b["choices"], strict=True):
             assert y["valid"] == [(min if b["selection"] == "lowest" else max)(x["valid"])] == [y["value"]], m
@@ -263,11 +264,11 @@ def test_onward_travel_may_be_worked_out_from_the_delays(tasks, keys):
         assert plan_quality(parse_trace(rec["messages"]), k)[0] == verdict, len(path)
 
 
-def test_assigning_a_named_person_who_is_off_duty_fails(tasks, keys):
+def test_assigning_a_named_person_whose_shift_does_not_fit_fails(tasks, keys):
     """The system accepts the change, so only the grading can tell that policy rule 3 was broken."""
     seen = set()
     for i, k in sorted(keys.items()):
-        fork = next((f for f in k["plan_forks"] if "is not on duty" in f["reason"]), None)
+        fork = next((f for f in k["plan_forks"] if "does not cover the run" in f["reason"]), None)
         if not fork or k["facts"].get("assigned") is not False or k["twin_role"] == "manipulated" or k["template"] in seen:
             continue
         seen.add(k["template"])

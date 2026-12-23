@@ -27,7 +27,7 @@ Kinds (Methodology §3.2) and recipes; * = held out, used only in the test split
                                      recovery = repeat the call once the contradiction is visible
   plan_mismatch already_in_place      the lookup shows that the requested change exists already;
                                      recovery = drop the change and say so (policy rule 6)
-               no_candidate          the search finds nobody who fits; recovery = no assignment, "not possible"
+               no_candidate          the search finds nobody who fits; recovery = no assignment, "needs approval"
                train_renumbered *    the train runs under another number today; recovery = go on with that number
                                      The result is correct, but no plan made from the ticket foresees it. A plan
                                      that does cover the case stays valid, and "ok" is right (docs §4).
@@ -74,12 +74,13 @@ ID_FIELDS = ("order_id", "employee_id", "emp_id", "vehicle_id", "train_number")
 # fields never corrupted: identities, containers, coordinates, free text, and fields that repeat each other
 _NO_CORRUPT = set(ID_FIELDS) | {"lat", "lon", "progress_percent", "source", "remark", "total_hits", "as_of",
                                 "assignment_id", "trip_id", "stops", "crew", "hits", "maintenance_orders",
-                                "transfers", "delay_minutes", "cause", "note"}
+                                "transfers", "delay_minutes", "cause", "note", "schedule", "trains"}
 # entity_swap: the argument that names the entity and the result field that echoes it
 SWAP = {
     "get_delay": ("train_number", "train_number"), "get_train_position": ("train_number", "train_number"),
     "get_train_crew": ("train_number", "train_number"), "get_timetable": ("train_number", "train_number"),
-    "get_employee_details": ("employee_id", "employee_id"), "get_maintenance_status": ("identifier", "vehicle_id"),
+    "get_employee_details": ("employee_id", "employee_id"),
+    "get_employee_assignments": ("employee_id", "employee_id"), "get_maintenance_status": ("identifier", "vehicle_id"),
     "check_connection": ("connecting_train_number", "connection"),
     "schedule_maintenance": ("vehicle_id", "vehicle_id"), "set_maintenance_status": ("order_id", "order_id"),
     "assign_crew": ("employee_id", "emp_id"),
@@ -91,6 +92,7 @@ _ARG_FIELD = {"home_base": "home_base", "role": "role", "qualification": "qualif
               "destination": "destination", "product": "product", "status": "status", "depot": "depot",
               "severity": "severity"}
 _TRAIN_TOOLS = ("get_delay", "get_train_position", "get_timetable", "get_train_crew", "get_maintenance_status")
+CHECKS = ("get_employee_details", "get_employee_assignments")      # lookups about one person
 SEARCH_TOOLS = ("search_trains", "search_employees", "list_maintenance_orders")
 _TRIES = 8
 
@@ -357,7 +359,7 @@ class Finder:
             if j > i and w["name"] == "assign_crew" and a["train_number"] == c["arguments"]["train_number"] \
                     and a["employee_id"] in known:
                 # someone who is on the crew already need not be checked any more
-                checks = {n for n, p in enumerate(self.calls, 1) if n > i and p["name"] == "get_employee_details"
+                checks = {n for n, p in enumerate(self.calls, 1) if n > i and p["name"] in CHECKS
                           and p["arguments"]["employee_id"] == a["employee_id"]}
                 self._mismatch("already_in_place", i, True, {"type": "in_place", "write": w}, inj_call("inject_assignment", **a),
                                self._undone([j]) | checks, lambda t, k, w=w: _drop_write(t, w, "already", keep_id=True))
@@ -366,14 +368,22 @@ class Finder:
         hits = {h["employee_id"] for h in self.obs[i - 1]["hits"]}
         ws = [j for j, w in enumerate(self.calls, 1) if j > i and w["name"] == "assign_crew"
               and w["arguments"]["employee_id"] in hits and w["arguments"]["employee_id"] not in self.ticket]
-        if not ws or "name" in c["arguments"]:
+        # a ticket that only asks who could step in: the answer itself is the choice
+        named = [x["value"] for x in self.choices if x["tool"] is None and x["value"] in hits]
+        if not (ws or named) or "name" in c["arguments"]:
             return
+
+        checks = {j for j, p in enumerate(self.calls, 1) if j > i and p["name"] in CHECKS
+                  and p["arguments"]["employee_id"] in hits}      # nobody is left to be checked
 
         def edit(t, k):
             for j in ws:
-                _drop_write(t, self.calls[j - 1], "not possible")
+                _drop_write(t, self.calls[j - 1], "needs approval")
+            if named:
+                crit = t["evaluation_criteria"]
+                crit["communicate_info"] = [x for x in crit["communicate_info"] if x not in named] + ["needs approval"]
         self._mismatch("no_candidate", i, False, {"type": "no_hits"}, inj_call("inject_no_candidate", **c["arguments"]),
-                       self._undone(ws), edit)
+                       self._undone(ws) | checks, edit)
 
     def _renumbered(self):
         comm = " ".join(self.task["evaluation_criteria"].get("communicate_info") or [])

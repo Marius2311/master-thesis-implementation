@@ -117,7 +117,9 @@ def test_an_injection_that_never_fires_adds_nothing_to_the_target_state(tasks, k
 
 def test_a_swapped_status_change_may_stay_or_be_undone(tasks, keys, dom):
     tid = _find(keys, lambda k: len(k["deviations"]) == 1 and k["deviations"][0]["recipe"] in ("wrong_argument", "entity_swap")
-                and k["deviations"][0]["trigger"]["tool"] == "set_maintenance_status")
+                and k["deviations"][0]["trigger"]["tool"] == "set_maintenance_status"
+                # an order that was completed cannot be set back
+                and k["oracle_calls"][k["deviations"][0]["trigger"]["oracle_step"] - 1]["arguments"]["status"] == "in_progress")
     msgs = _roll(tasks, keys, tid)["messages"]
     assert score_trajectory(tasks[tid], msgs, keys[tid])["score"] == 1.0
     ev = keys[tid]["deviations"][0]["evidence"]

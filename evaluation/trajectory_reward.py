@@ -37,6 +37,9 @@ Injected deviations (WP2): environment deviations are initialization actions and
 the rollout. Unplanned actions were caused by the harness in the rollout; the messages hold the EXECUTED calls and
 mark them (`injected_action`), so they are replayed as recorded and nothing is injected again here.
 
+Verdicts (key `status`, set by the generator from the world): `status_right` fails an answer that says "needs approval"
+where somebody suitable exists or the request is impossible anyway, and one that says both to be safe.
+
 Several right answers (key `choices`, sdg_pipeline/db_bahn/choices.py): the reference solution first takes over the
 value the agent chose, if it is one of the right ones. `choice_valid` covers what the final state cannot show: a change
 that the system refused was tried with a right value, and an answer offers nobody unsuitable along with a right person.
@@ -146,6 +149,18 @@ def _final_answer(messages: list[dict]) -> str:
         if m.get("role") == "assistant" and _visible(m.get("content")).strip():
             return _visible(m["content"])
     return ""
+
+
+def _status_right(final: str, expected: list[str]) -> bool:
+    """"not possible" and "needs approval" exclude each other (policy rule 7), so the final answer must not give the
+    wrong one, nor both to be safe. `communicate` checks that the right one was given at all; an expected approval also has to stand
+    in the final answer. "Needs approval" is wrong
+    wherever the key does not expect it, because then somebody suitable exists or no manager could help. "Not possible"
+    is only checked where approval is the answer: elsewhere it may rightly describe a person who was passed over."""
+    text = _flat(answer_text(final))
+    if "needs approval" not in expected:
+        return "needs approval" not in text
+    return "needs approval" in text and ("not possible" in expected or "not possible" not in text)
 
 
 def _completed(messages: list[dict]) -> bool:
@@ -338,6 +353,9 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         atext = _flat(_answer_text(messages))
         comm = crit.get("communicate_info") or []
         comp["communicate"] = all(_flat(c or "") in atext for c in comm)
+
+        if "status" in key:
+            comp["status_right"] = _status_right(_final_answer(messages), key["status"])
 
         if key.get("choices"):
             comp["choice_valid"] = choices_valid(messages, key)

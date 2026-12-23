@@ -6,7 +6,8 @@ real gtfs.de `de_fv` snapshot + sha256-seeded synthetic generators, and write it
 `db.json` (the tau2 `db_bahn` domain loads this into `BahnDB`).
 
 Real tables (from de_fv): stations, lines, trips (+ synthesized train number), schedule, calendar.
-Synthetic, seeded: delays, positions, vehicles, maintenance_orders, employees, shifts, assignments.
+Synthetic, seeded: delays, positions, vehicles, maintenance_orders, employees, shifts, assignments,
+duty_days (the next two days of every employee).
 
 Determinism (Plan P0-4/P1-4): every random draw comes from `rng(*keys)` = a random.Random seeded by
 sha256("SEED|table|pk") — NEVER Python's builtin hash() (which is per-process salted). The sim-clock is
@@ -31,6 +32,7 @@ import json
 import random
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 # --- frozen sim-clock (Plan decision, in the de_fv 7-day window) --------------------------
 SIM_DATE = "2026-06-29"          # Monday, inside the snapshot's validity window
@@ -46,14 +48,28 @@ DEPOTS = ["München-Pasing", "Berlin Rummelsburg", "Frankfurt Griesheim", "Hambu
           "Dresden-Friedrichstadt", "Bremen Sebaldsbrück", "Karlsruhe Rheinbrücke",
           "Mannheim Rangierbahnhof", "Duisburg-Wedau", "Rostock Seehafen", "Erfurt Nord",
           "Saarbrücken Burbach", "Kiel Meimersdorf", "Augsburg Oberhausen"]
+# Home bases of the staff: the depots and 30 more stations. With 50 bases a search for people who are on duty at one base
+# mostly fits on one result page, so "nobody is suitable there" can be told from the page.
+BASES = DEPOTS + ["Ulm Hbf", "Regensburg Ost", "Würzburg Zell", "Kassel Bahndreieck", "Magdeburg Rothensee",
+                  "Braunschweig Ringgleis", "Osnabrück Hörne", "Münster Geist", "Bielefeld Brackwede", "Hamm Heessen",
+                  "Halle Südstadt", "Chemnitz Hilbersdorf", "Cottbus Sandow", "Schwerin Görries", "Freiburg Wiehre",
+                  "Offenburg Windschläg", "Konstanz Petershausen", "Trier Ehrang", "Koblenz Mosel", "Mainz Bischofsheim",
+                  "Göttingen Grone", "Fulda Lehnerz", "Bamberg Hallstadt", "Passau Auerbach", "Lindau Reutin",
+                  "Aachen Rothe Erde", "Wuppertal Langerfeld", "Oldenburg Krusenbusch", "Stralsund Rügendamm",
+                  "Görlitz Schlauroth"]
 VEHICLE_TYPES = {"ICE": ["ICE 1", "ICE 3", "ICE 4", "ICE 3neo"], "ICE 42": ["ICE 4"],
                  "IC": ["IC 2", "IC 1"], "EC": ["EC"], "ECE": ["ICE 3neo"],
                  "RJ": ["railjet"], "EN": ["Nightjet"]}
-ROLES = ["train driver", "conductor", "dispatcher", "technician"]
+# Staff per role. Enough drivers and conductors that every run of up to one shift can be covered without anybody being
+# on two trains at once, and that most requests still find somebody who is free.
+STAFF = {"train driver": 1600, "conductor": 1200, "dispatcher": 500, "technician": 500}
+SHIFT_HOURS = 10                 # shifts start on the hour from 00:00 to 20:00; 20:00-30:00 ends at 06:00 the next day
 FIRST = ["Anna", "Ben", "Clara", "David", "Eva", "Felix", "Greta", "Hans", "Ines", "Jonas",
-         "Katrin", "Lars", "Mia", "Noah", "Olga", "Paul", "Rita", "Sven", "Tina", "Uwe"]
+         "Katrin", "Lars", "Mia", "Noah", "Olga", "Paul", "Rita", "Sven", "Tina", "Uwe",
+         "Vera", "Emil", "Lena", "Karl", "Nina", "Otto"]
 LAST = ["Müller", "Schmidt", "Schneider", "Fischer", "Weber", "Meyer", "Wagner", "Becker",
-        "Hoffmann", "Schäfer", "Koch", "Bauer", "Richter", "Klein", "Wolf", "Schröder"]
+        "Hoffmann", "Schäfer", "Koch", "Bauer", "Richter", "Klein", "Wolf", "Schröder",
+        "Neumann", "Schwarz", "Zimmermann", "Braun", "Krüger", "Hartmann", "Lange", "Werner"]
 # WORLD vocab (what exists in db.json). gen_tasks.py deliberately uses SUBSETS of these for what
 # tasks inject/target — the lists are related but NOT interchangeable (see comment there).
 MAINT_TYPES = ["inspection", "repair", "cleaning", "wheelset replacement", "software update"]
@@ -161,7 +177,8 @@ def build_real(gtfs: Path, seed: int, sim: date) -> dict:
             "dep_time": stops[0]["dep"], "arr_time": stops[-1]["arr"],
         })
     return {"stations": list(stations.values()), "lines": list(lines.values()),
-            "trips": list(trips.values()), "schedule": schedule, "_by_trip": by_trip}
+            "trips": list(trips.values()), "schedule": schedule, "_by_trip": by_trip,
+            "_active": lambda day: active_services(gtfs, day)}
 
 
 # --- synthetic seeded tables --------------------------------------------------------------
@@ -184,7 +201,7 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
             vehicles.append({"vehicle_id": vid, "type": vtype, "capacity": r.choice([250, 380, 460, 830]),
                              "home_depot": r.choice(DEPOTS)})
             pool.append(vid)
-        t["vehicle_id"] = rng(seed, "vehsel", t["trip_id"]).choice(pool)
+    plan_vehicles(trips, veh_pool, seed)
 
     # delays (frozen at sim clock): per active trip, a head delay propagated down the stops
     delays = []
@@ -250,55 +267,110 @@ def build_synthetic(real: dict, seed: int, sim: date) -> dict:
                 "depot": v["home_depot"], "due_at": due.strftime("%Y-%m-%d %H:%M"),
                 "severity": r.choice(["low", "medium", "high"])})
 
-    # employees + shifts
     employees, shifts = [], []
-    n_emp = max(200, len(trips) * 2)
-    for i in range(n_emp):
+    for role in (role for role, n in STAFF.items() for _ in range(n)):
+        i = len(employees)
         r = rng(seed, "emp", i)
         employees.append({"emp_id": f"MA-{4000 + i}", "name": f"{r.choice(FIRST)} {r.choice(LAST)}",
-                          "role": r.choice(ROLES), "home_base": r.choice(DEPOTS),
+                          "role": role, "home_base": r.choice(BASES),
                           "qualifications": r.sample(["ICE", "IC", "EC", "night", "dangerous goods"], k=r.randint(1, 3))})
-        start = 4 + r.randint(0, 14)
-        shifts.append({"shift_id": f"SH-{i}", "emp_id": f"MA-{4000 + i}",
-                       "start": f"{start:02d}:00", "end": f"{min(23, start + 8):02d}:00",
+        shifts.append({"shift_id": f"SH-{i}", "emp_id": f"MA-{4000 + i}", **_shift(r.randint(0, 24 - SHIFT_HOURS + 6)),
                        "base": employees[-1]["home_base"]})
-
-    # assignments: 1 train driver + 1-2 different conductors per trip (seeded from the employee pool).
-    # The world must not contradict the rules by itself (WP2): an assigned driver holds the qualification
-    # the policy demands for the product (rule 3), and the whole crew is on shift when the train departs.
-    # Where nobody suitable is on shift (departures outside every shift window) the crew is drawn as if the
-    # time did not matter; off_shift_trips() counts these trains, nothing is forced.
-    span = {s["emp_id"]: (s["start"], s["end"]) for s in shifts}
-    drivers = [e for e in employees if e["role"] == "train driver"] or employees
-    conductors = [e["emp_id"] for e in employees if e["role"] == "conductor"] or [e["emp_id"] for e in drivers]
-    qualified = {q: ids for q in ("ICE", "IC", "EC")
-                 if (ids := [e["emp_id"] for e in drivers if q in e["qualifications"]])}
-
-    def on_shift(ids: list[str], dep: str) -> list[str]:
-        return [i for i in ids if span[i][0] <= dep <= span[i][1]] or ids
-
-    assignments = []
-    for t in trips:
-        r = rng(seed, "assign", t["trip_id"])
-        fit = on_shift(qualified.get(t["product"], [e["emp_id"] for e in drivers]), t["dep_time"])
-        crew = [(r.choice(fit), "train driver")]
-        zub = on_shift(conductors, t["dep_time"])
-        crew += [(emp, "conductor") for emp in r.sample(zub, min(len(zub), r.randint(1, 2)))]
-        for emp, role in crew:
-            assignments.append({"assignment_id": f"AS-{len(assignments)}", "trip_id": t["trip_id"],
-                                "emp_id": emp, "role": role})
+    # ids carry no information about the role: the staff list is shuffled before the ids are given out
+    order = rng(seed, "staff_order").sample(range(len(employees)), len(employees))
+    for new, old in enumerate(order):
+        employees[old]["emp_id"] = shifts[old]["emp_id"] = f"MA-{4000 + new}"
+        shifts[old]["shift_id"] = f"SH-{new}"
+    employees.sort(key=lambda e: e["emp_id"])
+    shifts.sort(key=lambda x: x["emp_id"])
+    assignments = plan_crews(trips, employees, shifts, seed)
 
     return {"vehicles": vehicles, "delays": delays, "positions": positions,
             "maintenance_orders": maintenance, "employees": employees, "shifts": shifts,
-            "assignments": assignments}
+            "assignments": assignments, "duty_days": plan_next_days(trips, employees, assignments, seed, sim, real["_active"])}
+
+
+# The world must not contradict the rules by itself (WP2): no vehicle and no person is on two trains at once, an assigned
+# driver holds the qualification the policy demands for the product (rule 3), and shifts cover the whole run.
+def overlaps(dep_a: str, arr_a: str, dep_b: str, arr_b: str) -> bool:
+    """Do two runs overlap by their scheduled times? Arriving and leaving in the same minute is no overlap."""
+    return dep_a < arr_b and dep_b < arr_a
+
+
+def _shift(start: int) -> dict:
+    return {"start": f"{start:02d}:00", "end": f"{start + SHIFT_HOURS:02d}:00"}
+
+
+def plan_vehicles(trips: list[dict], pools: dict[str, list[str]], seed: int) -> None:
+    """Gives every trip a vehicle of its product that is not on another run, if possible one that ended where the trip
+    starts. About half of the fleet stays without a trip (reserve)."""
+    free_at, at = {}, {}        # vehicle -> arrival and final stop of its last run
+    for t in sorted(trips, key=lambda t: (t["dep_time"], t["trip_id"])):
+        r = rng(seed, "vehsel", t["trip_id"])
+        free = [v for v in pools[t["product"]] if free_at.get(v, "") <= t["dep_time"]]
+        here = [v for v in free if at.get(v) == t["origin_station"]]
+        t["vehicle_id"] = v = r.choice(here if here and r.random() < 0.7 else free)
+        free_at[v], at[v] = t["arr_time"], t["dest_station"]
+
+
+def plan_crews(trips: list[dict], employees: list[dict], shifts: list[dict], seed: int) -> list[dict]:
+    """One driver and one or two conductors per trip, the longest runs first, without anybody being on two trains at once.
+    People who work already are preferred, so that others stay free. If nobody's shift fits, somebody who has no train
+    yet gets a fitting shift. Runs longer than a shift are the exception: their crew is only on duty at departure
+    (off_shift_trips), and the task generator leaves these trains out of crew requests."""
+    shift = {s["emp_id"]: s for s in shifts}
+    staff = {role: [e for e in employees if e["role"] == role] for role in ("train driver", "conductor")}
+    busy: dict[str, list[tuple[str, str]]] = {}
+    crews = {}
+
+    def minutes(t: str) -> int:
+        return int(t[:2]) * 60 + int(t[3:5])
+    for t in sorted(trips, key=lambda t: (minutes(t["dep_time"]) - minutes(t["arr_time"]), t["trip_id"])):
+        r, dep, arr = rng(seed, "assign", t["trip_id"]), t["dep_time"], t["arr_time"]
+        crew = []
+        for role in ["train driver"] + ["conductor"] * r.randint(1, 2):
+            able = [e["emp_id"] for e in staff[role] if role == "conductor" or t["product"] not in ("ICE", "IC", "EC")
+                    or t["product"] in e["qualifications"]]
+            idle = [i for i in able if not any(overlaps(dep, arr, *run) for run in busy.get(i, ()))]
+            fit = [i for i in idle if shift[i]["start"] <= dep and arr <= shift[i]["end"]]
+            if not fit:
+                start = max(0, -(-(minutes(arr) - SHIFT_HOURS * 60) // 60))
+                fit = [r.choice([i for i in idle if i not in busy])]
+                shift[fit[0]].update(_shift(min(start, int(dep[:2]))))
+            emp = r.choice([i for i in fit if i in busy] or fit)
+            busy.setdefault(emp, []).append((dep, arr))
+            crew.append((emp, role))
+        crews[t["trip_id"]] = crew
+    rows = [(t["trip_id"], emp, role) for t in trips for emp, role in crews[t["trip_id"]]]
+    return [{"assignment_id": f"AS-{i}", "trip_id": trip, "emp_id": emp, "role": role}
+            for i, (trip, emp, role) in enumerate(rows)]
+
+
+def plan_next_days(trips: list[dict], employees: list[dict], assignments: list[dict], seed: int, sim: date,
+                   active: Callable) -> list[dict]:
+    """What everybody does on the next two days: a day off, or on duty with some of today's trains if they run then."""
+    own: dict[str, list[str]] = {}
+    for a in assignments:
+        own.setdefault(a["emp_id"], []).append(a["trip_id"])
+    service = {t["trip_id"]: t["service_id"] for t in trips}
+    out = []
+    for n in (1, 2):
+        day = sim + timedelta(days=n)
+        runs = active(day)
+        for e in employees:
+            r = rng(seed, "duty_day", n, e["emp_id"])
+            off = r.random() < 0.25
+            mine = [] if off or r.random() < 0.4 else [x for x in own.get(e["emp_id"], []) if service[x] in runs]
+            out.append({"emp_id": e["emp_id"], "date": day.isoformat(), "day_off": off, "trip_ids": mine})
+    return out
 
 
 def off_shift_trips(trips: list[dict], shifts: list[dict], assignments: list[dict]) -> list[str]:
-    """Trains with at least one crew member who is not on shift at the scheduled departure."""
+    """Trains with at least one crew member whose shift does not cover the whole run."""
     span = {s["emp_id"]: (s["start"], s["end"]) for s in shifts}
-    dep = {t["trip_id"]: t["dep_time"] for t in trips}
+    run = {t["trip_id"]: (t["dep_time"], t["arr_time"]) for t in trips}
     return sorted({a["trip_id"] for a in assignments
-                   if not span[a["emp_id"]][0] <= dep[a["trip_id"]] <= span[a["emp_id"]][1]})
+                   if not (span[a["emp_id"]][0] <= run[a["trip_id"]][0] and run[a["trip_id"]][1] <= span[a["emp_id"]][1])})
 
 
 def main():
@@ -313,7 +385,6 @@ def main():
     sim = date.fromisoformat(args.sim_date)
     real = build_real(gtfs, args.seed, sim)
     synth = build_synthetic(real, args.seed, sim)
-    real.pop("_by_trip", None)
 
     def keyed(rows, k):
         return {r[k]: r for r in rows}
@@ -331,7 +402,7 @@ def main():
           "employees": keyed(synth["employees"], "emp_id"),
           "schedule": real["schedule"], "delays": synth["delays"],
           "positions": synth["positions"], "shifts": synth["shifts"],
-          "assignments": synth["assignments"]}
+          "assignments": synth["assignments"], "duty_days": synth["duty_days"]}
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -340,7 +411,7 @@ def main():
     digest = hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     counts = {k: len(v) for k, v in db.items() if isinstance(v, (list, dict)) and k != "meta"}
-    print(f"trains whose crew cannot be on shift at departure: "
+    print(f"trains that run longer than a shift: "
           f"{len(off_shift_trips(real['trips'], synth['shifts'], synth['assignments']))} of {len(real['trips'])}")
     print(f"wrote {out} ({out.stat().st_size / 1e6:.1f} MB) sha256={digest}")
     for k, v in counts.items():

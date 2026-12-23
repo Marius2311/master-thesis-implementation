@@ -488,6 +488,7 @@ _ORACLE_EXPECT = {
     "get_maintenance_status": "the vehicle id and its maintenance orders",
     "get_train_crew": "the crew assigned to the train",
     "get_employee_details": "the employee's role, qualifications and shift",
+    "get_employee_assignments": "the employee's trains today and on the next two days",
     "search_trains": "the matching trains",
     "search_employees": "the matching employees",
     "list_maintenance_orders": "the matching maintenance orders",

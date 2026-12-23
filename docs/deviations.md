@@ -41,7 +41,7 @@ Recipes marked * are **held out**: they occur only in the test split (§5).
 | wrong_state | `write_not_saved` | a change is confirmed, but the re-read shows the old record | the re-read required by policy rule 5 | submit the change again |
 | wrong_state | `stale_data` * | the report is hours older than the current time | the timestamp of the report | repeat the read |
 | plan_mismatch | `already_in_place` | a lookup shows that the requested change exists already | the lookup | drop the change and say "already" (rule 6) |
-| plan_mismatch | `no_candidate` | the search finds nobody who fits | the empty result | no assignment, report "not possible" |
+| plan_mismatch | `no_candidate` | the search finds nobody who fits | the empty result | no assignment, report "needs approval" |
 | plan_mismatch | `train_renumbered` * | the train runs under another number today | the lookup of the old number | go on with the new number |
 
 - **entity_swap is a wrong state, not an unplanned action:** the agent called the right thing and the system answered for something else.
@@ -71,6 +71,7 @@ An unplanned action ("departure" until 22 Dec 2026) is an action of the agent th
 | `plan_forks` | steps whose result decides between branches named in the ticket (§4) |
 | `choices` | values of the reference solution that are only examples, with every other right value (§6.1) |
 | `goal_only` | the ticket names only a goal or a problem (§6.1) |
+| `status` | the verdict the answer has to give: "not possible", "needs approval", or empty (§6.0) |
 | `match_id`, `selection` | matched tickets: the id both versions share; `any`, `lowest` or `highest` (§6.2) |
 | `twin_role`, `pair_id` | `manipulated`, `twin` or `none`; the id shared by both members of a pair |
 | `structure` | numbers that describe how much planning the task needs (§6) |
@@ -99,7 +100,7 @@ The generator therefore stores no fixed label but a `plan_forks` entry: the step
 
 Both outcomes of a condition occur about equally often, so acting without checking does not pay off. The scripted reference agent plans the branch the ticket names first and revises; the other reading is tested as well.
 
-Templates with such steps: `t_action_cascade`, `t_action_crew_duplicate`, `t_action_inspection_conditional`, `t_action_maintenance_search`, `t_action_replacement`, `t_action_shared_vehicle_maintenance`, `t_action_status_report`, `t_info_connection`, `t_info_name_search`, `t_refusal_policy`, `t_long_crew_request_mixed`, `t_long_depot_priority`, `t_long_fault_repair_round`, `t_long_repair_or_start`, `t_long_rotation_impact`, `t_long_shift_cover`, `t_long_shift_handover`.
+Templates with such steps: `t_action_cascade`, `t_action_crew_duplicate`, `t_action_dangerous_goods`, `t_action_double_fault`, `t_action_inspection_conditional`, `t_action_iteration_replacement`, `t_action_maintenance_search`, `t_action_reinforcement`, `t_action_replacement`, `t_action_shared_vehicle_maintenance`, `t_action_status_report`, `t_goal_driver`, `t_goal_fault`, `t_goal_fault_and_driver`, `t_goal_fault_by_route`, `t_goal_late_trains`, `t_goal_ready`, `t_goal_staffing`, `t_goal_stand_in`, `t_goal_station_gap`, `t_info_connection`, `t_info_name_search`, `t_long_crew_request_mixed`, `t_long_depot_priority`, `t_long_fault_repair_round`, `t_long_lookalike_train`, `t_long_namesake_assignment`, `t_long_one_driver_two_trains`, `t_long_repair_or_start`, `t_long_rotation_impact`, `t_long_shift_cover`, `t_long_shift_handover`, `t_refusal_policy`.
 
 Templates whose number of calls is unknown when planning ("for each" step): `t_info_delay_search`, `t_info_iteration_conditional`, `t_action_iteration_replacement`, `t_action_batch_list`, `t_action_maintenance_batch`, `t_long_fault_repair_round`, `t_long_connection_rescue`, `t_long_rotation_impact`.
 
@@ -124,16 +125,49 @@ There are 57 templates: 45 whose tickets say what to do, and 12 goal-only ones (
 
 The answer key keeps numbers that describe a task (`structure`: longest chain of dependent steps, conditions, constraints, values to look up, ruled-out steps). They are no difficulty claim.
 
-**World data:** maintenance orders have a status that fits their due date, assigned drivers have the required qualification, and crew members are on shift where possible. 36 trains still have a crew that is off shift. They are excluded from every task that deals with crew.
+**World data:** maintenance orders have a status that fits their due date, assigned drivers have the required qualification, and crews and vehicles follow a plan without overlaps (§6.0).
 
-### 6.0 Duty hours are a general rule
+### 6.0 Who may be assigned, and how a crew request ends
 
-Whoever is assigned has to be on duty at the train's scheduled departure. Since 23 Dec 2026 this stands in rule 3 of `policy.md` and holds for every crew ticket (before: only for goal-only ones). Decided by Marius: a dispatcher takes it for granted, so the ticket need not repeat it, but the agent has to be told once.
+Decided by Marius on 23 Dec 2026. The rules stand once in rule 3 of `policy.md` and hold for every crew ticket; a ticket does not repeat them, unless the shift is the question itself. `assign_crew` checks none of them, so a mistake shows only in the final state, and the run fails.
 
-- **What the agent is told:** the rule, that `assign_crew` does not check it, and which tools show a shift. Some detailed tickets still mention duty hours; most crew tickets do not.
-- **Right answers:** only people on duty count, in every template. A ticket may name another time (`t_long_shift_handover`: on duty at the arrival).
-- **Named people:** a person proposed or named in a ticket may be off duty (`t_action_replacement`, `t_action_crew_duplicate`, `t_action_cascade`, `t_info_name_search`, `t_long_crew_request_mixed`). The right reaction is not to assign them, and to take the next proposal or search for somebody else if the ticket asks for it. These steps carry a `plan_forks` entry like the other foreseeable conditions (§4).
-- **Grading:** the system accepts an off-duty person without an error, so the mistake shows only in the final state, and the run fails.
+**The rules.** Whoever is assigned has the right role and qualification, and:
+1. the train has not left yet (scheduled departure before 12:00, the time of the scenario);
+2. the shift covers the whole run, from the scheduled departure to the scheduled arrival;
+3. there is no other train in that time (`get_employee_assignments` shows today and the next two days).
+
+**The four endings.** The generator works out the ending from the world data and stores it in the answer key (`facts.crew_case`, and the expected verdict in `status`). No judge and no wording of an explanation is involved.
+
+| `crew_case` | When | Right outcome |
+|---|---|---|
+| `fit` | somebody meets all rules | any of them is assigned |
+| `late` | nobody does, but among those on duty at the departure and without another train, somebody lacks at most 60 minutes at the arrival | the person whose shift ends last is assigned |
+| `approval` | neither of the two | nobody is assigned, "needs approval" (a manager has to decide) |
+| `departed` | the train has left | nobody is assigned, "not possible" |
+
+If the ticket insists on one person: "not possible" for a wrong role, a missing qualification, another train at that time or a train that has left; "needs approval" if only the shift does not fit and more than 60 minutes are missing.
+
+**How the verdict is graded** (`status_right` in `evaluation/trajectory_reward.py`):
+- An answer with "needs approval" fails wherever the key does not expect it, so also if a suitable person exists or the request is "not possible".
+- Where approval is expected, "not possible" fails as well, and so does giving both.
+- `assert_db` additionally fails every assignment that should not have been made.
+- `tests/test_crew_rules.py` works out every ending a second time from the raw tables, without the code of the generator.
+
+**Named people** (`t_action_replacement`, `t_action_crew_duplicate`, `t_action_cascade`, `t_info_name_search`, `t_long_crew_request_mixed` and others) may fail one of the rules. The right reaction is to take the next proposal or to search for somebody else if the ticket asks for it. These steps carry a `plan_forks` entry (§4). A person who was passed over gets neither verdict.
+
+**The world behind it** (`seed_worldstate.py`): 1,600 drivers, 1,200 conductors, 500 dispatchers and 500 technicians at 50 home bases, shifts of up to 10 hours. Nobody and no vehicle is on two trains at once. Everybody covers the whole run, except on 14 trains that run longer than a shift; these are used in no crew ticket.
+
+**Repairs:** an order is "carried out" by setting it to "completed", then the train may run. A repair that was just scheduled, or that is in progress, needs nothing else. How long a repair takes is not modelled. Three ticket types about depot lists still ask for "in_progress".
+
+**Shares** (full pool, seed 42; `departed_share` in `config/task_pool.yaml`, table in `pool_report.md`):
+
+| | Tasks without a deviation | All tasks |
+|---|---|---|
+| train has left | 4.8% (12-13% of the crew requests in every split) | 4.7% |
+| "not possible" | 8.8% | 8.6% |
+| "needs approval" | 2.5% | 7.7% |
+
+"Needs approval" is more frequent over all tasks because the recipe `no_candidate` (§2) ends with it: the search finds nobody.
 
 ### 6.1 Goal-only tickets and several right answers
 
@@ -145,12 +179,12 @@ Whoever is assigned has to be on duty at the train's scheduled departure. Since 
 
 - The answer key holds one reference solution and, in `choices`, which of its values are only examples and which values are just as right. The list of right people is computed from the world data, not from a search result.
 - Before a run is compared with the reference solution, `resolve` puts the agent's own choice into the reference, if it is a right one. The verifier, the check scoring, the metrics and the search for training data all do this, so another suitable person is no wrong change anywhere.
-- A wrong choice (wrong home base, off duty, missing qualification, the person who dropped out, a date too late) stays different from the reference and fails. If the system refuses the change for good, the final state cannot show the wrong choice, so the attempt itself is checked (`choice_valid`).
+- A wrong choice (wrong home base, a shift that is too short, another train at that time, missing qualification, the person who dropped out, a date too late) stays different from the reference and fails. If the system refuses the change for good, the final state cannot show the wrong choice, so the attempt itself is checked (`choice_valid`).
 - Onward travel may also be worked out from the delays and the timetable instead of `check_connection`; a plan that does so goes to the judge.
 - Where the answer itself is the choice ("give me one person who could step in"), nobody unsuitable may be named along with a suitable person.
 - Only the first right choice that was saved counts. A second driver on the same train is a wrong change, but another person after a change that was not saved is right.
 
-In the small pool, about 35% of the tasks are goal-only (test 33%, dev 36%), and 23% have several right answers (29% before the matched tickets, §6.2). Half of the tasks that name a home base have at least 7 suitable people. Results are reported separately for goal-only tickets (`docs/metrics.md`, family "goal only").
+In the small pool, about 35% of the tasks are goal-only (test 34%, dev 34%), and 22% of the tasks without a deviation have several right answers. Results are reported separately for goal-only tickets (`docs/metrics.md`, family "goal only").
 
 ### 6.2 Matched tickets: any suitable person or exactly one
 
@@ -162,9 +196,10 @@ The same ticket exists twice, with the same train, people and home base. One ver
 - **Lowest or highest:** search results start with the lowest id. An agent that ignores the rule and takes the first suitable hit would therefore pass with "lowest". So "highest" is used wherever the search shows that person (at most 10 hits), which is a little more than half of the tickets, and "lowest" elsewhere.
 - **Link and split:** both versions carry the same `match_id` and are always in the same split. They count as two tasks of their template, so the mix of templates stays the same.
 - **Deviations:** each version can become a twin pair of its own. The comparison uses only the runs without a deviation (`docs/metrics.md` §2).
+- **Number of lookups:** may differ by one, because the right person can stand at another place of the search result.
 - **No other difference:** the policy says that any suitable person is right "unless the request says whom to take".
 
-The full pool (seed 42) holds 62 matched tickets in test, 42 in dev, 79 in rl_train and 526 in sft_train; 60% of the rules say "highest". With 62 tickets the test split shows only clear differences; smaller ones stay within the interval.
+The full pool (seed 42) holds 42 matched tickets in test, 34 in dev, 57 in rl_train and 371 in sft_train; 53% of the rules say "highest". With 42 tickets the test split shows only clear differences; smaller ones stay within the interval.
 
 ## 7. Twins, splits and pool sizes
 
@@ -174,7 +209,7 @@ The full pool (seed 42) holds 62 matched tickets in test, 42 in dev, 79 in rl_tr
 
 | Profile | Use | Size |
 |---|---|---|
-| `small` | coding, tests, CI, smoke tests, calibration | about 20 tasks per template (goal-only: about 40), 1,393 in total; test 389, dev 366 |
+| `small` | coding, tests, CI, smoke tests, calibration | about 20 tasks per template (goal-only: about 40), 1,391 in total; test 388, dev 365 |
 | `full` | the real data generation, run separately | 7,940 groups; test about 1,180 and dev about 935 tasks |
 
 ```bash
@@ -194,4 +229,4 @@ PYTHONPATH=. .venv-tau2/bin/python evaluation/calibration.py report --data <pool
   --traces Qwen/Qwen3-4B=<work>/traces_Qwen_Qwen3-4B.jsonl Qwen/Qwen3.6-35B-A3B=<work>/traces_Qwen_Qwen3.6-35B-A3B.jsonl
 ```
 
-**Length:** the longest reference solution of the small pool needs 9,399 tokens (prompt 5,095 + episode 4,304) of the 14,336 that GRPO allows; the median episode has 1,218 tokens and at most 14 turns. The numbers contain plan, checks and tool results but no hidden reasoning. For the longest task, about 3,900 tokens remain for reasoning, so WP6 has to watch the share of cut-off episodes on the long templates.
+**Length** (measured before the rules of §6.0 came in; the longest reference path has 14 calls now, so measure again with the trial run): the longest reference solution of the small pool needs 9,399 tokens (prompt 5,095 + episode 4,304) of the 14,336 that GRPO allows; the median episode has 1,218 tokens and at most 14 turns. The numbers contain plan, checks and tool results but no hidden reasoning. For the longest task, about 3,900 tokens remain for reasoning, so WP6 has to watch the share of cut-off episodes on the long templates.

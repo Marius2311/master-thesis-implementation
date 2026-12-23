@@ -406,7 +406,7 @@ sdg_pipeline/db_bahn/            grounded synthesis
 ├── action_injection.py          unplanned actions: the harness alters the agent's call
 ├── rollout.py                   rollouts vs the real tools
 ├── bakeoff_summary.py           teacher comparison table
-└── tau2_domain/                 13 tools, policy.md, world data model
+└── tau2_domain/                 14 tools, policy.md, world data model
 
 data_pipeline/                   raw data -> training jsonl
 ├── prepare_agentic_data.py      fetch ToolACE + AReaL

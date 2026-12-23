@@ -111,11 +111,12 @@ ATOMIC = {L.t_long_one_driver_two_trains}
 MAX_CALLS = 11      # longer reference paths would not fit the turn limit of the harness with a recovery
 
 
-CREW_TOOLS = ("get_train_crew", "assign_crew", "search_employees", "get_employee_details")
+CREW_TOOLS = ("get_train_crew", "assign_crew", "search_employees", "get_employee_details", "get_employee_assignments")
+STATUS_WORDS = (T.NOT_POSSIBLE, T.NEEDS_APPROVAL)      # policy rule 7: they exclude each other
 
 
 def crew_off_shift(task: dict, key: dict, trains: frozenset) -> bool:
-    """Does a task about crew involve one of the trains whose crew cannot be on shift at departure?"""
+    """Does a task about crew involve one of the trains that run longer than a shift?"""
     if not any(c["name"] in CREW_TOOLS for c in key["oracle_calls"]):
         return False
     used = {v for c in key["oracle_calls"] for v in c["arguments"].values()}
@@ -161,7 +162,10 @@ def matched(g: Gen, gid: str, act: Callable, open_: tuple[dict, dict]) -> Option
             finally:
                 g.rule = None
         res = ruled(False)
-        if res is not None and len(res[1]["oracle_calls"]) == len(key["oracle_calls"]):
+        # one more or one less person to check is the only difference allowed; a template that has to move on to
+        # another home base for this rule asks for something else
+        if res is not None and abs(len(res[1]["oracle_calls"]) - len(key["oracle_calls"])) <= 1 \
+                and len(res[1]["oracle_calls"]) <= MAX_CALLS and res[0]["ticket"].startswith(task["ticket"]):
             res[0]["id"] = f"{gid}__rule"
             res[1].update(template=key["template"], match_id=gid, selection=rule)
             if key.get("atomic"):
@@ -171,11 +175,19 @@ def matched(g: Gen, gid: str, act: Callable, open_: tuple[dict, dict]) -> Option
     return None
 
 
-def template_groups(g: Gen, spec: Spec, limit: int, stats: dict, matched_share: float = 0.0) -> list[Group]:
-    """Up to `limit` clean tasks of one template, and the share of its entities that qualify."""
+def crew_case(key: dict) -> Optional[str]:
+    """How a request for a person ends: fit | late | departed | approval ... (gen_templates.find_person), else None."""
+    return (key.get("facts") or {}).get("crew_case")
+
+
+def template_groups(g: Gen, spec: Spec, limit: int, stats: dict, matched_share: float = 0.0,
+                    departed_share: float = 0.0) -> list[Group]:
+    """Up to `limit` clean tasks of one template, and the share of its entities that qualify. departed_share: how many of
+    the crew requests may concern a train that has left; almost half of the day's trains have, and "not possible" must
+    not become the usual answer (config/task_pool.yaml)."""
     name = spec.fn.__name__
     pool = [(item, v) for v in range(spec.variants) for item in g.pool(spec.pool)]
-    out, tried, seen, ids = [], 0, set(), set()
+    out, tried, seen, ids, gone = [], 0, set(), set(), 0
     for j in rng(g.seed, "pool", name).sample(range(len(pool)), len(pool)):
         if len(out) >= limit:
             break
@@ -193,6 +205,11 @@ def template_groups(g: Gen, spec: Spec, limit: int, stats: dict, matched_share: 
         if res is None or res[0]["ticket"] in seen or len(res[1]["oracle_calls"]) > MAX_CALLS \
                 or crew_off_shift(*res, g.off_shift):
             continue
+        if crew_case(res[1]) == "departed":
+            # the first one after a random number of others, so that small pools do not all start with it
+            if gone + rng(g.seed, "departed", name).random() >= departed_share * (len(out) + 1):
+                continue
+            gone += 1
         twin = None
         if spec.fn in TWIN_TEMPLATES:
             twin = act(True)
@@ -238,6 +255,19 @@ def may_enter(split: str, gid: str) -> bool:
     return split not in ("test", "dev") or split == ("test" if rng(0, "half", gid).random() < 0.5 else "dev")
 
 
+def spread(xs: list[Group], seed: int) -> list[Group]:
+    """The same tasks in an order in which every way a crew request can end (crew_case) turns up at regular intervals, so
+    that all splits get about the same share of each. Separately for the two halves of may_enter."""
+    strata: dict[tuple, list[Group]] = defaultdict(list)
+    for x in xs:
+        strata[may_enter("test", x.gid), crew_case(x.key) or ""].append(x)
+    order = []
+    for (half, case), ys in strata.items():
+        off = rng(seed, "spread", ys[0].template, half, case).random()
+        order += [((n + off) / len(ys), x.gid, x) for n, x in enumerate(ys)]
+    return [x for _, _, x in sorted(order, key=lambda o: o[:2])]
+
+
 def split_groups(groups: list[Group], sizes: dict, seed: int) -> dict[str, list[Group]]:
     """Every split gets at least one group of every template, then takes from the template it has the fewest of,
     so all kinds of tasks are equally frequent (a template with little variety is used up early, not repeated)."""
@@ -246,7 +276,7 @@ def split_groups(groups: list[Group], sizes: dict, seed: int) -> dict[str, list[
         left[x.template].append(x)
     for name, xs in left.items():
         rng(seed, "split", name).shuffle(xs)
-        xs[:] = [x for x in xs if x.usable]
+        xs[:] = spread([x for x in xs if x.usable], seed)
         assert len(xs) >= len(SPLITS), f"HARD-FAIL: template {name} has only {len(xs)} tasks for {len(SPLITS)} splits"
     out = {s: [] for s in SPLITS}
 
@@ -321,6 +351,8 @@ def finish_key(task: dict, key: dict, role: str, pair: Optional[str]) -> dict:
     left = {(c["name"], v) for c in k["oracle_calls"] for v in c["arguments"].values()} | \
         {(None, v) for v in task["evaluation_criteria"]["communicate_info"] or []}
     k["choices"] = [c for c in k.get("choices") or [] if (c["tool"], c["value"]) in left]
+    # which of the two verdicts of rule 7 the answer has to give, and by that also which one would be wrong
+    k["status"] = [w for w in STATUS_WORDS if w in (task["evaluation_criteria"]["communicate_info"] or [])]
     k["injected"] = bool(task.get("initial_state"))
     k["expected_calls"] = len(k["oracle_calls"])
     runtime = any(lab["evidence"]["type"] == "error" for lab in k["deviations"])
@@ -411,7 +443,11 @@ def report(keys: dict, splits: dict, stats: dict, missed: list[str], gaps: list[
             "## Every combination that occurs", ""]
     combos = Counter((lab["kind"], lab["recipe"], lab["position"], lab["subtlety"]) for _, _, lab in labs)
     out += [table([[*c, n] for c, n in sorted(combos.items())], ["kind", "recipe", "position", "subtlety", "n"]),
-            "", "## Templates", ""]
+            "", "## How crew requests end (tasks without a deviation, share of the split's crew requests)", ""]
+    ends = {s: Counter(c for i in splits[s] if keys[i]["twin_role"] != "manipulated" and (c := crew_case(keys[i]))) for s in SPLITS}
+    kinds = sorted({c for n in ends.values() for c in n})
+    out += [table([[s, sum(n.values()), *(f"{n[c]} ({n[c] / max(1, sum(n.values())):.0%})" for c in kinds)] for s, n in ends.items()],
+                  ["split", "crew requests", *kinds]), "", "## Templates", ""]
     per = defaultdict(list)
     for k in keys.values():
         per[k["template"]].append(k)
@@ -434,7 +470,8 @@ def build(seed: int, profile: str, per_template: Optional[int] = None, cfg: Opti
     limit = per_template or prof["max_per_template"]
     groups = {}
     for spec in TEMPLATES:
-        groups[spec.fn.__name__] = template_groups(g, spec, limit, stats, cfg.get("matched_share", 0.0))
+        groups[spec.fn.__name__] = template_groups(g, spec, limit, stats, cfg.get("matched_share", 0.0),
+                                                    cfg.get("departed_share", 0.0))
         print(f"  {spec.fn.__name__:40s} {stats[spec.fn.__name__]}", file=sys.stderr, flush=True)
     every = [x for xs in groups.values() for x in xs]
     if per_template:        # a quick look: the splits only take turns

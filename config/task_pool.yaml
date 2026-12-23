@@ -12,6 +12,9 @@ deviations:
 
 matched_share: 0.5         # share of the suitable tickets that also exist with a rule which leaves one right person
                            # (docs/deviations.md §6.2)
+departed_share: 0.20       # share of the tickets of a crew template that concern a train which has left ("not possible").
+                           # Four crew templates never do, so this makes about 13 % of all crew requests and 5 % of all
+                           # tickets (docs/deviations.md §6.0)
 
 profiles:
   small:                   # while coding, for the tests and for CI: about 20 tasks per template, goal-only ones twice as many

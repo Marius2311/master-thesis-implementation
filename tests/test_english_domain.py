@@ -63,7 +63,7 @@ def _assert_english(items: dict[str, str], names: list[str]):
 
 def test_tool_schemas_are_english(env, proper_names):
     items = {t.name: json.dumps(t.openai_schema, ensure_ascii=False) for t in env.get_tools()}
-    assert len(items) == 13
+    assert len(items) == 14
     _assert_english(items, proper_names)
 
 
@@ -94,6 +94,7 @@ def test_tool_messages_are_english(dom, env, proper_names):
     run("maintenance", "get_maintenance_status", identifier=trip.train_number)
     run("crew", "get_train_crew", train_number=trip.train_number)
     run("employee", "get_employee_details", employee_id=emp.emp_id)
+    run("assignments", "get_employee_assignments", employee_id=emp.emp_id)
     run("search_trains", "search_trains", product="ICE")
     run("search_employees", "search_employees", role="train driver")
     run("list_orders", "list_maintenance_orders", status="overdue")
@@ -152,7 +153,7 @@ def test_task_pool_is_english(tasks, proper_names):
 
 def test_answer_keys_use_english_tools(keys):
     from sdg_pipeline.db_bahn.translation_map import TOOLS
-    english = set(TOOLS.values())
+    english = set(TOOLS.values()) | {"get_employee_assignments"}      # added after the translation
     used = {c["name"] for k in keys.values() for c in (k.get("oracle_calls") or [])}
     used |= {x for k in keys.values() for x in (k.get("expected_tools") or [])}
     assert used <= english, f"non-English tool names in answer keys: {sorted(used - english)}"

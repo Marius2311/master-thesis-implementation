@@ -112,6 +112,14 @@ class Assignment(BaseModel):
     role: str
 
 
+class DutyDay(BaseModel):
+    """What an employee does on one of the days after today (today follows from `assignments`)."""
+    emp_id: str
+    date: str
+    day_off: bool
+    trip_ids: List[str]
+
+
 class BahnDB(DB):
     """Frozen railway world-state (real gtfs.de de_fv seed + synthetic seeded tables)."""
 
@@ -163,3 +171,4 @@ class BahnDB(DB):
     positions: List[Position] = Field(default_factory=list)
     shifts: List[Shift] = Field(default_factory=list)
     assignments: List[Assignment] = Field(default_factory=list)
+    duty_days: List[DutyDay] = Field(default_factory=list)
