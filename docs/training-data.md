@@ -30,6 +30,8 @@ Reasons for the decision:
 - **No reliable way to add more.** No paper read tests which share of repaired mistakes is best for agents. The shares used differ widely: about 20% in STeP (arXiv 2505.20023, calculated from its counts), about 67 to 90% in Agent-R (2501.11425), 80% in PALADIN (2509.25238). Taking the mistakes from the small model would mix a second source into the demonstrations of the teacher.
 - **Twins.** A mistake in the clean twin would put a deviation on both sides of the pair.
 
+With the aid `final_check`, a first answer that did not solve the task is a mistake too (`early_answer`), even if the harness's question led to the right result afterwards. Clean demonstrations therefore confirm their answer after the question.
+
 The behaviour is still taught in SFT through injected deviations: an unplanned action replaces the call of the teacher by a wrong one, and an injected failure rejects a call.
 
 **Limitation to state:** STeP performed better with repaired mistakes than without them (0.672 against 0.624 on average), and artificial mistakes transferred poorly to a model's own ones in another study (2512.02389). SFT-only is therefore not trained on real mistakes.
@@ -56,18 +58,25 @@ A consequence for the interpretation of **A1**: about half of the teacher's free
 
 This holds for both variants. A message marks an altered call with the key `mask` (`{"calls": [i]}`). The collator finds the text in the rendered conversation, checks that the token ids are the same as without a mask, and fails if it cannot place one.
 
+**Aids of the harness** (`docs/harness-selection.md`). The data contain what the model sees at inference: the chosen system prompt, and the notes the harness appends to tool results (`wire_view`; no loss on them). With `final_check` the harness sends a second user message, and the chat template drops all reasoning before the last user message. One row would therefore lose the loss of the whole episode except its last answer. So such an episode becomes two rows (`training_views`): the first ends with the first answer, the second with the confirmed one, and each turn is trained once, with its reasoning. `manifest.json` counts `traces` and `rows` apart.
+
 The tool schemas are rendered by the chat template (`tools` in each row), as at inference (`docs/agent-format.md`, canonical student rendering).
 
 ## 5. How to run
 
 ```bash
+export SETUP=/data/prompt_round/chosen.json
 WORK=/data/x bash ops/generate_sft.sh            # trial: small pool, 120 training tasks
 WORK=/data/y TRIAL=0 bash ops/generate_sft.sh    # the real run: full pool, all of sft_train
 ```
 
+`SETUP` is the result of the prompt round: sampling, system prompt and aids. It has no default. The script hands the same flags to the teacher, to the runs that measure the models and to the dry run, writes them into `version.txt`, and refuses a folder that was started with another setup. Data can be generated with the aids `reminder`, `plan_status`, `final_check`, `examples` and with every prompt variant; the others keep a state that is lost when the search continues an episode from the middle, so they are refused.
+
+**The teacher samples like every other model.** The search needs different answers from the same state, and temperature 0.6 is expected to give them. If the trial shows many turns that fail in all samples, the number of samples is raised first, not the temperature.
+
 The trial takes the same steps with the same settings as the real run, on fewer tasks.
 
-The same command continues after an interruption. A task that was hit by a server failure is not written and is repeated. The tasks run in rounds over the templates with both twins next to each other, so an unfinished run already holds complete pairs of every template. The script refuses to mix two code versions or pools in one folder.
+The same command continues after an interruption. A task that was hit by a server failure is not written and is repeated. The tasks run in rounds over the templates with both twins next to each other, so an unfinished run already holds complete pairs of every template. The script refuses to mix two code versions, pools or setups in one folder.
 
 `RAW_RUNS=1` adds the runs **without** any selection on dev and the WP4 metrics. Only those measure the models: the generated data was selected with the answer key.
 

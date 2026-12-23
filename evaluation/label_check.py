@@ -106,7 +106,9 @@ _PLAN_GAPS = {"truncated_result", "empty_result", "plan_had_to_change", "conditi
 
 # A mistake is a wrong action. A plan gap is none: the plan was reasonable when it was written, a correct result showed a
 # case it did not cover, and the agent reported and revised, which is the target behaviour. Many tasks need it.
-MISTAKES = {"own_error", "wrong_write", "unknown_tool"}
+# early_answer (aid final_check, found in generation.py): the first final answer did not solve the task, only what
+# followed the harness's question did.
+MISTAKES = {"own_error", "wrong_write", "unknown_tool", "early_answer"}
 
 
 def mistakes(attempt: dict) -> list[dict]:

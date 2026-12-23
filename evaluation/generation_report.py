@@ -51,7 +51,7 @@ def report(records: list[dict], keys: dict, seconds: float) -> dict:
         # in any rollout, and how often the task still got a demonstration (a plan gap may stay in it, a mistake never)
         "tasks_with_self_caused": {ty: {"seen": sum(has(r, ty) for r in records),
                                         "demonstration": sum(has(r, ty) and r in ok for r in records)}
-                                   for ty in ("own_error", "wrong_write", "plan_gap", "unknown_tool")},
+                                   for ty in ("own_error", "wrong_write", "plan_gap", "unknown_tool", "early_answer")},
         "completion_tokens": tokens, "tokens_per_task": _share(tokens, len(records)),
         "hours": round(seconds / 3600, 2), "tokens_per_second": round(tokens / seconds) if seconds else None,
     }

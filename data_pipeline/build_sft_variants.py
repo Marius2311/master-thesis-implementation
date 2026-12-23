@@ -15,6 +15,10 @@ because the pairs only teach the difference between a deviation and none when bo
 A call the harness altered (unplanned action) gives no loss, while the model still sees it (message key "mask",
 training_pipeline/collator_multiturn.py): the agent did not choose it. The same in both variants.
 
+What the harness added to a tool result (plan_status, reminder) stands in the data as the model saw it. An episode with a
+second user message (final_check) becomes one row per stretch, so that every turn is trained with its reasoning and in the
+context the model has at inference (agent_format/harness.py, wire_view and training_views).
+
 Deterministic: same input, same bytes. The validation share is drawn per pair and is the same in every variant.
 
 Usage (tau2 venv, for the tool schemas):
@@ -29,6 +33,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from agent_format.harness import RESUMABLE, training_views, wire_view
 from data_pipeline.common import args_dict, write_jsonl
 from evaluation.label_check import mistakes
 
@@ -46,7 +51,7 @@ def select(attempts: list[dict], variant: str) -> int | None:
 def to_messages(system: dict, attempt: dict) -> list[dict]:
     """The chat messages of an attempt, with arguments as dicts (as the chat template needs them) and masks."""
     out = []
-    for m in [system, *attempt["messages"]]:
+    for m in wire_view([system, *attempt["messages"]]):
         e = {"role": m["role"], "content": m.get("content") or ""}
         if m.get("tool_call_id"):
             e["tool_call_id"] = m["tool_call_id"]
@@ -77,7 +82,11 @@ def build(records: list[dict], keys: dict, tools: list[dict], val_share: float) 
             raise SystemExit("the input has no 'attempts': it does not come from rollout.py --generation")
         if r["task_id"] in by_task:
             raise SystemExit(f"task {r['task_id']} appears twice in the input")
+        if other := set(r.get("harness") or []) - set(RESUMABLE):
+            raise SystemExit(f"no conversion for the harness aid {', '.join(sorted(other))}")
         by_task[r["task_id"]] = r
+    if len(aids := {tuple(r.get("harness") or ()) for r in records}) > 1:
+        raise SystemExit(f"the records come from different harness setups: {sorted(aids)}")
 
     group = {t: keys[t].get("pair_id") or t for t in by_task}
     size = Counter(k.get("pair_id") for k in keys.values() if k.get("pair_id"))
@@ -94,12 +103,14 @@ def build(records: list[dict], keys: dict, tools: list[dict], val_share: float) 
             i = chosen[t][v]
             a = r["attempts"][i]
             msgs = to_messages(r["messages"][0], a)
-            out[v][part].append({"messages": msgs, "tools": tools, "_meta": {
-                "task_id": t, "template": r["template"], "pair_id": keys[t].get("pair_id"),
+            views = training_views(msgs)
+            out[v][part] += [{"messages": view, "tools": tools, "_meta": {
+                "task_id": t, "part": n + 1, "parts": len(views), "template": r["template"], "pair_id": keys[t].get("pair_id"),
                 "twin_role": keys[t].get("twin_role"), "teacher": r["teacher"], "variant": v, "attempt": i,
-                "attempt_kind": a["kind"], "self_caused": a["self_caused"], "mix_source": v}})
+                "attempt_kind": a["kind"], "self_caused": a["self_caused"], "mix_source": v}} for n, view in enumerate(views)]
             st = stats[v]
             st["traces"] += 1
+            st["rows"] += len(views)
             st["usable"] += not a["why_not"]
             st["from_" + a["kind"]] += 1
             st["turns_with_a_masked_call"] += sum("mask" in m for m in msgs)
@@ -112,7 +123,8 @@ def build(records: list[dict], keys: dict, tools: list[dict], val_share: float) 
         "dropped_partner_missing": sum(not m for m in missing.values()) - len(kept),
         "pairs_in": len({group[t] for t in by_task if keys[t].get("pair_id")}), "pairs_kept": len(pairs),
         "not_in_a_pair": sum(not keys[t].get("pair_id") for t in kept),
-        "val_tasks": len(out["full"]["val"]),
+        "val_tasks": sum(_in_val(group[t], val_share) for t in kept),
+        "harness": sorted(set().union(*aids)),
         "templates": dict(sorted(Counter(by_task[t]["template"] for t in kept).items())),
         "deviation_kinds": dict(sorted(Counter(d["kind"] for t in kept for d in keys[t].get("deviations") or []).items())),
         "variants": {v: dict(sorted(st.items())) for v, st in stats.items()},

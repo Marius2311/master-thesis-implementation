@@ -2,6 +2,8 @@
 # =============================================================================
 # ops/generate_sft.sh — WP5: generates the SFT data with the teacher (docs/training-data.md)
 #
+#   SETUP=FILE         the frozen setup: chosen.json of ops/prompt_round.py (sampling, system prompt, aids of the harness).
+#                      Required and without a default: it must be the one of every evaluation and of RL.
 #   TRIAL=1 (default)  small pool, N_TASKS training tasks: does the output become training data for both variants, how
 #                      often does the teacher make a mistake, how long will the big run take? Debugging only.
 #   TRIAL=0            the real run: full pool (POOL_PROFILE=full), every task of sft_train.
@@ -10,13 +12,13 @@
 #                      generated data does not.
 #
 # Continues after any interruption: start it again with the same WORK. Finished tasks are kept; a crashed server is
-# restarted up to MAX_STARTS times. A changed commit or pool in the same WORK is refused, because one data set
+# restarted up to MAX_STARTS times. A changed commit, pool or setup in the same WORK is refused, because one data set
 # must come from one version. The test split is never touched.
 #
 # Usage (from the repo root, on a GPU node, in tmux):
-#   WORK=/data/x bash ops/generate_sft.sh
-#   WORK=/data/y TRIAL=0 bash ops/generate_sft.sh
-# Inputs (env, all optional):
+#   SETUP=/data/chosen.json WORK=/data/x bash ops/generate_sft.sh
+#   SETUP=/data/chosen.json WORK=/data/y TRIAL=0 bash ops/generate_sft.sh
+# Inputs (env, all optional except SETUP):
 #   WORK          work dir for pool, logs, data and results              (default: ./sft_generation)
 #   TASKS_DIR     existing pool; without it the pool is built here (CPU; small a few minutes, full longer)
 #   TEACHER / STUDENT   model names or local folders                     (default: Qwen/Qwen3.8-27B, Qwen/Qwen3-4B)
@@ -32,6 +34,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 REPO=$(pwd)
+[ -f "${SETUP:-}" ] || { echo "SETUP must name the chosen.json of the prompt round (ops/prompt_round.py); got: '${SETUP:-}'"; exit 1; }
 WORK=$(mkdir -p "${WORK:-$REPO/sft_generation}" && cd "${WORK:-$REPO/sft_generation}" && pwd)
 TRIAL=${TRIAL:-1}
 TEACHER=${TEACHER:-Qwen/Qwen3.8-27B}
@@ -87,17 +90,21 @@ if [ ! -f "$DB_BAHN_DATA/split_tasks.json" ] || [ ! -f "$DB_BAHN_DATA/answer_key
   && "$TAU2PY" sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile "$POOL_PROFILE" --out-dir "$DB_BAHN_DATA" \
     >"$WORK/pool.log" 2>&1 || { say "building the pool failed (see $WORK/pool.log)"; exit 1; }
 fi
-# one data set = one code version, one pool, one teacher
-STAMP="$(git rev-parse HEAD) $(cat "$DB_BAHN_DATA"/{db,tasks,answer_keys,split_tasks}.json | sha256sum | cut -c1-16) $TEACHER"
+# the same sampling, prompt and aids for the teacher, the runs that measure the models and the dry run
+SETUP_FLAGS=$("$TAU2PY" ops/lib/setup_flags.py "$SETUP" 2>>"$LOG") || { say "the setup $SETUP cannot be used: $(tail -1 "$LOG")"; exit 1; }
+read -ra SETUP_FLAGS <<<"$SETUP_FLAGS"
+# one data set = one code version, one pool, one teacher, one setup
+STAMP="$(git rev-parse HEAD) $(cat "$DB_BAHN_DATA"/{db,tasks,answer_keys,split_tasks}.json | sha256sum | cut -c1-16) $TEACHER ${SETUP_FLAGS[*]}"
 if [ -f "$WORK/version.txt" ] && [ "$(cat "$WORK/version.txt")" != "$STAMP" ]; then
   say "WORK belongs to another version, use a new folder. There: $(cat "$WORK/version.txt") — now: $STAMP"; exit 1
 fi
 echo "$STAMP" >"$WORK/version.txt"
-say "[2/6] version, pool, teacher: $STAMP"
+cmp -s "$SETUP" "$WORK/setup.json" || cp "$SETUP" "$WORK/setup.json"
+say "[2/6] version, pool, teacher, setup: $STAMP"
 # the reference agent through the whole path, before the GPU spends anything
 rm -rf "$WORK/oracle.jsonl" "$WORK/oracle_sft"
 "$TAU2PY" sdg_pipeline/db_bahn/rollout.py --generation --split sft_train --order mixed --n-tasks 40 --dry-run \
-    --output "$WORK/oracle.jsonl" >>"$LOG" 2>&1 \
+    --max-regen 0 "${SETUP_FLAGS[@]}" --output "$WORK/oracle.jsonl" >>"$LOG" 2>&1 \
   && "$TAU2PY" data_pipeline/build_sft_variants.py --input "$WORK/oracle.jsonl" --data "$DB_BAHN_DATA" \
     --out "$WORK/oracle_sft" >>"$LOG" 2>&1 || { say "the check with the reference agent failed (see $LOG)"; exit 1; }
 
@@ -132,7 +139,7 @@ serve() {   # serve MODEL SLOTS LOGFILE
 roll() {   # roll MODEL NAME SLOTS OUTPUT [flags]; the settings are the same for every model and every run
   local model=$1 name=$2 slots=$3 out=$4; shift 4
   "$TAU2PY" sdg_pipeline/db_bahn/rollout.py --config config/pipeline_config.yaml --model "$model" --teacher-name "$name" \
-    --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" --k 1 --max-regen 0 --max-turns 20 \
+    --native-tools --tool-parser client --api-base "http://localhost:$PORT/v1" --k 1 --max-regen 0 --max-turns 20 "${SETUP_FLAGS[@]}" \
     --max-tokens-per-turn 3072 --concurrency "$slots" --rollout-timeout-s 1800 --request-timeout-s 1800 \
     --output "$out" "$@" >>"$LOG" 2>&1
 }
@@ -190,7 +197,7 @@ HW_GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1
   "$TAU2PY" evaluation/generation_report.py --work "$WORK" --data "$DB_BAHN_DATA" | tee -a "$LOG" \
   || FAILED="$FAILED report"
 pack() {
-  local files=(result.json version.txt generate.log generation_times.txt)
+  local files=(result.json version.txt setup.json generate.log generation_times.txt)
   [ -f "$WORK/sft_check.json" ] && files+=(sft_check.json)
   [ -f "$WORK/sft/manifest.json" ] && files+=(sft/manifest.json)
   [ -f "$WORK/pool.log" ] && files+=(pool.log)

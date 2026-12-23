@@ -45,8 +45,8 @@ CPU test of the whole script with a simulated model, a server crash and a killed
 
 ## 4. Afterwards
 
-- `ops/generate_sft.sh`, the GRPO loop, the benchmarks and the evaluation get the chosen flags. `agent_format/harness.py` is domain-neutral except for `EXAMPLES`.
-- Training on episodes with notes needs `wire_view()` in the conversion of the SFT data, otherwise the model is trained on inputs without them.
+- `ops/generate_sft.sh` reads `chosen.json` of the prompt round (`SETUP`). The GRPO loop, the benchmarks and the evaluation still have to get the same flags. `agent_format/harness.py` is domain-neutral except for `EXAMPLES`.
+- The conversion of the SFT data uses `wire_view()` and `training_views()` (docs/training-data.md §4). The GRPO loop has to add the same notes, and with `final_check` its loss has to respect that the template drops earlier reasoning.
 - `--harness verifier` can be reused for a possible later comparison "base model with an external verifier" against the trained model (idea of Marius, 23 Dec 2026, not decided).
 - Idea of Marius, 23 Dec 2026, not decided: repeat the harness checks with the fine-tuned 4B, to see whether an aid helps it that did not help the base model. All conditions must then get the same aids again (hard rule 2).
 

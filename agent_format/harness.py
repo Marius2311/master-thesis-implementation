@@ -46,6 +46,9 @@ NOTE = "harness_note"
 ONLY = "harness_only"
 AIDS = ("reminder", "plan_status", "format_fix", "final_check", "examples", "drop_thinking", "verifier", "vote", "react")
 VOTES = 5
+# Aids that hold when an episode is continued from any turn, because the messages alone carry their state. Only these can be
+# used while training data are generated (sdg_pipeline/db_bahn/generation.py) and turned into it (training_views).
+RESUMABLE = ("reminder", "plan_status", "final_check", "examples", *VARIANTS)
 
 REMINDER_FIRST = ("Reminder of the format: start with one <plan> for the whole task and send your first tool call in the "
                   "same message.")
@@ -124,6 +127,17 @@ def wire_view(messages: list[dict], aids: tuple[str, ...] = ()) -> list[dict]:
             m = {**m, "content": strip_think(m.get("content"))}
         out.append(m)
     return out
+
+
+def training_views(messages: list[dict]) -> list[list[dict]]:
+    """An episode as the sequences to train on. A chat template like Qwen3's drops the reasoning before the last user
+    message, so once the harness has sent one (final_check, "Please continue."), the model sees its earlier turns without
+    their reasoning. Every stretch up to the next user message is therefore a sequence of its own, as the model saw it when it
+    wrote that stretch; the loss counts only behind the last user message (training_pipeline/collator_multiturn.py). So every
+    turn is trained exactly once and with its reasoning. Without a second user message: the episode itself."""
+    first = next((i for i, m in enumerate(messages) if m.get("role") == "user"), len(messages))
+    cuts = [i for i, m in enumerate(messages) if m.get("role") == "user" and i > first]
+    return [messages[:end] for end in (*cuts, len(messages))]
 
 
 def scored(messages: list[dict]) -> list[dict]:

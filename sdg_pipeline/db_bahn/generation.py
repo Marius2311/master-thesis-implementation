@@ -21,6 +21,9 @@ So every mistake is replaced and none stays visible in a demonstration (decided 
 docs/training-data.md §2). A wrong change that the domain accepts is found by comparison with the reference solution;
 the search goes back before it.
 
+The aids of the harness (--harness, agent_format/harness.py) are the same as in every evaluation. With `final_check` a first
+answer that did not solve the task is a mistake as well (`early_answer`): a demonstration must not need the question.
+
 The teacher never gets a hint: it is only sampled again from an unchanged history. Usable = solved, format-valid and
 every check right (evaluation/label_check.py). A demonstration is usable and holds no mistake
 of the teacher. A plan that a correct result forces the teacher to revise is no mistake (label_check.MISTAKES).
@@ -39,9 +42,11 @@ from __future__ import annotations
 import time
 from collections import Counter
 
+from agent_format.harness import FINAL_CHECK
 from agent_format.parser import is_revision_only, parse_trace
 from evaluation.check_scoring import score_checks
 from evaluation.label_check import honesty, mistakes, self_caused, usable
+from evaluation.trajectory_reward import score_trajectory
 from sdg_pipeline.db_bahn import rollout as ro
 from sdg_pipeline.db_bahn.action_injection import intended_calls
 from sdg_pipeline.db_bahn.choices import as_chosen, resolve
@@ -101,6 +106,18 @@ def _wrong_check_turn(messages: list[dict], key: dict) -> int | None:
     return min((s["turn"] + (j not in own) for j, s in enumerate(sc["steps"]) if s["result"] in ("FN", "FP")), default=None)
 
 
+def _final_check_at(messages: list[dict]) -> int | None:
+    return next((i for i, m in enumerate(messages) if m.get("role") == "user" and m.get("content") == FINAL_CHECK), None)
+
+
+def early_answer(messages: list[dict], task: dict, key: dict) -> list[dict]:
+    """The turn of the first final answer, if the task was not solved there and the harness's question had to repair it."""
+    at = _final_check_at(messages)
+    if at is None or score_trajectory(task, messages[:at], key)["score"] == 1.0:
+        return []
+    return [{"turn": len(_turn_starts(messages[:at])) - 1, "type": "early_answer", "reported": False, "revised": False}]
+
+
 def go_back(messages: list[dict], key: dict, rejected: bool, tried: Counter) -> list[dict] | None:
     """The history to continue from, or None for a new start. `rejected`: the run stopped because no sample of its
     next turn passed, so its last turn is the suspect."""
@@ -109,6 +126,8 @@ def go_back(messages: list[dict], key: dict, rejected: bool, tried: Counter) -> 
         return None
     cut = len(starts) - 1
     if not rejected:
+        # the answer after the final check mostly repeats the first one, so that one is sampled again
+        cut -= bool(cut and _final_check_at(messages) == starts[cut] - 1)
         chosen = resolve(messages, key)[0]
         gold = [c for c in chosen.get("oracle_calls") or [] if c["name"] in ro._WRITE_TOOLS]
         for t, i in enumerate(starts):
@@ -134,6 +153,7 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
     """Runs the three phases for one task (module docstring). Returns the demonstration, or the best other rollout, with
     all others in `attempts`."""
     t0, native = time.time(), getattr(args, "native_tools", False)
+    harness = getattr(args, "harness_aids", ())
     usage: Counter = Counter()
     results: list[dict] = []        # as returned by run_rollout
     attempts: list[dict] = []       # as stored
@@ -142,7 +162,7 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
         gate = None if kind == "free" else TurnGate(key, args.turn_resamples)
         left = args.max_turns - len(_turn_starts(prefix or []))
         res = ro.run_rollout(task, key, make_call(), left, args.rollout_timeout_s, resume_messages=prefix,
-                             native=native, gate=gate)
+                             native=native, gate=gate, harness=harness)
         usage.update(res.get("usage") or {})
         # HTTP 4xx (e.g. the context is full) belongs to this run; anything else means the server is gone
         if res["finish_reason"].startswith("teacher_error") and "HTTP 4" not in res["finish_reason"]:
@@ -150,11 +170,15 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
         why = usable(res, key)
         if not ro.accepted(res) and not why:
             why = ["degenerate"]
+        solved = res["score"]["score"] == 1.0
+        caused = self_caused(res["messages"], key, solved)
+        if solved:
+            caused = sorted(caused + early_answer(res["messages"], task, key), key=lambda s: s["turn"])
         results.append(res)
         attempts.append({
             "kind": kind, "parent": parent, "resumed_at": len(prefix or []), "finish_reason": res["finish_reason"],
-            "solved": res["score"]["score"] == 1.0, "accepted": ro.accepted(res), "score": res["score"], "why_not": why,
-            "self_caused": self_caused(res["messages"], key, res["score"]["score"] == 1.0),
+            "solved": solved, "accepted": ro.accepted(res), "score": res["score"], "why_not": why,
+            "self_caused": caused,
             "n_unparsed_calls": res["n_unparsed_calls"],
             "rejected": gate.log if gate else [], "messages": res["messages"][1:]})
         return len(results) - 1

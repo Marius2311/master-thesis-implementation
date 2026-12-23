@@ -63,7 +63,7 @@ from sdg_pipeline.db_bahn.action_injection import MARK, ActionInjector, intended
 from sdg_pipeline.db_bahn.choices import resolve
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
-from agent_format.harness import (AIDS, FINAL_CHECK, NOTE, ONLY, REMINDER_FIRST, VOTES, action_key, format_fault,
+from agent_format.harness import (AIDS, FINAL_CHECK, NOTE, ONLY, REMINDER_FIRST, RESUMABLE, VOTES, action_key, format_fault,
                                   notes_after_results, parse_aids, read_verdict, scored, verifier_requests, vote, wire_view,
                                   with_prompt_aids)
 from agent_format.parser import is_plan_only, is_revision_only, turn_results
@@ -607,6 +607,10 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
     def call(messages, tools):
         if broken:
             return (f"Max Muster (MA-99999) is recorded as responsible. {' '.join(comm)}", [], "stop")
+        facts = " ".join(str(c) for c in comm) or "Task done."
+        answer = f"Result: {facts} (details in the tool outputs for {train_number}.)"
+        if messages and messages[-1].get("content") == FINAL_CHECK:
+            return answer, [], "stop"
         i = state["i"]
         if i == 0:
             head = "<plan>\n" + "\n".join(_oracle_step(n + 1, *c) for n, c in enumerate(plan_from(0))) + "\n</plan>\n"
@@ -627,8 +631,7 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
         if i < len(path):
             state["i"] += 1
             return head + tool_block(*path[i]), [], "stop"
-        facts = " ".join(str(c) for c in comm) or "Task done."
-        return head + f"Result: {facts} (details in the tool outputs for {train_number}.)", [], "stop"
+        return head + answer, [], "stop"
 
     return call
 
@@ -667,8 +670,8 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
         if "reminder" in harness:
             messages[1][NOTE] = REMINDER_FIRST
     else:
-        if harness:
-            raise ValueError("harness aids are not supported for a resumed rollout")
+        if stateful := set(harness) - set(RESUMABLE):
+            raise ValueError(f"a resumed rollout does not know the state of {', '.join(sorted(stateful))}")
         messages = [dict(m) for m in resume_messages]  # continue from the verified prefix
         # reconstruct env state: replay the prefix's tool calls (order-faithful)
         for i, m in enumerate(messages):
@@ -703,7 +706,9 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     tail_total = n_unparsed = 0
     continued: set[str] = set()     # "plan", "revision": each kind of message is continued once
     fixed: set[str] = set()         # format_fix: "plan", "check", each returned once
-    aid_log: dict = {"fixes": 0, "final_check": False, "votes": [], "verdicts": []}
+    # a prefix that holds the final check has used it up
+    aid_log: dict = {"fixes": 0, "final_check": any(m["role"] == "user" and m["content"] == FINAL_CHECK for m in messages),
+                     "votes": [], "verdicts": []}
     for n_turn in range(max_turns):
         if time.time() - t0 > rollout_timeout_s:
             finish = "timeout"
@@ -1131,8 +1136,12 @@ def main():
         args.harness_aids = parse_aids(args.harness)
     except ValueError as e:
         ap.error(f"--harness: {e}")
-    if args.harness_aids and (args.generation or args.branch_on_fail or args.max_regen or args.backend != "openai"):
-        ap.error("--harness needs --max-regen 0 and --backend openai, without --generation and --branch-on-fail")
+    if args.harness_aids and (args.branch_on_fail or args.max_regen or args.backend != "openai"):
+        ap.error("--harness needs --max-regen 0 and --backend openai, without --branch-on-fail")
+    if args.generation and (stateful := set(args.harness_aids) - set(RESUMABLE)):
+        ap.error(f"--generation continues episodes from the middle and does not support {', '.join(sorted(stateful))}")
+    if args.generation and args.seed is not None:
+        ap.error("--generation samples a state again to get another answer; with --seed it would get the same one")
     extra_kwargs = None
     if args.chat_template_kwargs:
         try:

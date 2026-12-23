@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from agent_format.harness import FINAL_CHECK, NOTE
 from data_pipeline.build_sft_variants import build, select, to_messages
 
 SYS = {"role": "system", "content": "SYS"}
@@ -83,6 +84,53 @@ def test_validation_share_keeps_pairs_together_and_is_deterministic():
     assert val["full"] == val["outcome_only"] and 10 < len(val["full"]) < 80
     assert all(val["full"].count(p) == 2 for p in val["full"])
     assert build(recs[::-1], keys, [], 0.1)[0] == out
+
+
+def test_notes_and_the_final_check_reach_the_data_as_the_model_saw_them():
+    a = _attempt()
+    a["messages"][2][NOTE] = "STATUS"
+    a["messages"] += [{"role": "user", "content": FINAL_CHECK}, {"role": "assistant", "content": "AGAIN"}]
+    out, man = build([{**_record("s", a), "harness": ["plan_status", "final_check"]}], KEYS, [], 0.0)
+    first, second = out["full"]["train"]
+    # two stretches: the template drops the reasoning before the last user message, so each is trained where it was written
+    assert first["messages"][-1]["content"] == "DONE" and second["messages"][-1]["content"] == "AGAIN"
+    assert second["messages"][:len(first["messages"])] == first["messages"]
+    assert [r["_meta"]["part"] for r in (first, second)] == [1, 2] and first["_meta"]["parts"] == 2
+    assert first["messages"][3]["content"] == "{}\n\n[Note of the system, not part of the text above]\nSTATUS"
+    assert first["messages"][4]["content"] == "{}" and not any(NOTE in m for m in second["messages"])
+    assert man["variants"]["full"]["traces"] == 1 and man["variants"]["full"]["rows"] == 2
+    assert man["harness"] == ["final_check", "plan_status"]
+    with pytest.raises(SystemExit, match="different harness"):
+        build([{**_record("a", a), "harness": ["plan_status"]}, _record("b", _attempt())], KEYS, [], 0.0)
+    with pytest.raises(SystemExit, match="drop_thinking"):
+        build([{**_record("s", a), "harness": ["drop_thinking"]}], KEYS, [], 0.0)
+
+
+def test_the_setup_of_the_prompt_round_becomes_flags():
+    from evaluation.harness_selection import rollout_flags
+    from ops.lib.setup_flags import setup_flags
+    for changes in ([], ["prompt_A", "plan_status", "final_check"]):
+        setup = {"sampling": "t0.6", "changes": changes, "rollout_flags": rollout_flags("t0.6", changes)}
+        flags = setup_flags(setup)
+        assert flags[:2] == ["--temperature", "0.6"] and ("--harness" in flags) == bool(changes)
+    with pytest.raises(ValueError, match="this version of the code"):
+        setup_flags({**setup, "sampling": "t1.0"})
+    with pytest.raises(ValueError, match="format_fix"):
+        setup_flags({**setup, "changes": ["format_fix"]})
+
+
+def test_a_setup_that_may_harm_the_teacher_needs_a_decision(tmp_path, monkeypatch):
+    from ops.lib.setup_flags import check_large_model
+    monkeypatch.delenv("SETUP_DECIDED", raising=False)
+    result = tmp_path / "result.json"
+    for large in (None, {"passed": True, "why": ""}):
+        result.write_text(json.dumps({"large_model": large}))
+        check_large_model(tmp_path / "chosen.json")
+    result.write_text(json.dumps({"large_model": {"passed": False, "why": "-8 points"}}))
+    with pytest.raises(ValueError, match="Marius decides"):
+        check_large_model(tmp_path / "chosen.json")
+    monkeypatch.setenv("SETUP_DECIDED", "1")
+    check_large_model(tmp_path / "chosen.json")
 
 
 def test_input_without_attempts_is_refused():

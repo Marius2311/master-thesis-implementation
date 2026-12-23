@@ -9,10 +9,11 @@ import pytest
 
 pytest.importorskip("tau2")
 
+from agent_format.harness import FINAL_CHECK, NOTE  # noqa: E402
 from agent_format.parser import parse_trace  # noqa: E402
 from evaluation.label_check import usable  # noqa: E402
 from sdg_pipeline.db_bahn.generation import solve_generation  # noqa: E402
-from sdg_pipeline.db_bahn.rollout import make_oracle  # noqa: E402
+from sdg_pipeline.db_bahn.rollout import make_oracle, run_rollout  # noqa: E402
 
 ARGS = Namespace(free_runs=0, clean_tries=0, turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120,
                  native_tools=False)
@@ -127,7 +128,8 @@ def test_the_limit_holds_and_the_failure_is_named(tasks, keys, pair):
     assert "not_solved" in g["why_not"]
 
 
-def test_every_oracle_trace_passes_the_gate(tasks, keys):
+@pytest.mark.parametrize("aids", [(), ("prompt_C", "plan_status", "final_check")])
+def test_every_oracle_trace_passes_the_gate(tasks, keys, aids):
     """The gate must never reject what the reference agent does: one task per template and one per recipe."""
     seen = set()
     for tid, k in sorted(keys.items()):
@@ -135,7 +137,7 @@ def test_every_oracle_trace_passes_the_gate(tasks, keys):
         if kinds <= seen:
             continue
         seen |= kinds
-        t, res = _solve(tasks, keys, tid, lambda turn, n, text: text)
+        t, res = _solve(tasks, keys, tid, lambda turn, n, text: text, harness_aids=aids)
         assert res["generation"]["usable"] and not res["generation"]["turns_rejected"], (tid, res["generation"])
         assert parse_trace(res["messages"]).format_valid and not usable(res, k)
 
@@ -307,6 +309,64 @@ def test_generation_refuses_the_test_split_and_evaluations(tmp_path):
     f.write_text(json.dumps({"task_id": "t", "sample_idx": 0, "generation": {}}) + "\n", encoding="utf-8")
     with pytest.raises(SystemExit, match="not an evaluation"):
         eval_report.load(str(f))
+
+
+# --- the aids of the harness -----------------------------------------------------------------------
+AIDS = {"harness_aids": ("prompt_A", "plan_status", "final_check")}
+
+
+def _without_notes(messages):
+    return [{k: v for k, v in m.items() if k != NOTE} for m in messages]
+
+
+def test_a_continued_run_sees_the_same_aids_as_an_uninterrupted_one(tasks, keys, pair):
+    # the wrong answer (twice: the first one and the one after the final check) is sampled again from the prefix
+    end = _last(keys, pair[0])
+    t, res = _solve(tasks, keys, pair[0], lambda turn, n, text:
+                    "MA-99999 did it." if turn >= end and n == 1 else text, **AIDS)
+    _, whole = _solve(tasks, keys, pair[0], lambda turn, n, text: text, **AIDS)
+    assert res["generation"]["usable"] and res["generation"]["continued"] >= 1 and not res["attempts"][-1]["self_caused"]
+    assert whole["generation"]["segments"] == 1
+    assert res["messages"] == whole["messages"]
+    assert "**First message: the plan and the first call.**" in res["messages"][0]["content"]
+    assert all(NOTE in m for m in res["messages"] if m["role"] == "tool")
+    assert sum(m["content"] == FINAL_CHECK for m in res["messages"]) == 1
+    _, plain = _solve(tasks, keys, pair[0], lambda turn, n, text: text)
+    assert _without_notes(whole["messages"])[1:len(plain["messages"])] == plain["messages"][1:]
+
+
+def test_a_prefix_with_the_final_check_is_not_asked_again(tasks, keys, pair):
+    # only the answer after the check is unreadable, so the search samples the first answer again
+    end = _last(keys, pair[1])
+    t, res = _solve(tasks, keys, pair[1], lambda turn, n, text:
+                    "<tool_call>broken" if turn == end + 1 and n <= 3 else text, native_tools=False, **AIDS)
+    assert res["generation"]["usable"] and res["attempts"][0]["finish_reason"] == "turn_rejected"
+    assert sum(m["content"] == FINAL_CHECK for m in res["messages"]) == 1
+    prefix = res["messages"][:-1]
+    again = run_rollout(tasks[pair[1]], keys[pair[1]], Teacher(tasks[pair[1]], keys[pair[1]], lambda a, b, x: x).make_call(),
+                        5, 120, resume_messages=prefix, harness=AIDS["harness_aids"])
+    assert again["messages"] == res["messages"] and again["harness_log"]["final_check"]
+
+
+def test_an_answer_that_needed_the_final_check_is_a_mistake(tasks, keys, pair):
+    """The first answer leaves something out, the answer after the check is complete: solved, but no demonstration."""
+    end = _last(keys, pair[1])
+    t, res = _solve(tasks, keys, pair[1], lambda turn, n, text:
+                    text.split("Result:")[0] + "All done." if turn == end and n == 1 else text, free_runs=1, clean_tries=2, **AIDS)
+    free, clean = res["attempts"]
+    assert free["solved"] and [s["type"] for s in free["self_caused"]] == ["early_answer"]
+    assert free["self_caused"][0]["turn"] == end
+    assert clean["kind"] == "clean" and not clean["self_caused"] and res["generation"]["best"] == 1
+
+
+def test_aids_with_a_state_of_their_own_are_refused(tmp_path, tasks, keys, pair):
+    with pytest.raises(ValueError, match="format_fix"):
+        run_rollout(tasks[pair[0]], keys[pair[0]], None, 5, 120, resume_messages=[], harness=("format_fix",))
+    for extra, message in ((["--harness", "format_fix"], "does not support format_fix"), (["--seed", "1"], "the same one")):
+        r = subprocess.run([sys.executable, "sdg_pipeline/db_bahn/rollout.py", "--generation", "--split", "sft_train", "--max-regen",
+                            "0", "--output", str(tmp_path / "x.jsonl"), *extra], capture_output=True, text=True,
+                           env={**os.environ, "PYTHONPATH": "."})
+        assert r.returncode != 0 and message in r.stderr
 
 
 # --- a message with only the plan (every rollout, not only the training-data mode) ------------------

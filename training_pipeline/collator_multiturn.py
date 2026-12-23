@@ -200,6 +200,25 @@ def _selftest_masked_calls(tok):
     assert trained.count("Quoting") == 2, "the reasoning of both turns must be trained"
 
 
+def _selftest_final_check(tok):
+    """An episode in which the harness asks once more (agent_format/harness.py): every turn is trained exactly once, with
+    its reasoning, behind exactly the text the model has at inference."""
+    from agent_format.harness import training_views
+    msgs = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "TICKET"},
+            {"role": "assistant", "content": "<think>\nTHINK A\n</think>\n\nANSWER A"},
+            {"role": "user", "content": "Is everything done?"},
+            {"role": "assistant", "content": "<think>\nTHINK B\n</think>\n\nANSWER B"}]
+    views, trained = training_views(msgs), []
+    assert views == [msgs[:3], msgs]
+    for view in views:
+        ids, labels = build_masked_labels(tok, view)
+        trained.append(tok.decode([i for i, l in zip(ids, labels) if l != -100]))
+        prompt = tok.apply_chat_template(view[:-1], tokenize=False, add_generation_prompt=True)
+        assert tok.decode(ids).startswith(prompt), "the context must be the one of the inference"
+    assert "THINK A" in trained[0] and "ANSWER A" in trained[0]
+    assert "THINK B" in trained[1] and "ANSWER B" in trained[1] and "ANSWER A" not in trained[1]
+
+
 def _selftest():
     """Run in the training container: asserts the mask covers assistant+tool_call, excludes user+tool obs."""
     from transformers import AutoTokenizer
@@ -250,6 +269,7 @@ def _selftest():
         "without the flag the think-less context turn WOULD be trained (that is the bug we fix)"
 
     _selftest_masked_calls(tok)
+    _selftest_final_check(tok)
 
     print(f"collator self-test OK — trained {frac:.0%} of tokens (assistant+tool_call only); "
           f"user/tool-obs/system masked; db_bahn unaffected by final_turns_only; "
