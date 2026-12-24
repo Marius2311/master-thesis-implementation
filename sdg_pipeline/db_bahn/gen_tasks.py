@@ -46,6 +46,9 @@ from sdg_pipeline.db_bahn.seed_worldstate import rng
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR, DB_PATH
 
 SPLITS = ("test", "dev", "rl_train", "sft_train")
+# clean tickets that take the place of the manipulated ones for the comparison model "ordinary fine-tuning", which must
+# see no deviation but as many tickets as the full method (docs/training-data.md §6). Drawn from what the splits left over.
+EXTRA = {"rl_extra_clean": "rl_train", "sft_extra_clean": "sft_train"}
 MISSED = "HARD-FAIL: the pool misses its targets, nothing was written:\n  "
 CONFIG = Path(__file__).resolve().parents[2] / "config" / "task_pool.yaml"
 
@@ -303,6 +306,47 @@ def split_groups(groups: list[Group], sizes: dict, seed: int) -> dict[str, list[
     return out
 
 
+def extra_clean(groups: list[Group], used: set[str], need: dict[str, Counter], seed: int) -> dict[str, list[tuple[dict, dict]]]:
+    """For every extra split as many clean tasks per template as its split has manipulated ones (`need`). A template that is
+    used up is replaced by others of the same class (goal-only or detailed), the least used first."""
+    left: dict[str, list[Group]] = defaultdict(list)
+    for x in groups:
+        if x.gid not in used and x.usable:
+            left[x.template].append(x)
+    for name, xs in left.items():
+        rng(seed, "extra", name).shuffle(xs)
+        xs[:] = spread(xs, seed)
+    out = {}
+    for s, want in need.items():
+        made: list[tuple[dict, dict]] = []
+        got: Counter = Counter()
+
+        def take(name: str, room: int) -> int:
+            """The next ticket, with its matched version if there is room for both."""
+            i = next((i for i, x in enumerate(left[name]) if room > 1 or x.mate is None), None)
+            if i is None:
+                return 0
+            x = left[name].pop(i)
+            made.append(x.twin or (x.task, x.key))
+            if x.mate:
+                made.append((x.mate.task, x.mate.key))
+            n = 1 + bool(x.mate)
+            got[name] += n
+            return n
+        missing: Counter = Counter()
+        for name, n in sorted(want.items()):
+            while got[name] < n and take(name, n - got[name]):
+                pass
+            missing[goal_only(name)] += n - got[name]
+        for cls, n in sorted(missing.items()):
+            while n:
+                opts = [t for t in want if goal_only(t) == cls and any(n > 1 or x.mate is None for x in left[t])]
+                assert opts, f"HARD-FAIL: {s}: {n} clean tasks missing"
+                n -= take(min(opts, key=lambda t: (got[t] / want[t], rng(seed, "extra tie", s, t, got[t]).random())), n)
+        out[s] = made
+    return out
+
+
 def pair_split(split: str, groups: list[Group], world: dv.World, share: float, cfg: dict,
                even_held_out: bool = False) -> dict:
     """Turns `share` of the groups of one split into twin pairs. Returns {task_id: (task, key, role, pair_id)}."""
@@ -418,6 +462,9 @@ def table(rows: list[list], head: list[str]) -> str:
 def report(keys: dict, splits: dict, stats: dict, missed: list[str], gaps: list[str]) -> str:
     """The acceptance report (pool_report.md): sizes, templates, and the count table kind x recipe x
     position x subtlety."""
+    extra = {s: len(splits[s]) for s in EXTRA if s in splits}
+    main = {i for s in SPLITS for i in splits[s]}
+    keys = {i: k for i, k in keys.items() if i in main}
     where = {i: s for s in SPLITS for i in splits[s]}
     labs = [(where[i], k, lab) for i, k in keys.items() for lab in k["deviations"]]
     out = ["# Task pool report", ""]
@@ -434,6 +481,7 @@ def report(keys: dict, splits: dict, stats: dict, missed: list[str], gaps: list[
                      f"{sum(x['delay'] > 0 for x in ws) / max(1, len(ws)):.0%}",
                      sum(sum(x['recipe'] != 'rejected_proposal' for x in k['deviations']) > 1 for k in man)])
     out += [table(rows, ["split", "tasks", "pairs", "clean unpaired", *dv.KINDS, "held-out", "at step 1", "wrong_state visible later", "two deviations"]), "",
+            *([f"Extra clean tasks, only for the model without deviation tickets and in no table below: {extra}", ""] if extra else []),
             "## Deviations: kind x recipe x position x subtlety", ""]
     cells = Counter((lab["kind"], lab["recipe"], c) for _, k, lab in labs
                     for c in ("n", lab["position"], lab["subtlety"]))
@@ -491,6 +539,16 @@ def build(seed: int, profile: str, per_template: Optional[int] = None, cfg: Opti
         # test and dev have the tightest targets and come first, so a missed one shows long before the build ends
         if prof["enforce"] and not per_template and (missed := check_targets(keys, splits, cfg, only=s)):
             sys.exit(MISSED + "\n  ".join(missed))
+    if not per_template:
+        need = {x: Counter(keys[i]["template"] for i in splits[s] if keys[i]["twin_role"] == "manipulated") for x, s in EXTRA.items()}
+        used = {x.gid for s in SPLITS for x in parts[s]}
+        for s, made in extra_clean(every, used, need, seed).items():
+            splits[s] = sorted(t["id"] for t, _ in made)
+            for task, key in made:
+                assert task["id"] not in keys, f"HARD-FAIL: {task['id']} in two splits"
+                keys[task["id"]] = finish_key(task, key, "none", None)
+                tasks.append(task)
+            print(f"  {s:40s} {len(made)} tasks", file=sys.stderr, flush=True)
     first = {}
     for tid in splits["dev"]:       # one task per template for choosing a teacher: a decision, so from dev (D4)
         first.setdefault(keys[tid]["template"], tid)
