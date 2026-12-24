@@ -75,7 +75,8 @@ base:
     # gpu_memory_utilization comes from the hardware profile (grpo.rollout_gpu_memory_utilization)
     max_num_seqs: 48
     max_num_batched_tokens: 8192
-    prompt_len: 6144               # policy + working rules + template tools section + ticket (preflight gate)
+    prompt_len: 7168               # policy + working rules + template tools section + ticket (preflight gate); the frozen
+                                   #   prompt with the longest ticket has 6,545 tokens
     response_len: 8192             # whole episode incl. tool results
     max_assistant_turns: 20        # same cap as the heldout eval
     max_user_turns: 20             # tool-result turns count as user turns in verl's loop

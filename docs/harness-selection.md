@@ -1,5 +1,7 @@
 # Selection of the harness and the test-time computation
 
+**Result (24 Dec 2026), frozen in `config/agent_setup.json`:** temperature 0.6, no aid, and the system prompt that was called `prompt_C` in the prompt round (§5).
+
 Which aids the harness gives the model, and with which sampling it answers, is decided once, on the dev tickets, with untrained models, before the training data are generated. The result then holds for the teacher, the base models, every trained variant, the RL environment and the final tests (hard rule 2). Evidence and reasons for the choice of candidates: Experimental Setup, table "Harness and test-time compute".
 
 Code: `agent_format/harness.py` (aids), `sdg_pipeline/db_bahn/rollout.py --harness AID[,AID] --seed N`, `evaluation/harness_selection.py` (rules, report), `ops/harness_selection.py` (runs), `ops/smoke/harness_selection.sh` (one command on the H100).
@@ -45,7 +47,7 @@ CPU test of the whole script with a simulated model, a server crash and a killed
 
 ## 4. Afterwards
 
-- `ops/generate_sft.sh` reads `chosen.json` of the prompt round (`SETUP`). The GRPO loop, the benchmarks and the evaluation still have to get the same flags. `agent_format/harness.py` is domain-neutral except for `EXAMPLES`.
+- `config/agent_setup.json` holds sampling, aids and the fingerprint of the system prompt. `ops/generate_sft.sh` reads it and stops if the prompt in the code is another one; `config/pipeline_config.yaml` and the validation in `config/grpo_db_bahn.yaml` have the same sampling (tested). The benchmarks (WP7) still have to use the shared prompt. `agent_format/harness.py` is domain-neutral except for `EXAMPLES`.
 - The conversion of the SFT data uses `wire_view()` and `training_views()` (docs/training-data.md §4). The GRPO loop has to add the same notes, and with `final_check` its loss has to respect that the template drops earlier reasoning.
 - `--harness verifier` can be reused for a possible later comparison "base model with an external verifier" against the trained model (idea of Marius, 23 Dec 2026, not decided).
 - Idea of Marius, 23 Dec 2026, not decided: repeat the harness checks with the fine-tuned 4B, to see whether an aid helps it that did not help the base model. All conditions must then get the same aids again (hard rule 2).
@@ -56,13 +58,15 @@ comparisons and decisions, old and new. The rules stay the same; the regraded nu
 
 ## 5. Prompt round: new system prompts, crossed with two aids
 
-No change was adopted in the main run, but the runs of the 4B showed failures that a clearer prompt may prevent, and `plan_status` (+1.5 points) and `final_check` (+2.2) looked helpful without reaching the bar. Decided by Marius, 23 Dec 2026: one round of new prompts, and both aids together with the old and the new prompt, so that the source of a gain can be told apart. Afterwards prompt, harness and sampling are frozen. `ops/smoke/prompt_round.sh`; texts in `agent_format/prompt_variants.py`; it replaces the separate follow-up planned before, which never ran.
+No change was adopted in the main run, but the runs of the 4B showed failures that a clearer prompt may prevent, and `plan_status` (+1.5 points) and `final_check` (+2.2) looked helpful without reaching the bar. Decided by Marius, 23 Dec 2026: one round of new prompts, and both aids together with the old and the new prompt, so that the source of a gain can be told apart. Afterwards prompt, harness and sampling are frozen. It replaces the separate follow-up planned before, which never ran.
 
 | Prompt | What changes |
 |---|---|
 | `prompt_A` | shorter working instructions, ordered by message; same format, same example |
 | `prompt_B` | a section after the policy that explains how trains, vehicles, people and orders belong together |
 | `prompt_C` | both |
+
+The table and the rules describe the round as it was run at commit `8a9b99f`; that commit holds the texts, the old prompt and the script.
 
 Texts and rules were fixed before the first run:
 
@@ -76,7 +80,11 @@ Texts and rules were fixed before the first run:
 
 By simulation (365 tickets, assumed spread of the tickets), a prompt with a true gain of 4 points is adopted in about 90% of cases, 5 points in 99%, and nothing is adopted without a gain in all of 4,000 repetitions. The tickets are those the prompts were written from, so a small optimism remains, and the thesis must report this as a second round.
 
-## 6. The other models, before the setup is frozen
+**Outcome.** `prompt_C` solved most in the choice and was adopted; the two aids gained less than the 3 points within it and stay out; the large model is not harmed. `react` solved reliably more than the chosen setup: planning and checking cost the untrained 4B success, so the plain loop is a baseline the trained models have to beat. `ops/round_numbers.py` prints what the report leaves out (kinds of tickets, the large model's format, checks of steps that were passed over).
+
+**Frozen:** the working instructions of `prompt_C` are now `FORMAT_BLOCK` in `agent_format/prompt.py`, the environment section stands at the end of `policy.md`. The rendered prompt is byte-identical to the one that was run (tested by its fingerprint), so data generated at `88789ef` with `--harness prompt_C` belong to the same setup. The LM judge gets `policy.md` as background and therefore also sees the new section. The prompt is longer than the RL limit was: `prompt_len` is now 7,168.
+
+## 6. The other models
 
 Prompt and harness are chosen with the 4B and checked with the 27B. `ops/smoke/model_check.sh` tries the chosen setup on SmolLM3-3B, Qwen3-1.7B and, if it is on the machine and fits, Qwen3.5-122B-A10B (4 bit): 48 dev tickets, 2 runs each. It asks whether tool calls are read, the model reasons, earlier calls, results and reasoning reach it, and the runs fit the context. It is a check of the technique: no rule depends on it, and its solved shares are no results.
 

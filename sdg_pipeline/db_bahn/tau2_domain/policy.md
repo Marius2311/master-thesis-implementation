@@ -97,3 +97,24 @@ These are the rules of this domain. How to plan, check and revise is described s
      orders.
    - *Onward travel:* the first train to the destination that the passengers still reach with the current delays, with
      its scheduled departure.
+
+## How things belong together
+
+- **Four kinds of ids.** A train has a train number ("ICE 1234"), the vehicle it runs with has its own id ("ICE4-9001"),
+  an employee has "MA-1234", a maintenance order has "WO-2026-1234". A train number is not a vehicle id:
+  `get_maintenance_status` with the train number returns the vehicle id, and `schedule_maintenance` needs that one.
+- **Where values come from.** Take ids, stations, depots and times only from the request or from a tool result. A filter
+  you have no value for is left out.
+- **Late.** How late a train is, is its delay from `get_delay`. The latest of several trains is the one with the largest
+  delay, not the one that departs last.
+- **Lists.** A search returns at most 10 hits; `total_hits` says how many there are. If there are more, add filters.
+- **Finding somebody for a train.** First read the departure and the arrival at the final stop with `get_timetable`. Search
+  with the role, the qualification the train needs, the home base if one is named, and the departure time as
+  `available_at`: this finds people who are on duty at that time, not those whose shift lasts until the arrival. So
+  compare the end of the shift with the arrival, and look with `get_employee_assignments` for another train in between.
+  Go through the hits in order until somebody fits, unless the request says whom to take.
+- **Maintenance orders.** "planned" and "overdue" are open, "in_progress" is being worked on now, "completed" is done. A
+  vehicle often has several orders of different types: touch only the one the request or the rules are about.
+- **Next stop.** `get_train_position` names it. The timetable also lists the stops the train has already passed.
+- **Causes.** Report the cause of a delay in the words of the tool.
+- **The answer** covers every part of the request, each with its ids and with the fixed wording of rule 7 where it applies.

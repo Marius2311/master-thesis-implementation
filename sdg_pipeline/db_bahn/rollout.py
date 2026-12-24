@@ -94,17 +94,16 @@ THINK_TAG_RE = re.compile(r"<(?:seed:)?think>|</(?:seed:)?think>|\[THINK\]|\[/TH
 def resolve_teacher(config: dict, api_base=None, model=None) -> dict:
     t = (config.get("teacher") or {}).get("vllm_local", {})
     traj = config.get("trajectory") or {}
-    # wave-3 defaults = the official Qwen3.6 thinking-mode recipe (model card): temp 1.0,
-    # top_p 0.95, top_k 20, min_p 0, presence_penalty 1.5 (the anti-loop knob), thinking ON.
+    # defaults = the sampling of every model and condition (config/agent_setup.json)
     return {"api_base": api_base or t.get("api_base", "http://localhost:8000/v1"),
             "model": model or t.get("model", ""),
             "api_key": t.get("api_key", "token-local"),
             "max_tokens": int(traj.get("max_tokens_per_turn", t.get("max_tokens", 2048))),
-            "temperature": float(traj.get("temperature", 1.0)),
+            "temperature": float(traj.get("temperature", 0.6)),
             "top_p": float(traj.get("top_p", 0.95)),
             "top_k": int(traj.get("top_k", 20)),
             "min_p": float(traj.get("min_p", 0.0)),
-            "presence_penalty": float(traj.get("presence_penalty", 1.5)),
+            "presence_penalty": float(traj.get("presence_penalty", 0.0)),
             "enable_thinking": bool(traj.get("enable_thinking", True)),
             "legacy_stop": bool(traj.get("legacy_stop", False))}
 

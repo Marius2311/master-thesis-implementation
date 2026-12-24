@@ -15,7 +15,6 @@ Which of them are used is decided ONCE on dev with untrained models and then hol
     verifier       a separate model call compares every result with the expectation; the agent sees its verdict
     vote           N candidates per turn, the most frequent action is taken (VOTES)
     react          the plain loop: no plan, check or revision in the prompt
-    prompt_A/B/C   not an aid but another system prompt (agent_format/prompt_variants.py), only for the prompt round
 
 No aid judges a result, except `verifier`, which is a reference run and no candidate: judging is what the model is to learn.
 
@@ -39,7 +38,6 @@ from collections import Counter
 
 from agent_format.parser import PlanVersion, Step, parse_trace
 from agent_format.prompt import FORMAT_BLOCK
-from agent_format.prompt_variants import VARIANTS, apply
 from agent_format.spec import strip_think
 
 NOTE = "harness_note"
@@ -48,7 +46,7 @@ AIDS = ("reminder", "plan_status", "format_fix", "final_check", "examples", "dro
 VOTES = 5
 # Aids that hold when an episode is continued from any turn, because the messages alone carry their state. Only these can be
 # used while training data are generated (sdg_pipeline/db_bahn/generation.py) and turned into it (training_views).
-RESUMABLE = ("reminder", "plan_status", "final_check", "examples", *VARIANTS)
+RESUMABLE = ("reminder", "plan_status", "final_check", "examples")
 
 REMINDER_FIRST = ("Reminder of the format: start with one <plan> for the whole task and send your first tool call in the "
                   "same message.")
@@ -83,13 +81,11 @@ _VERDICT_RE = re.compile(r"VERDICT[ \t]*:[ \t*]*(ok|deviation)\b[ \t*]*[:–—-
 def parse_aids(text: str | None) -> tuple[str, ...]:
     """"reminder,final_check" -> the aids in their fixed order. Unknown or contradicting names raise ValueError."""
     names = {a.strip() for a in (text or "").split(",") if a.strip()}
-    if unknown := names - set(AIDS) - set(VARIANTS):
+    if unknown := names - set(AIDS):
         raise ValueError(f"unknown harness aid: {', '.join(sorted(unknown))}; known: {', '.join(AIDS)}")
     if "react" in names and names & {"reminder", "plan_status", "format_fix", "examples", "verifier"}:
         raise ValueError("react has no plan and no checks, so it cannot be combined with an aid that needs them")
-    if len(names & set(VARIANTS)) > 1 or "react" in names and any("work" in VARIANTS.get(n, ()) for n in names):
-        raise ValueError("there is one system prompt: at most one variant, and react has working instructions of its own")
-    return tuple(a for a in (*VARIANTS, *AIDS) if a in names)
+    return tuple(a for a in AIDS if a in names)
 
 
 # --- system prompt -------------------------------------------------------------------------------------------------
@@ -104,8 +100,6 @@ text. State only facts that a tool returned."""
 
 def with_prompt_aids(system_prompt: str, aids: tuple[str, ...]) -> str:
     """The one prompt of agent_format.prompt.build_system_prompt, changed only by the aids that concern the prompt."""
-    for variant in set(aids) & set(VARIANTS):
-        system_prompt = apply(system_prompt, variant)
     if "react" in aids:
         if system_prompt.count(FORMAT_BLOCK) != 1:
             raise ValueError("the system prompt holds no format block to replace")

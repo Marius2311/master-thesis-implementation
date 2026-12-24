@@ -1,7 +1,7 @@
 """
 ops/model_check.py
 ==================
-Short check of the other models with the prompt and the harness the prompt round chose, before both are frozen
+Short check of the other models with the frozen prompt and harness (config/agent_setup.json)
 (docs/harness-selection.md, §6). Started by ops/smoke/model_check.sh. It decides nothing by itself.
 
     python ops/model_check.py --prompt-round FOLDER --work WORK --data POOL --student M --teacher M --vllm .../bin/vllm [--list]
@@ -32,9 +32,10 @@ if str(REPO) not in sys.path:
 from agent_format.chat_template import patch, read_template  # noqa: E402
 from evaluation import harness_selection as S  # noqa: E402
 from ops.harness_selection import Lab, Stop, arguments, read_records, server_error, start, version, write_atomic  # noqa: E402
-from ops.prompt_round import CELL_SEED, ready  # noqa: E402
+from ops.lib.setup_flags import FROZEN  # noqa: E402
 
 N_TICKETS, RUNS = 48, 2
+SEED, SAME_4B = 43, "4B_t0.6_prompt_C"      # seeds and name of the chosen setup in the prompt round (8a9b99f)
 CONTEXT, PER_TURN = 32768, 3072
 GPU_GB = 93.0              # what CUDA reports as usable on the H100 NVL (config/hardware/h100.yaml)
 # label, repository, size of the download in GB, flags of the server, may be missing
@@ -225,10 +226,7 @@ def main() -> int:
             print(f"nothing was started: {', '.join(missing)} missing")
         return 0 if a.list else 2
     source = Path(a.prompt_round).resolve()
-    if not ready(source):
-        print(f"the prompt round in {source} has not finished; nothing was started")
-        return 2
-    chosen = json.loads((source / "chosen.json").read_text(encoding="utf-8"))
+    chosen = json.loads(FROZEN.read_text(encoding="utf-8"))
     sampling, changes = chosen["sampling"], tuple(chosen["changes"])
     work = Path(a.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -238,8 +236,8 @@ def main() -> int:
     lab = start(a, work, f"{version(Path(a.data), a)} setup {sampling} {'+'.join(changes) or 'plain'}", CheckLab)
     if lab is None:
         return 1
-    lab.seed, results = CELL_SEED, []
-    p = source / "rows" / f"4B_{sampling}_{'+'.join(changes) or 'plain'}.json"
+    lab.seed, results = SEED, []
+    p = source / "rows" / f"{SAME_4B}.json"
     wanted = set(lab.ids)
     small = [r for r in json.loads(p.read_text(encoding="utf-8")) if r["task_id"] in wanted and r["sample"] < RUNS] if p.exists() else []
     try:
