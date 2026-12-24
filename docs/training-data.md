@@ -65,11 +65,12 @@ The tool schemas are rendered by the chat template (`tools` in each row), as at 
 ## 5. How to run
 
 ```bash
+export SETUP=/data/prompt_round/chosen.json
 WORK=/data/x bash ops/generate_sft.sh            # trial: small pool, 120 training tasks
 WORK=/data/y TRIAL=0 bash ops/generate_sft.sh    # the real run: full pool, all of sft_train
 ```
 
-The setup is `config/agent_setup.json`: sampling, aids and the fingerprint of the system prompt (another file: `SETUP=FILE`). The script stops if the prompt in the code is not the chosen one. It hands the same flags to the teacher, to the runs that measure the models and to the dry run, writes them into `version.txt`, and refuses a folder that was started with another setup. Data can be generated with the aids `reminder`, `plan_status`, `final_check` and `examples`; the others keep a state that is lost when the search continues an episode from the middle, so they are refused.
+`SETUP` is the result of the prompt round: sampling, system prompt and aids. It has no default. The script hands the same flags to the teacher, to the runs that measure the models and to the dry run, writes them into `version.txt`, and refuses a folder that was started with another setup. Data can be generated with the aids `reminder`, `plan_status`, `final_check`, `examples` and with every prompt variant; the others keep a state that is lost when the search continues an episode from the middle, so they are refused.
 
 **The teacher samples like every other model.** The search needs different answers from the same state, and temperature 0.6 is expected to give them. If the trial shows many turns that fail in all samples, the number of samples is raised first, not the temperature.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ops/smoke/model_check.sh — short check of SmolLM3-3B, Qwen3-1.7B and, if it is on the machine, Qwen3.5-122B (4 bit) with the
-# frozen prompt and harness (docs/harness-selection.md, §6). Needs the tickets of the main run in $MAIN/data.
+# prompt and the harness the prompt round chose (docs/harness-selection.md, §6). Start it when the prompt round is finished.
 #   bash ops/smoke/model_check.sh --list          # only looks for the models and prints download commands for missing ones
 #   tmux new -d -s models "bash ops/smoke/model_check.sh > /data/msc/models.log 2>&1"
 #   cat /data/msc/model_check/progress.txt

@@ -107,12 +107,14 @@ training:
 trajectory:
   max_tokens_per_turn: 3072              # wave-3: headroom for per-turn <think>; a turn that HITS
                                          # this cap counts as a failed attempt (loop) -> branch/regen
-  # the sampling of every model and condition, chosen on dev (docs/harness-selection.md; config/agent_setup.json)
-  temperature: 0.6
+  # official Qwen3.6 thinking-mode recipe (model card, 2026-07-18): temp 1.0 / top_p 0.95 /
+  # top_k 20 / min_p 0 / presence_penalty 1.5 (the anti-repetition knob). Alternative
+  # "precise" preset (temp 0.6 / presence 0.0) lost/won in smoke S3 — see synthesis log.
+  temperature: 1.0
   top_p: 0.95
   top_k: 20
   min_p: 0.0
-  presence_penalty: 0.0
+  presence_penalty: 1.5
   enable_thinking: true                  # wave-3 hard rule: ALWAYS generate with thinking;
                                          # reasoning is captured inline as <think>…</think>
   # Teacher bake-off: candidates + serving flags live in ops/teacher_bakeoff.sh (the

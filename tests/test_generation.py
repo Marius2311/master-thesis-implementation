@@ -128,7 +128,7 @@ def test_the_limit_holds_and_the_failure_is_named(tasks, keys, pair):
     assert "not_solved" in g["why_not"]
 
 
-@pytest.mark.parametrize("aids", [(), ("plan_status", "final_check")])
+@pytest.mark.parametrize("aids", [(), ("prompt_C", "plan_status", "final_check")])
 def test_every_oracle_trace_passes_the_gate(tasks, keys, aids):
     """The gate must never reject what the reference agent does: one task per template and one per recipe."""
     seen = set()
@@ -312,7 +312,7 @@ def test_generation_refuses_the_test_split_and_evaluations(tmp_path):
 
 
 # --- the aids of the harness -----------------------------------------------------------------------
-AIDS = {"harness_aids": ("plan_status", "final_check")}
+AIDS = {"harness_aids": ("prompt_A", "plan_status", "final_check")}
 
 
 def _without_notes(messages):

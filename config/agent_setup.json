@@ -1,7 +1,0 @@
-{
- "sampling": "t0.6",
- "changes": [],
- "rollout_flags": ["--temperature", "0.6", "--top-p", "0.95", "--top-k", "20", "--presence-penalty", "0.0"],
- "prompt_sha": "v1-94a1971715ed74f2",
- "source": "chosen on dev with untrained models, 24 Dec 2026 (docs/harness-selection.md): main run at 05a3648, prompt round at 8a9b99f; the system prompt was called prompt_C there"
-}

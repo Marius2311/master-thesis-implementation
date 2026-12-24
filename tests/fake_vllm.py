@@ -30,7 +30,8 @@ count, lock = [0], threading.Lock()
 
 def setting(req):
     text = json.dumps(req["messages"], ensure_ascii=False)
-    found = {"reminder": "Reminder of the format", "plan_status": "Your plan. Steps to check now", "examples": "Two worked examples"}
+    found = {"reminder": "Reminder of the format", "plan_status": "Your plan. Steps to check now", "examples": "Two worked examples",
+             "prompt_A": "**First message: the plan and the first call.**", "prompt_B": "## How things belong together"}
     on = [n for n, sign in found.items() if sign in text]
     if not req["chat_template_kwargs"]["enable_thinking"]:
         on.append("no_thinking")

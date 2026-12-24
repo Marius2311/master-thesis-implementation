@@ -2,8 +2,8 @@
 # =============================================================================
 # ops/generate_sft.sh — WP5: generates the SFT data with the teacher (docs/training-data.md)
 #
-#   SETUP=FILE         the frozen setup: sampling, aids of the harness and the fingerprint of the system prompt
-#                      (default: config/agent_setup.json, the one of every evaluation and of RL)
+#   SETUP=FILE         the frozen setup: chosen.json of ops/prompt_round.py (sampling, system prompt, aids of the harness).
+#                      Required and without a default: it must be the one of every evaluation and of RL.
 #   TRIAL=1 (default)  small pool, N_TASKS training tasks: does the output become training data for both variants, how
 #                      often does the teacher make a mistake, how long will the big run take? Debugging only.
 #   TRIAL=0            the real run: full pool (POOL_PROFILE=full), every task of sft_train.
@@ -16,9 +16,9 @@
 # must come from one version. The test split is never touched.
 #
 # Usage (from the repo root, on a GPU node, in tmux):
-#   WORK=/data/x bash ops/generate_sft.sh
-#   WORK=/data/y TRIAL=0 bash ops/generate_sft.sh
-# Inputs (env, all optional):
+#   SETUP=/data/chosen.json WORK=/data/x bash ops/generate_sft.sh
+#   SETUP=/data/chosen.json WORK=/data/y TRIAL=0 bash ops/generate_sft.sh
+# Inputs (env, all optional except SETUP):
 #   WORK          work dir for pool, logs, data and results              (default: ./sft_generation)
 #   TASKS_DIR     existing pool; without it the pool is built here (CPU; small a few minutes, full longer)
 #   TEACHER / STUDENT   model names or local folders                     (default: Qwen/Qwen3.8-27B, Qwen/Qwen3-4B)
@@ -34,8 +34,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 REPO=$(pwd)
-SETUP=${SETUP:-$REPO/config/agent_setup.json}
-[ -f "$SETUP" ] || { echo "no setup in $SETUP"; exit 1; }
+[ -f "${SETUP:-}" ] || { echo "SETUP must name the chosen.json of the prompt round (ops/prompt_round.py); got: '${SETUP:-}'"; exit 1; }
 WORK=$(mkdir -p "${WORK:-$REPO/sft_generation}" && cd "${WORK:-$REPO/sft_generation}" && pwd)
 TRIAL=${TRIAL:-1}
 TEACHER=${TEACHER:-Qwen/Qwen3.8-27B}
