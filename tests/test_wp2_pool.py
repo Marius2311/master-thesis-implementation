@@ -79,7 +79,7 @@ def test_every_labelled_task_has_exactly_one_twin(wp2, pairs):
 def test_twins_land_in_the_same_split_and_splits_are_clean(wp2, splits, pairs):
     assert "heldout_eval" not in splits
     where = {}
-    for name in SPLITS:
+    for name in (*SPLITS, *gt.EXTRA):
         for tid in splits[name]:
             assert tid not in where, f"{tid} in {where.get(tid)} and {name}"
             where[tid] = name

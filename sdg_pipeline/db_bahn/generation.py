@@ -21,6 +21,9 @@ So every mistake is replaced and none stays visible in a demonstration (decided 
 docs/training-data.md §2). A wrong change that the domain accepts is found by comparison with the reference solution;
 the search goes back before it.
 
+With --solve-only there is only phase 1 and a rollout is a demonstration as soon as it solves the task: the data of the
+comparison models without plans and checks (docs/training-data.md §6).
+
 The aids of the harness (--harness, agent_format/harness.py) are the same as in every evaluation. With `final_check` a first
 answer that did not solve the task is a mistake as well (`early_answer`): a demonstration must not need the question.
 
@@ -192,6 +195,18 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
         at = run("free")
         if attempts[at]["accepted"]:
             break
+
+    if getattr(args, "solve_only", False):
+        best = next((i for i, a in enumerate(attempts) if a["accepted"]), len(attempts) - 1)
+        ok, res = attempts[best]["accepted"], results[best]
+        if server_error(best):
+            raise ro.ServerUnavailable(res["finish_reason"])
+        if usage:
+            res["usage"] = dict(usage)
+        return {**res, "wall_s": round(time.time() - t0, 2), "n_branch_attempts": len(attempts) - 1, "attempts": attempts,
+                "recovery_mode": "failed" if not ok else "direct" if best == 0 else "generation",
+                "generation": {"free": len(attempts), "best": best, "solve_only": True, "turns_rejected": {}, "usable": ok,
+                               "why_not": [] if ok else ["not_solved"]}}
 
     # 2. the search for a usable run
     tried: Counter = Counter()
