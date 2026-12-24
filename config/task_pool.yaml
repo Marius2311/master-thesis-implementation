@@ -16,15 +16,18 @@ departed_share: 0.20       # share of the tickets of a crew template that concer
                            # Four crew templates never do, so this makes about 13 % of all crew requests and 5 % of all
                            # tickets (docs/deviations.md §6.0)
 
+# pair_share: share of the groups that are twin pairs. 1.0 in both training splits: every ticket has its twin, so exactly half of the
+# training tickets hold a deviation (decided by Marius, 24 Dec 2026; docs/deviations.md §5). Every template can carry one; the few single
+# tasks that cannot stay in as normal tickets without a twin (3 of 7,965).
 profiles:
   small:                   # while coding, for the tests and for CI: about 20 tasks per template, goal-only ones twice as many
-    groups_per_template: {test: 4, dev: 4, rl_train: 3, sft_train: 5}
-    pair_share: {test: 0.7, dev: 0.6, rl_train: 0.4, sft_train: 0.4}
+    groups_per_template: {test: 4, dev: 4, rl_train: 2, sft_train: 4}
+    pair_share: {test: 0.7, dev: 0.6, rl_train: 1.0, sft_train: 1.0}
     max_per_template: 40   # eligible tasks generated per template to choose from
     enforce: false         # targets below are only reported
   full:                    # the real data generation, run separately
-    groups: {test: 640, dev: 500, rl_train: 900, sft_train: 5900}
-    pair_share: {test: 0.84, dev: 0.87, rl_train: 0.35, sft_train: 0.35}
+    groups: {test: 640, dev: 500, rl_train: 608, sft_train: 3982}
+    pair_share: {test: 0.84, dev: 0.87, rl_train: 1.0, sft_train: 1.0}
     max_per_template: 420
     even_held_out: true    # test: a held-out kind that lags behind gets every task that can carry it
     enforce: true          # the build fails if a target is missed

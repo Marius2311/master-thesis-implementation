@@ -12,7 +12,8 @@
 #                      generated data does not.
 #
 # Continues after any interruption: start it again with the same WORK. Finished tasks are kept; a crashed server is
-# restarted up to MAX_STARTS times. A changed commit, pool or setup in the same WORK is refused, because one data set
+# restarted; after MAX_STARTS failures in a row without 50 new tasks the script gives up. It also stops when less than STOP_BELOW of
+# the last 200 tasks became a demonstration. A changed commit, pool or setup in the same WORK is refused, because one data set
 # must come from one version. The test split is never touched.
 #
 # Usage (from the repo root, on a GPU node, in tmux):
@@ -24,6 +25,7 @@
 #   TEACHER / STUDENT   model names or local folders                     (default: Qwen/Qwen3.8-27B, Qwen/Qwen3-4B)
 #   N_TASKS       training tasks of the trial, taken as whole twin pairs from every template   (default: 120)
 #   CONCURRENCY   parallel tasks and server slots                        (default: 48)
+#   STOP_BELOW    see above                                              (default: 0.5; 0 = never)
 #   RAW_CONCURRENCY   the same for the runs on dev                       (default: 24, as in the runs of 22 Dec 2026)
 #   TAU2PY / VLLM_BIN   existing executables; else venvs are built in WORK
 #   HW_PROFILE / VLLM_SPEC / CUDA_HOME / VLLM_GPU_UTIL / VLLM_MAX_MODEL_LEN / PORT   as in ops/smoke/wp1_format_validity.sh
@@ -50,7 +52,7 @@ PORT=${PORT:-8000}
 VLLM_SPEC=${VLLM_SPEC:-vllm==0.33.0}
 export HW_PROFILE=${HW_PROFILE:-generic}
 export no_proxy="localhost,127.0.0.1${no_proxy:+,$no_proxy}"; export NO_PROXY=$no_proxy
-export PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR
+export PYTHONPATH="$REPO" LOGURU_LEVEL=ERROR PYTHONUNBUFFERED=1   # unbuffered: the log shows the progress at once
 LOG="$WORK/generate.log"
 FAILED=""
 say() { echo "== $(date '+%d %b %H:%M') $*" | tee -a "$LOG"; }
@@ -106,9 +108,9 @@ say "[2/6] version, pool, teacher, setup: $STAMP"
 # the reference agent through the whole path, before the GPU spends anything
 rm -rf "$WORK/oracle.jsonl" "$WORK/oracle_sft"
 "$TAU2PY" sdg_pipeline/db_bahn/rollout.py --generation --split sft_train --order mixed --n-tasks 40 --dry-run \
-    --max-regen 0 "${SETUP_FLAGS[@]}" --output "$WORK/oracle.jsonl" >>"$LOG" 2>&1 \
+    --max-regen 0 "${SETUP_FLAGS[@]}" --output "$WORK/oracle.jsonl" >"$WORK/oracle.log" 2>&1 \
   && "$TAU2PY" data_pipeline/build_sft_variants.py --input "$WORK/oracle.jsonl" --data "$DB_BAHN_DATA" \
-    --out "$WORK/oracle_sft" >>"$LOG" 2>&1 || { say "the check with the reference agent failed (see $LOG)"; exit 1; }
+    --out "$WORK/oracle_sft" >>"$WORK/oracle.log" 2>&1 || { say "the check with the reference agent failed (see $WORK/oracle.log)"; exit 1; }
 
 # --- 3. server ------------------------------------------------------------------------------------
 VLLM_PID=""
@@ -121,6 +123,7 @@ stop_vllm() {
   VLLM_PID=""
 }
 trap stop_vllm EXIT
+trap 'exit 143' TERM HUP INT     # a stop from outside also ends the server, which has a process group of its own
 healthy() { curl -sf -m 10 "localhost:$PORT/health" >/dev/null 2>&1; }
 serve() {   # serve MODEL SLOTS LOGFILE
   healthy && { say "port $PORT is already in use — stop that server first"; return 1; }
@@ -158,19 +161,23 @@ raw() {    # raw MODEL NAME OUTPUT: one run on every dev task, nothing selected;
 # --- 4. generation, and the runs that measure the models ------------------------------------------
 GEN="$WORK/traces_sft.jsonl"
 GEN_LIMIT=(); [ -n "$N_TASKS" ] && GEN_LIMIT=(--n-tasks "$N_TASKS")
-starts=0
+starts=0 before=-50
 until [ -f "$GEN.done" ]; do
+  have=$(cat "$GEN" 2>/dev/null | wc -l)
+  [ $((have - before)) -ge 50 ] && { starts=0; before=$have; }     # a long run may lose its server now and then
   starts=$((starts + 1))
   [ "$starts" -gt "$MAX_STARTS" ] && { say "the server failed $MAX_STARTS times — start the script again to continue"; exit 1; }
   serve "$TEACHER" "$CONCURRENCY" "$WORK/vllm_teacher.log" || exit 1
-  say "[4/6] generating with the teacher ($(cat "$GEN" 2>/dev/null | wc -l) tasks done before; progress: tail -f $LOG)"
+  say "[4/6] generating with the teacher ($have tasks done before; progress: tail -f $LOG)"
   T1=$(date +%s)
-  roll "$TEACHER" "$(label "$TEACHER")" "$CONCURRENCY" "$GEN" --generation --split sft_train --order mixed "${GEN_LIMIT[@]}"
+  roll "$TEACHER" "$(label "$TEACHER")" "$CONCURRENCY" "$GEN" --generation --split sft_train --order mixed --stop-below "${STOP_BELOW:-0.5}" \
+    "${GEN_LIMIT[@]}"
   rc=$?
   echo "$T1 $(date +%s) $rc" >>"$WORK/generation_times.txt"
   case $rc in
     0) touch "$GEN.done" ;;
     3) say "the server failed; restarting it"; stop_vllm; sleep 20 ;;
+    4) say "STOPPED: $(grep -a "STOP: only" "$LOG" | tail -1 | sed 's/.*STOP: //')"; exit 4 ;;
     *) say "rollout.py stopped with exit code $rc (see $LOG)"; exit 1 ;;
   esac
 done

@@ -49,7 +49,7 @@ import re
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1108,6 +1108,10 @@ def main():
                          "outcome-only ablation)")
     ap.add_argument("--clean-tries", type=int, default=3,
                     help="--generation: branches per task that replace a mistake of the teacher")
+    ap.add_argument("--stop-below", type=float, default=0.0, metavar="SHARE",
+                    help="--generation: end the run with exit code 4 when less than this share of the last --stop-window tasks "
+                         "became a demonstration, so that a long run does not go on for nothing")
+    ap.add_argument("--stop-window", type=int, default=200)
     ap.add_argument("--branch-on-fail", action="store_true",
                     help="A1: on a failed rollout, keep the gold-path prefix and resample only the tail")
     ap.add_argument("--branch-attempts", type=int, default=2,
@@ -1310,6 +1314,7 @@ def main():
     brake = teacher_cfg is not None and teacher_cfg.get("backend") == "anthropic"
     pending_err = []
     server_errors, streak = [], [0]       # --generation: tasks left out because the server failed
+    recent, collapsed = deque(maxlen=max(1, args.stop_window)), []      # --stop-below
 
     def emit(rec, res):
         """Write one record + update the counters (caller holds the lock)."""
@@ -1420,6 +1425,12 @@ def main():
             pending_err.clear()
             streak[0] = 0
             emit(rec, res)
+            if args.stop_below and args.generation:
+                recent.append(bool((res.get("generation") or {}).get("usable")))
+                if len(recent) == args.stop_window and sum(recent) < args.stop_below * len(recent) and not stop.is_set():
+                    collapsed.append(f"only {sum(recent)} of the last {len(recent)} tasks became a demonstration")
+                    print(f"  STOP: {collapsed[0]}")
+                    stop.set()
 
     try:
         with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
@@ -1437,6 +1448,9 @@ def main():
               f"  vollstaendige Runden: {rounds} von {args.k} (alle Tasks mit sample_idx < {rounds})"
               + (f" -> eval_report.py --max-sample {rounds}" if 0 < rounds < args.k else ""))
         sys.exit(3)
+    if collapsed:
+        print(f"\nSTOPPED -> {out_path}: {collapsed[0]}. The same command continues.")
+        sys.exit(4)
     if server_errors:
         print(f"\nINCOMPLETE -> {out_path}: {stats['n']} tasks written, {len(todo) - stats['n']} open, because the server "
               f"failed ({server_errors[-1]}). The same command continues.")

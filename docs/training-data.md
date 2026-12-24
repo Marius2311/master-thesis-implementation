@@ -81,6 +81,8 @@ The same command continues after an interruption. A task that was hit by a serve
 
 `training_pipeline/check_sft_data.py` reports the token lengths. Set `--max-seq-len` of `train_traj.py` so that no trace is dropped, because a dropped trace breaks its pair.
 
+**Half of the training tickets hold a deviation** (decided by Marius, 24 Dec 2026): `docs/deviations.md` §5.
+
 The former three-leg data path (`format_traj_for_training.py`, `build_sft_mix.py`, `derive_db_caps.py`, the ToolACE and AReaL converters, `ops/build_sft_data.sh`) is no longer used: Marius decided on 22 Dec 2026 that every variant trains on the custom domain only.
 
 ## 6. Comparison models without plans and checks
@@ -89,11 +91,11 @@ Asked for by Marius on 24 Dec 2026: two further versions of the fine-tuned 4B sh
 
 | Model | File | SFT tickets (full pool) | RL tickets (full pool) |
 |---|---|---|---|
-| full method, for comparison | `full` | 5,900 clean + 2,065 with a deviation | 900 + 315 |
+| full method, for comparison | `full` | 3,982 clean + 3,979 with a deviation | 609 + 609 |
 | ReAct with deviation tickets | `react_twins` | the same | the same |
-| ordinary fine-tuning | `react_clean` | the same 5,900 clean + 2,065 other clean ones | the same 900 + 315 other clean ones |
+| ordinary fine-tuning | `react_clean` | the same 3,982 clean + 3,979 other clean ones | the same 609 + 609 other clean ones |
 
-- **Same number of tickets** (choice of Claude): the amount of data cannot explain a difference. The other clean tickets are the splits `sft_extra_clean` and `rl_extra_clean`. They are drawn after all other splits, which stay as they were. In the full pool 2,095 of the 2,380 have the template of the ticket they replace; eight templates are used up, and there the class (goal-only or detailed) is the same. "Clean" means without a deviation, as everywhere: ordinary scenario facts such as a delay may occur.
+- **Same number of tickets** (choice of Claude): the amount of data cannot explain a difference. The other clean tickets are the splits `sft_extra_clean` and `rl_extra_clean`. They are drawn after all other splits, which stay as they were. In the full pool 4,167 of the 4,588 have the template of the ticket they replace; eight templates are used up, and there the class (goal-only or detailed) is the same. "Clean" means without a deviation, as everywhere: ordinary scenario facts such as a delay may occur.
 - **Shared runs:** ticket and prompt of a clean task are the same for both models, so one ReAct run serves both.
 - **Order:** the ReAct runs follow the main generation and use the tickets it kept. A ticket the teacher does not solve without plans is dropped with its twin, so these files can be a little smaller than `full`; `manifest.json` counts it.
 - **More distinct tickets:** a pair shows one ticket twice, the replacement is a new ticket. This favours ordinary fine-tuning, so it makes the comparison harder for the method, not easier.
@@ -107,3 +109,27 @@ python data_pipeline/build_react_sft.py --main MAIN/sft --input react_main.jsonl
 ```
 
 `--solve-only` repeats a task until one run solves it and never looks at plans or checks. `ops/lib/setup_flags.py config/agent_setup.json --react` prints the flags: the frozen sampling and `--harness react`. The model then sees the same domain part of the prompt and neither the format nor the rule about the plan (tested). The launch script is still missing.
+
+## 7. Trial, checks and full run in one command
+
+```bash
+tmux new -d -s night "bash ops/night_start.sh > /data/msc/night.log 2>&1"     # H100; the same command continues after a stop or a crash
+cat /data/msc/night/status.txt                                                # what it does now, and the time left
+bash ops/night_run.sh stop                                                    # ends everything incl. the model server
+```
+
+Asked for by Marius on 24 Dec 2026: if the trial shows nothing alarming, the full generation starts without waiting for a person. The script builds both pools, runs the trial (120 tasks), checks it, freezes the full pool (write-protected, `FROZEN` holds commit and hashes) and generates. The runs without selection, the judge and the label page come last and cannot hold up the data.
+
+The limits were fixed before the trial (`LIMITS` in `evaluation/generation_checks.py`, with the numbers they rest on). They judge the data and the machine, never a condition of the thesis. **STOP** ends the run:
+
+| Check | Stops if |
+|---|---|
+| pool | a size is wrong, a ticket stands in training and in dev or test, a pair is split, a held-out deviation is outside test |
+| setup | one task ran with another prompt, rule or sampling than `config/agent_setup.json` |
+| demonstrations | one training example fails when it is graded again from its messages (solved, format, checks, no mistake) |
+| reasoning | less than half of the turns hold any |
+| yield | less than 65% of the tasks usable, less than 40% of the pairs complete, less than half solved at the first try, or less than a quarter usable for a kind of deviation with at least 8 tasks |
+| harness, server | our code failed on more than 2% of the tasks, or the server refused a request in more than 5% |
+| time, disk | the full run would take more than 96 hours, or the disk is too small |
+
+**WARN** (only in `summary.txt`): the same values close to a limit, training examples of 16,384 tokens or more, and a pool that differs from the tested one (`config/frozen_pool.json`). During the full run `rollout.py --stop-below 0.5` ends the generation if less than half of the last 200 tasks became a demonstration.
