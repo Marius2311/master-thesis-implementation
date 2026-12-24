@@ -11,7 +11,8 @@ reads the two work folders, prints to the terminal, and decides nothing.
   2. the large model with the chosen setup against its plain run;
   3. the format errors that occur in most runs, old and new prompt;
   4. checks of a plan step that was passed over because its case is "nothing". The old prompt says in a sentence of its own that
-     such a step gets no check, the shorter one only says "no other check".
+     such a step gets no check, the shorter one only says "no other check";
+  5. how the runs ended (turn limit, context limit, cut off) and in how many a tool call could not be read.
 """
 
 from __future__ import annotations
@@ -34,15 +35,18 @@ from evaluation import harness_selection as rules  # noqa: E402
 SMALL_OLD, LARGE_OLD, LARGE_WARM = "4B_t0.6_plain", "27B_t0.6_plain", "27B_t1.0_plain"
 
 
-def format_findings(line: str) -> tuple[list[str], bool, bool]:
-    """(codes of the format errors of a run, its plan has a step that may be passed over, such a step was checked anyway)."""
-    trace = parse_trace(json.loads(line)["messages"])
+def format_findings(line: str) -> tuple[list[str], bool, bool, str, bool]:
+    """(codes of the format errors of a run, its plan has a step that may be passed over, such a step was checked anyway,
+    how the run ended, a call of it could not be read)."""
+    record = json.loads(line)
+    trace = parse_trace(record["messages"])
     checked = False
     for e in trace.format_errors:
         if e.code == "check_wrong_step" and (step := re.match(r"step (\d+)", e.detail)):
             valid = [v for v in trace.plan_versions if v.turn < e.turn]       # a check is about the plan before its message
             checked |= bool(valid and any(s.number == int(step[1]) and s.skip_unless for s in valid[-1].steps))
-    return sorted({e.code for e in trace.format_errors}), any(s.skip_unless for v in trace.plan_versions for s in v.steps), checked
+    return (sorted({e.code for e in trace.format_errors}), any(s.skip_unless for v in trace.plan_versions for s in v.steps), checked,
+            str(record.get("finish_reason"))[:70], bool(record.get("n_unparsed_calls")))
 
 
 def share(rows: list[dict]) -> str:
@@ -103,6 +107,8 @@ def main() -> int:
             print(f"\n{label}: {len(found)} runs; the plan has a step that may be passed over in {passable}, "
                   f"and such a step was checked anyway in {sum(x[2] for x in found)}")
             print("  " + ", ".join(f"{c} {100 * k / len(found):.0f}%" for c, k in Counter(c for x in found for c in x[0]).most_common(8)))
+            print(f"  a call could not be read in {sum(x[4] for x in found)} runs; ended: "
+                  + ", ".join(f"{e} {k}" for e, k in Counter(x[3] for x in found).most_common(8)))
     return 0
 
 
