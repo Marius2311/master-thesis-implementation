@@ -96,5 +96,7 @@ Prompt and harness are chosen with the 4B and checked with the 27B. `ops/smoke/m
 
 **SmolLM3-3B:** its published chat template renders only the text of an assistant message, so the model does not see its own earlier calls and reasoning, and it writes today's date into the system prompt. `agent_format/chat_template.py` adds the missing parts in the form the model writes them and sets the date of the policy. If the check confirms it, the patched template must be used for serving, SFT and RL alike.
 
+**Does the prompt carry over to another family?** `ops/smoke/second_model.sh` (asked by Marius on 24 Dec 2026) waits for the last round of §5a and for the download of SmolLM3-3B. It then makes the check above with this model and stops if its template hides something even after the patch. Then it runs all dev tickets with 3 runs each: the old prompt and, if a new one was chosen, the new one with the same seeds. It decides nothing. If the new prompt solves reliably less with SmolLM3-3B, the report says so and Marius decides. `ops/smoke/model_check.sh` still reads the choice of the prompt round (§5) and must not be started before the prompt is frozen.
+
 If no file can be sent from the machine, `ops/show_failures.py --work WORK overview` and `... part 1` (2, 3, ...) print the measures of all
 finished settings, the counted causes of failure and a sample of failed runs picked by a fixed rule. It only reads.
