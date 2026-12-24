@@ -45,6 +45,7 @@ from ops.harness_selection import K, K_TEACHER, SEED, Lab, Stop, arguments, star
 
 PAIR = ("plan_status", "final_check")
 K_CELL = 8                # simulated: a true gain of 4 points is found in about 90% of cases, 5 points in 99%
+ROUND = ("prompt_A", "prompt_B", "prompt_C")      # the others came later (ops/plan_first.py)
 CELL_SEED, CHOICE_SEED = 43, 44      # not the seeds of the main run: prompts and aids were picked for their results there
 
 
@@ -134,7 +135,7 @@ def prompt_round(lab: Lab, reference: dict, main_old: list[dict], main_large: li
     def run(changes=(), runs=k):
         return lab.run(a.student, sampling, ordered((*before, *changes)), runs)
     lab.stage, lab.seed, lab.choosing = "stage 1: the best of the new prompts", CHOICE_SEED, True
-    best, choice = choose(main_old, {v: run((v,), K) for v in VARIANTS}, a.n_boot)
+    best, choice = choose(main_old, {v: run((v,), K) for v in ROUND}, a.n_boot)
     lab.choosing = False
     lab.say(f"goes on: {best} (" + ", ".join(f"{v} {c['solved']:.1%}" for v, c in choice.items()) + ")")
 

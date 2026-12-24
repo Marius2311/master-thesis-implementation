@@ -8,6 +8,12 @@ untrained Qwen3-4B in the main run on dev. Texts and rules were final before any
     B  environment: a section after the domain policy. Explains how trains, vehicles, people and orders belong together.
     C  both
 
+The last round (§5a) adds one short rule, PLAN_FIRST, because the untrained 4B often plans in its reasoning and then calls the tool
+without a visible word:
+    D  B, the rule at its end
+    E  C, the rule at its end; one sentence of A no longer asks for a tool call before it names the visible text
+    F  E without the rule, for the rule behind the ticket: the aid `plan_first` of agent_format/harness.py
+
 At most one of them replaces the prompt, for every condition and model (CLAUDE.md hard rule 2); this file goes then.
 Until then they are switched on like an aid of the harness: rollout.py --harness prompt_A[,AID].
 B holds only facts of the tools and the policy and no word about manipulated results: noticing them is what is measured.
@@ -96,7 +102,18 @@ ENVIRONMENT_BLOCK = """## How things belong together
 - **Causes.** Report the cause of a delay in the words of the tool.
 - **The answer** covers every part of the request, each with its ids and with the fixed wording of rule 7 where it applies."""
 
-VARIANTS = {"prompt_A": ("work",), "prompt_B": ("environment",), "prompt_C": ("work", "environment")}
+PLAN_FIRST = """Your first message starts with the plan. A plan in your reasoning does not count: it has to be written out as visible
+text. When your reasoning is done, never go straight to a tool call. Write in this order:
+1. <plan>, every step of the whole task, </plan>
+2. in the same message, the real tool call of step 1."""
+
+_CALL_SENTENCE = "So as long as work is left, every message ends with a real tool call."
+WORK_BLOCK_TEXT_FIRST = WORK_BLOCK.replace(_CALL_SENTENCE, "So as long as work is left, every message has two parts: first the visible "
+                                           "text (plan, checks, revision), then a real tool call.")
+
+VARIANTS = {"prompt_A": ("work",), "prompt_B": ("environment",), "prompt_C": ("work", "environment"),
+            "prompt_D": ("environment", "start"), "prompt_E": ("work_text_first", "environment", "start"),
+            "prompt_F": ("work_text_first", "environment")}
 
 
 def _swap(prompt: str, old: str, new: str) -> str:
@@ -109,8 +126,12 @@ def apply(system_prompt: str, variant: str) -> str:
     """The prompt of agent_format.prompt.build_system_prompt with the parts of one variant."""
     if "work" in VARIANTS[variant]:
         system_prompt = _swap(system_prompt, FORMAT_BLOCK, WORK_BLOCK)
+    if "work_text_first" in VARIANTS[variant]:
+        system_prompt = _swap(system_prompt, FORMAT_BLOCK, WORK_BLOCK_TEXT_FIRST)
     if "environment" in VARIANTS[variant]:
         tools = TOOLS_BLOCK_TMPL.split("{tools_block}")[0].strip()     # what follows the policy: the tools or the rule for calls
         behind = tools if tools in system_prompt else _TOOL_RULE_NATIVE
         system_prompt = _swap(system_prompt, behind, f"{ENVIRONMENT_BLOCK}\n\n{behind}")
+    if "start" in VARIANTS[variant]:
+        system_prompt = f"{system_prompt}\n\n## Your first message\n\n{PLAN_FIRST}"
     return system_prompt

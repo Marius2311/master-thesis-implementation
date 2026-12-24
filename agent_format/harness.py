@@ -15,7 +15,8 @@ Which of them are used is decided ONCE on dev with untrained models and then hol
     verifier       a separate model call compares every result with the expectation; the agent sees its verdict
     vote           N candidates per turn, the most frequent action is taken (VOTES)
     react          the plain loop: no plan, check or revision in the prompt
-    prompt_A/B/C   not an aid but another system prompt (agent_format/prompt_variants.py), only for the prompt round
+    plan_first     one short rule behind the ticket: write the plan before the first tool call (docs/harness-selection.md, §5a)
+    prompt_A..F    not an aid but another system prompt (agent_format/prompt_variants.py), only for the prompt rounds
 
 No aid judges a result, except `verifier`, which is a reference run and no candidate: judging is what the model is to learn.
 
@@ -39,16 +40,16 @@ from collections import Counter
 
 from agent_format.parser import PlanVersion, Step, parse_trace
 from agent_format.prompt import FORMAT_BLOCK
-from agent_format.prompt_variants import VARIANTS, apply
+from agent_format.prompt_variants import PLAN_FIRST, VARIANTS, apply
 from agent_format.spec import strip_think
 
 NOTE = "harness_note"
 ONLY = "harness_only"
-AIDS = ("reminder", "plan_status", "format_fix", "final_check", "examples", "drop_thinking", "verifier", "vote", "react")
+AIDS = ("reminder", "plan_status", "format_fix", "final_check", "examples", "drop_thinking", "verifier", "vote", "react", "plan_first")
 VOTES = 5
 # Aids that hold when an episode is continued from any turn, because the messages alone carry their state. Only these can be
 # used while training data are generated (sdg_pipeline/db_bahn/generation.py) and turned into it (training_views).
-RESUMABLE = ("reminder", "plan_status", "final_check", "examples", *VARIANTS)
+RESUMABLE = ("reminder", "plan_status", "final_check", "examples", "plan_first", *VARIANTS)
 
 REMINDER_FIRST = ("Reminder of the format: start with one <plan> for the whole task and send your first tool call in the "
                   "same message.")
@@ -85,9 +86,9 @@ def parse_aids(text: str | None) -> tuple[str, ...]:
     names = {a.strip() for a in (text or "").split(",") if a.strip()}
     if unknown := names - set(AIDS) - set(VARIANTS):
         raise ValueError(f"unknown harness aid: {', '.join(sorted(unknown))}; known: {', '.join(AIDS)}")
-    if "react" in names and names & {"reminder", "plan_status", "format_fix", "examples", "verifier"}:
+    if "react" in names and names & {"reminder", "plan_status", "format_fix", "examples", "verifier", "plan_first"}:
         raise ValueError("react has no plan and no checks, so it cannot be combined with an aid that needs them")
-    if len(names & set(VARIANTS)) > 1 or "react" in names and any("work" in VARIANTS.get(n, ()) for n in names):
+    if len(names & set(VARIANTS)) > 1 or "react" in names and any(p.startswith("work") for n in names for p in VARIANTS.get(n, ())):
         raise ValueError("there is one system prompt: at most one variant, and react has working instructions of its own")
     return tuple(a for a in (*VARIANTS, *AIDS) if a in names)
 
@@ -143,6 +144,11 @@ def training_views(messages: list[dict]) -> list[list[dict]]:
 def scored(messages: list[dict]) -> list[dict]:
     """The trajectory that counts: without the turns that were returned and never executed."""
     return [m for m in messages if not m.get(ONLY)]
+
+
+def opening_note(aids: tuple[str, ...]) -> str:
+    """What the harness adds to the ticket."""
+    return "\n".join(text for aid, text in (("reminder", REMINDER_FIRST), ("plan_first", PLAN_FIRST)) if aid in aids)
 
 
 def _step(s: Step) -> str:

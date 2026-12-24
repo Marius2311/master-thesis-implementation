@@ -63,8 +63,8 @@ from sdg_pipeline.db_bahn.action_injection import MARK, ActionInjector, intended
 from sdg_pipeline.db_bahn.choices import resolve
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
-from agent_format.harness import (AIDS, FINAL_CHECK, NOTE, ONLY, REMINDER_FIRST, RESUMABLE, VOTES, action_key, format_fault,
-                                  notes_after_results, parse_aids, read_verdict, scored, verifier_requests, vote, wire_view,
+from agent_format.harness import (AIDS, FINAL_CHECK, NOTE, ONLY, RESUMABLE, VOTES, action_key, format_fault,
+                                  notes_after_results, opening_note, parse_aids, read_verdict, scored, verifier_requests, vote, wire_view,
                                   with_prompt_aids)
 from agent_format.parser import is_plan_only, is_revision_only, turn_results
 from agent_format.prompt import build_system_prompt
@@ -667,8 +667,8 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     if resume_messages is None:
         messages = [{"role": "system", "content": system_prompt(env, native, harness)},
                     {"role": "user", "content": task["ticket"]}]
-        if "reminder" in harness:
-            messages[1][NOTE] = REMINDER_FIRST
+        if note := opening_note(harness):
+            messages[1][NOTE] = note
     else:
         if stateful := set(harness) - set(RESUMABLE):
             raise ValueError(f"a resumed rollout does not know the state of {', '.join(sorted(stateful))}")

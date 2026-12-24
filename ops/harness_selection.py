@@ -102,6 +102,7 @@ class Lab:
         self.rows: dict[str, list[dict]] = {}
         self.stage = ""
         self.seed = SEED
+        self.max_turns = 20
 
     # --- log and progress ---
     def say(self, text: str) -> None:
@@ -245,7 +246,7 @@ class Lab:
                 cmd = [sys.executable, str(REPO / "sdg_pipeline/db_bahn/rollout.py"), "--config", str(REPO / "config/pipeline_config.yaml"),
                        "--model", model, "--teacher-name", self.label(model), "--native-tools", "--tool-parser", "client",
                        "--api-base", f"http://localhost:{self.a.port}/v1", "--split", "dev", "--order", "round",
-                       "--task-ids-file", str(part.with_suffix(".ids")), "--k", str(k), "--max-regen", "0", "--max-turns", "20",
+                       "--task-ids-file", str(part.with_suffix(".ids")), "--k", str(k), "--max-regen", "0", "--max-turns", str(self.max_turns),
                        "--max-tokens-per-turn", "3072", "--rollout-timeout-s", "1800", "--request-timeout-s", "1800",
                        "--concurrency", str(slots // len(parts) + (i < slots % len(parts)) or 1), "--seed", str(self.seed),
                        "--output", str(part), *rules.rollout_flags(sampling, changes)]

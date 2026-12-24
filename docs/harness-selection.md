@@ -80,13 +80,15 @@ By simulation (365 tickets, assumed spread of the tickets), a prompt with a true
 
 The prompt round chose `prompt_C`. `ops/round_numbers.py` then showed what the rules had not looked at: with `prompt_C` the untrained 4B acts without a plan in 99% of its runs (old prompt 73%), and the format validity of the 27B is reliably lower. A prompt under which the models do not plan cannot serve the thesis, whatever it solves: the untrained model could not be compared in planning, and RL without SFT would hardly ever see a plan. So `prompt_C` is not used.
 
-`prompt_B` keeps the old working instructions and only adds the section on the domain. `ops/smoke/plan_check.sh` tests it with rules fixed on 24 Dec 2026, before its plans were counted:
+`prompt_B` was the next candidate (old working instructions plus the section on the domain). Its stored runs show no plan in 85.8% of cases, more than the 5 points above the old prompt that were allowed beforehand (72.6%), so it is out as well.
 
-1. **Stored runs (CPU):** a plan is missing at most 5 points more often than with the old prompt. Otherwise the script stops before the GPU.
-2. **Large model**, 2 runs per ticket: the check of §2, and neither is the format validity reliably lower nor are missing plans reliably more frequent.
-3. **Small model**, 8 runs per ticket, seeds of the cells of §5, against the old prompt: the adoption rule of §2, and missing plans not reliably more frequent.
+**The last round (proposed by Marius on 24 Dec 2026).** In older raw runs of the 4B with the old prompt, every first message without a plan was empty: the model often plans in its reasoning and then calls the tool directly. One short rule, `PLAN_FIRST`, asks for exactly the missing part. `ops/smoke/plan_first.sh` tests it, with rules fixed before the first run:
 
-If one fails, nothing is chosen and Marius decides. The report also compares runs with and without a plan inside the same tickets, and `prompt_B` with `react` plus the same section on the domain. That comparison shows what the working instructions with plan and checks cost the untrained model. The thesis must report this correction: the choice of `prompt_B` was made after the results of the prompt round were known.
+1. **First messages, 4B:** the rule is added to `prompt_C` and to `prompt_B`, each at the end of the system prompt and behind the ticket (the chat template puts the tools behind the system prompt, so its end is far from the ticket). 2 runs per ticket, only the first message. Per base the place with more visible plans goes on, the system prompt if it is at most 5 points behind; under 50% the base is out. In the version of `prompt_C` one sentence changes: "every message ends with a real tool call" now names the visible text first.
+2. **Complete runs, 4B**, 8 per ticket, against the old prompt with the same seeds: runs without a plan at least 20 points less often, and reliably; the interval of the solved tickets above -3 points; the limits of §2; format validity not reliably lower. Of those that pass, the one that solves most tickets goes on.
+3. **27B**, 2 runs per ticket: the check of §2, format validity not reliably lower, missing plans not reliably more frequent. If it fails and the other base passed step 2, that one is checked.
+
+The first version that passes everything is the prompt. If none does, the old prompt stays, and there is no further round. A gain in solved tickets is not required, because the rule is to bring out the plan without costing success. The thesis must report that these rounds followed after the results of the prompt round were known, on the same dev tickets.
 
 ## 6. The other models, before the setup is frozen
 

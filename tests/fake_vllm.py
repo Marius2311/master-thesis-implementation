@@ -8,6 +8,7 @@ requests (the file FAKE_CRASH_FLAG remembers it).
 import json
 import os
 import random
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +24,7 @@ KEYS = json.loads((DATA / "answer_keys.json").read_text(encoding="utf-8"))
 TASKS = {t["ticket"]: t for t in sorted(json.loads((DATA / "tasks.json").read_text(encoding="utf-8")),
                                         key=lambda t: not KEYS[t["id"]].get("deviations"))}
 GAINS = json.loads(os.environ.get("FAKE_GAINS", "{}"))
+NO_PLAN = json.loads(os.environ.get("FAKE_NO_PLAN", "{}"))      # share of runs of the small model that skip the plan, per setting
 BASE = 0.95 if "27B" in MODEL else 0.3
 CRASH, FLAG = int(os.environ.get("FAKE_CRASH_AFTER", 0)), os.environ.get("FAKE_CRASH_FLAG", "")
 count, lock = [0], threading.Lock()
@@ -31,7 +33,7 @@ count, lock = [0], threading.Lock()
 def setting(req):
     text = json.dumps(req["messages"], ensure_ascii=False)
     found = {"reminder": "Reminder of the format", "plan_status": "Your plan. Steps to check now", "examples": "Two worked examples",
-             "prompt_A": "**First message: the plan and the first call.**", "prompt_B": "## How things belong together"}
+             "prompt_A": "**First message: the plan and the first call.**", "prompt_B": "## How things belong together", "start": "## Your first message", "plan_first": "[Note of the system, not part of the text above]\\nYour first message"}
     on = [n for n, sign in found.items() if sign in text]
     if not req["chat_template_kwargs"]["enable_thinking"]:
         on.append("no_thinking")
@@ -63,6 +65,9 @@ def answer(req, seed):
     text = oracle(msgs, [])[0]
     if bad:
         text = text.replace("| expect: ", "| expect: (unsure) ") if "<tool_call>" in text else "I could not do this."
+    skip = max([NO_PLAN.get(n, 0) for n in setting(req)], default=0) if "27B" not in MODEL else 0
+    if not turns and random.Random(f"{ticket}{seed}plan").random() < skip:
+        text = re.sub(r"<plan>.*?</plan>", "", text, flags=re.S)
     return think + text
 
 
