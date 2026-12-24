@@ -1,8 +1,0 @@
-{
- "sampling": "t0.6",
- "changes": ["work_c", "plan_first"],
- "rollout_flags": ["--temperature", "0.6", "--top-p", "0.95", "--top-k", "20", "--presence-penalty", "0.0", "--harness", "work_c,plan_first"],
- "prompt_sha": "v1-44aee452f76465f3",
- "ticket_note_sha": "v1-dbbefe26fe73e6c4",
- "source": "the other prompt in question, called prompt_F+plan_first in the last round at 95c941c; used if the check of the 27B passes (ops/lib/chosen_setup.py)"
-}

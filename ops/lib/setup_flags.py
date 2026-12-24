@@ -24,8 +24,8 @@ from agent_format.harness import RESUMABLE, opening_note, parse_aids, with_promp
 from agent_format.prompt import build_system_prompt, prompt_sha
 from evaluation.harness_selection import SAMPLINGS, rollout_flags
 
-# AGENT_SETUP names another file while two prompts are still in question (config/agent_setup_c.json); code that builds a prompt without
-# flags (planning test, RL pool, preflight) follows it through frozen_aids()
+# Code that builds a prompt without flags (planning test, RL pool, preflight) follows the setup through frozen_aids(); AGENT_SETUP names
+# another file, so that it cannot differ from the SETUP a script was started with
 FROZEN = Path(os.environ.get("AGENT_SETUP") or Path(__file__).resolve().parents[2] / "config/agent_setup.json")
 
 
