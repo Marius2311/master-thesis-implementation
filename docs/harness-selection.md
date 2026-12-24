@@ -76,6 +76,18 @@ Texts and rules were fixed before the first run:
 
 By simulation (365 tickets, assumed spread of the tickets), a prompt with a true gain of 4 points is adopted in about 90% of cases, 5 points in 99%, and nothing is adopted without a gain in all of 4,000 repetitions. The tickets are those the prompts were written from, so a small optimism remains, and the thesis must report this as a second round.
 
+## 5a. Correction: the rules had no limit for plans
+
+The prompt round chose `prompt_C`. `ops/round_numbers.py` then showed what the rules had not looked at: with `prompt_C` the untrained 4B acts without a plan in 99% of its runs (old prompt 73%), and the format validity of the 27B is reliably lower. A prompt under which the models do not plan cannot serve the thesis, whatever it solves: the untrained model could not be compared in planning, and RL without SFT would hardly ever see a plan. So `prompt_C` is not used.
+
+`prompt_B` keeps the old working instructions and only adds the section on the domain. `ops/smoke/plan_check.sh` tests it with rules fixed on 24 Dec 2026, before its plans were counted:
+
+1. **Stored runs (CPU):** a plan is missing at most 5 points more often than with the old prompt. Otherwise the script stops before the GPU.
+2. **Large model**, 2 runs per ticket: the check of §2, and neither is the format validity reliably lower nor are missing plans reliably more frequent.
+3. **Small model**, 8 runs per ticket, seeds of the cells of §5, against the old prompt: the adoption rule of §2, and missing plans not reliably more frequent.
+
+If one fails, nothing is chosen and Marius decides. The report also compares runs with and without a plan inside the same tickets, and `prompt_B` with `react` plus the same section on the domain. That comparison shows what the working instructions with plan and checks cost the untrained model. The thesis must report this correction: the choice of `prompt_B` was made after the results of the prompt round were known.
+
 ## 6. The other models, before the setup is frozen
 
 Prompt and harness are chosen with the 4B and checked with the 27B. `ops/smoke/model_check.sh` tries the chosen setup on SmolLM3-3B, Qwen3-1.7B and, if it is on the machine and fits, Qwen3.5-122B-A10B (4 bit): 48 dev tickets, 2 runs each. It asks whether tool calls are read, the model reasons, earlier calls, results and reasoning reach it, and the runs fit the context. It is a check of the technique: no rule depends on it, and its solved shares are no results.
