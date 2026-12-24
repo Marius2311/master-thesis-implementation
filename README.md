@@ -383,7 +383,7 @@ What `ops/grpo_run.sh default <run>` launches (`config/grpo_db_bahn.yaml`, profi
 | Step / epoch | **16 prompts × 8 rollouts**; epoch = 128 draws = 8 steps | checkpoint + validation every epoch |
 | Pool | all tasks of every template with ≥1 corridor task (1–7 of 8 successes) | `build_grpo_pool.py`; corridor tasks are the core, their 8/8 siblings hedge the measurement noise |
 | Sampling | ledger-driven weights p̂(1−p̂) with p̂ = 0.7·own rate + 0.3·template rate, low-variance resampling, aging for failed tasks; `static` switch | `CorridorDataset` (`grpo_dataset.py`) reads the ledger `grpo_reward.py` appends to |
-| Rollout | thinking on, temp 1.0 / top_p 0.95 / top_k 20; prompt 6144 + response 8192; 20 assistant + 20 user turns; up to 10 parallel calls | same verifier and tool truncation as SFT/eval |
+| Rollout | thinking on, temp 1.0 / top_p 0.95 / top_k 20; prompt 7168 + response 8192; 20 assistant + 20 user turns; up to 10 parallel calls | same verifier and tool truncation as SFT/eval |
 | Reward | binary `trajectory_reward.py` via `grpo_reward.py` (episode text → messages → replay on a fresh DB) | parser round-trip is a preflight gate |
 | Validation | full heldout, **K=8**, temp 0.6, every epoch + step 0 | exact pass^8 from the dumps (`grpo_metrics.py`) |
 | Stop / select | the run ends at the horizon; advisory stop rule (informative-group share < 20 % · 3 validations without a new heldout best); **divergence alarm** (entropy > 2 × its epoch-0 mean or response clip ratio > 5 %, two steps in a row) → checkpoints from its onset on are excluded → best exact pass^8 (`--select`), or a manual `--pick-step` after the external K=8 eval | `grpo_metrics.py`; nothing selected if step 0 is not beaten; a manual override is protected |

@@ -58,19 +58,18 @@ A consequence for the interpretation of **A1**: about half of the teacher's free
 
 This holds for both variants. A message marks an altered call with the key `mask` (`{"calls": [i]}`). The collator finds the text in the rendered conversation, checks that the token ids are the same as without a mask, and fails if it cannot place one.
 
-**Aids of the harness** (`docs/harness-selection.md`). The data contain what the model sees at inference: the chosen system prompt, and the notes the harness appends to tool results (`wire_view`; no loss on them). With `final_check` the harness sends a second user message, and the chat template drops all reasoning before the last user message. One row would therefore lose the loss of the whole episode except its last answer. So such an episode becomes two rows (`training_views`): the first ends with the first answer, the second with the confirmed one, and each turn is trained once, with its reasoning. `manifest.json` counts `traces` and `rows` apart.
+**Aids of the harness** (`docs/harness-selection.md`). The data contain what the model sees at inference: the chosen system prompt, and the notes the harness appends to the ticket and to tool results (`wire_view`; no loss on them). With `final_check` the harness sends a second user message, and the chat template drops all reasoning before the last user message. One row would therefore lose the loss of the whole episode except its last answer. So such an episode becomes two rows (`training_views`): the first ends with the first answer, the second with the confirmed one, and each turn is trained once, with its reasoning. `manifest.json` counts `traces` and `rows` apart.
 
 The tool schemas are rendered by the chat template (`tools` in each row), as at inference (`docs/agent-format.md`, canonical student rendering).
 
 ## 5. How to run
 
 ```bash
-export SETUP=/data/prompt_round/chosen.json
 WORK=/data/x bash ops/generate_sft.sh            # trial: small pool, 120 training tasks
 WORK=/data/y TRIAL=0 bash ops/generate_sft.sh    # the real run: full pool, all of sft_train
 ```
 
-`SETUP` is the result of the prompt round: sampling, system prompt and aids. It has no default. The script hands the same flags to the teacher, to the runs that measure the models and to the dry run, writes them into `version.txt`, and refuses a folder that was started with another setup. Data can be generated with the aids `reminder`, `plan_status`, `final_check`, `examples` and with every prompt variant; the others keep a state that is lost when the search continues an episode from the middle, so they are refused.
+The setup is `config/agent_setup.json`: sampling, aids and the fingerprint of the system prompt (another file: `SETUP=FILE`). The script stops if the prompt in the code is not the chosen one. It hands the same flags to the teacher, to the runs that measure the models and to the dry run, writes them into `version.txt`, and refuses a folder that was started with another setup. Data can be generated with the aids `reminder`, `plan_status`, `final_check` and `examples`; the others keep a state that is lost when the search continues an episode from the middle, so they are refused.
 
 **The teacher samples like every other model.** The search needs different answers from the same state, and temperature 0.6 is expected to give them. If the trial shows many turns that fail in all samples, the number of samples is raised first, not the temperature.
 
@@ -107,4 +106,4 @@ $R --split sft_extra_clean --output react_extra.jsonl
 python data_pipeline/build_react_sft.py --main MAIN/sft --input react_main.jsonl react_extra.jsonl --data POOL --out OUT
 ```
 
-`--solve-only` repeats a task until one run solves it and never looks at plans or checks. The launch script follows when the system prompt is frozen, because ReAct has to use the same domain part of it.
+`--solve-only` repeats a task until one run solves it and never looks at plans or checks. `ops/lib/setup_flags.py config/agent_setup.json --react` prints the flags: the frozen sampling and `--harness react`. The model then sees the same domain part of the prompt and neither the format nor the rule about the plan (tested). The launch script is still missing.

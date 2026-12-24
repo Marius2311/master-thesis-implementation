@@ -129,7 +129,7 @@ def test_the_limit_holds_and_the_failure_is_named(tasks, keys, pair):
     assert "not_solved" in g["why_not"]
 
 
-@pytest.mark.parametrize("aids", [(), ("prompt_C", "plan_status", "final_check")])
+@pytest.mark.parametrize("aids", [(), ("plan_first",), ("plan_status", "final_check")])
 def test_every_oracle_trace_passes_the_gate(tasks, keys, aids):
     """The gate must never reject what the reference agent does: one task per template and one per recipe."""
     seen = set()
@@ -313,7 +313,7 @@ def test_generation_refuses_the_test_split_and_evaluations(tmp_path):
 
 
 # --- the aids of the harness -----------------------------------------------------------------------
-AIDS = {"harness_aids": ("prompt_A", "plan_status", "final_check")}
+AIDS = {"harness_aids": ("plan_status", "final_check")}
 
 
 def _without_notes(messages):
@@ -329,7 +329,6 @@ def test_a_continued_run_sees_the_same_aids_as_an_uninterrupted_one(tasks, keys,
     assert res["generation"]["usable"] and res["generation"]["continued"] >= 1 and not res["attempts"][-1]["self_caused"]
     assert whole["generation"]["segments"] == 1
     assert res["messages"] == whole["messages"]
-    assert "**First message: the plan and the first call.**" in res["messages"][0]["content"]
     assert all(NOTE in m for m in res["messages"] if m["role"] == "tool")
     assert sum(m["content"] == FINAL_CHECK for m in res["messages"]) == 1
     _, plain = _solve(tasks, keys, pair[0], lambda turn, n, text: text)

@@ -8,6 +8,7 @@ is domain-neutral (it is reused for τ²-bench and BFCL) and its example is itse
 Plain python3.
 """
 import inspect
+import json
 import re
 
 import pytest
@@ -118,3 +119,22 @@ def test_policy_keeps_every_domain_rule_and_no_generic_behaviour_rule():
         assert domain_rule in pol, domain_rule
     for generic in ("Plan in steps", "Replan when surprised", "Be concise", "Bundle independent", "Answer in English"):
         assert generic not in pol, generic
+
+
+def test_the_frozen_prompt():
+    """Chosen on 24 Dec 2026 (docs/harness-selection.md, §5a). If this fails, the prompt is another one than the one the
+    selection chose and the training data show: that needs a new selection, not a new number here."""
+    from ops.lib.setup_flags import FROZEN
+    from sdg_pipeline.db_bahn.tau2_domain.environment import POLICY_PATH
+    policy = POLICY_PATH.read_text(encoding="utf-8")
+    assert prompt_sha(build_system_prompt(policy, None, "native")) == json.loads(FROZEN.read_text())["prompt_sha"]
+
+
+def test_environment_section_names_only_real_tools_and_gives_no_hint():
+    """Noticing a manipulated result is what is measured, so the section must not point to it."""
+    from sdg_pipeline.db_bahn.tau2_domain.environment import POLICY_PATH
+    from sdg_pipeline.db_bahn.tau2_domain.tools import MAX_HITS, BahnTools
+    section = POLICY_PATH.read_text(encoding="utf-8").split("## How things belong together")[1]
+    named = {n for n in re.findall(r"`([a-z_]+)`", section) if n not in ("total_hits", "available_at")}
+    assert named and all(hasattr(BahnTools, n) for n in named) and f"at most {MAX_HITS} hits" in section
+    assert not re.search(r"deviat|not saved|wrong (train|result)|manipulat|mismatch|<(plan|check|revise)", section, re.I)

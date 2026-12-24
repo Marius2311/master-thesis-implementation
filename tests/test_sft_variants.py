@@ -1,6 +1,7 @@
 """The SFT data of all variants from one generation run (data_pipeline/build_sft_variants.py), on hand-written records."""
 import copy
 import json
+import re
 
 import pytest
 
@@ -106,31 +107,63 @@ def test_notes_and_the_final_check_reach_the_data_as_the_model_saw_them():
         build([{**_record("s", a), "harness": ["drop_thinking"]}], KEYS, [], 0.0)
 
 
-def test_the_setup_of_the_prompt_round_becomes_flags():
+def test_the_frozen_setup_becomes_flags_and_another_prompt_or_setup_is_refused():
     from evaluation.harness_selection import rollout_flags
-    from ops.lib.setup_flags import setup_flags
-    for changes in ([], ["prompt_A", "plan_status", "final_check"]):
-        setup = {"sampling": "t0.6", "changes": changes, "rollout_flags": rollout_flags("t0.6", changes)}
-        flags = setup_flags(setup)
-        assert flags[:2] == ["--temperature", "0.6"] and ("--harness" in flags) == bool(changes)
-    with pytest.raises(ValueError, match="this version of the code"):
-        setup_flags({**setup, "sampling": "t1.0"})
-    with pytest.raises(ValueError, match="format_fix"):
-        setup_flags({**setup, "changes": ["format_fix"]})
+    from agent_format.prompt import prompt_sha
+    from ops.lib.setup_flags import FROZEN, setup_flags
+    setup = json.loads(FROZEN.read_text(encoding="utf-8"))
+    assert setup_flags(setup) == rollout_flags("t0.6", ["plan_first"])       # also checks both fingerprints
+    aids = ["plan_status", "final_check"]
+    assert setup_flags({**setup, "changes": aids, "rollout_flags": rollout_flags("t0.6", aids),
+                        "ticket_note_sha": prompt_sha("")})[-2:] == ["--harness", ",".join(aids)]
+    for change, why in (({"sampling": "t1.0"}, "this version of the code"), ({"changes": ["format_fix"]}, "format_fix"),
+                        ({"prompt_sha": "v1-0"}, "system prompt"), ({"ticket_note_sha": "v1-0"}, "behind the ticket")):
+        with pytest.raises(ValueError, match=why):
+            setup_flags({**setup, **change})
 
 
-def test_a_setup_that_may_harm_the_teacher_needs_a_decision(tmp_path, monkeypatch):
-    from ops.lib.setup_flags import check_large_model
-    monkeypatch.delenv("SETUP_DECIDED", raising=False)
-    result = tmp_path / "result.json"
-    for large in (None, {"passed": True, "why": ""}):
-        result.write_text(json.dumps({"large_model": large}))
-        check_large_model(tmp_path / "chosen.json")
-    result.write_text(json.dumps({"large_model": {"passed": False, "why": "-8 points"}}))
-    with pytest.raises(ValueError, match="Marius decides"):
-        check_large_model(tmp_path / "chosen.json")
-    monkeypatch.setenv("SETUP_DECIDED", "1")
-    check_large_model(tmp_path / "chosen.json")
+def test_react_keeps_the_sampling_and_the_domain_and_loses_everything_about_plans():
+    """The comparison models of docs/training-data.md, §6: only the plan and check format may differ from the method."""
+    from agent_format.harness import PLAN_FIRST, REACT_BLOCK, parse_aids, ticket_message
+    from agent_format.prompt import FORMAT_BLOCK
+    from ops.lib.setup_flags import FROZEN, setup_flags
+    from sdg_pipeline.db_bahn.rollout import system_prompt
+    from sdg_pipeline.db_bahn.tau2_domain import get_environment
+    setup = json.loads(FROZEN.read_text(encoding="utf-8"))
+    ours, react = setup_flags(setup), setup_flags(setup, react=True)
+    assert react[-2:] == ["--harness", "react"] and react[:-2] == ours[:-2]
+    env, (own, plain) = get_environment(solo_mode=True), (parse_aids(f[-1]) for f in (ours, react))
+    full, prompt = system_prompt(env, True, own), system_prompt(env, True, plain)
+    assert prompt == full.replace(FORMAT_BLOCK, REACT_BLOCK) and "## How things belong together" in prompt
+    assert ticket_message("ticket", plain) == {"role": "user", "content": "ticket"}
+    assert ticket_message("ticket", own)["content"].endswith(PLAN_FIRST)
+    assert not re.search(r"</?(plan|check|revise)\b|expect:|\bplan_mismatch\b", prompt)
+    with pytest.raises(ValueError, match="react"):
+        parse_aids("plan_first,react")
+
+
+def test_the_rl_pool_shows_the_ticket_as_every_rollout_does():
+    pytest.importorskip("pandas")
+    from agent_format.harness import NOTE, opening_note, wire_view
+    from ops.lib.setup_flags import frozen_aids
+    from training_pipeline.build_grpo_pool import _row
+    row = _row({"id": "a", "ticket": "Do it."}, {}, 0, "SYSTEM", [], {})
+    aids = frozen_aids()
+    assert row["prompt"][1:] == wire_view([{"role": "user", "content": "Do it.", NOTE: opening_note(aids)}], aids)
+    assert json.loads(row["extra_info"]["task"])["ticket"] == "Do it."
+
+
+def test_the_configs_sample_like_the_frozen_setup():
+    import yaml
+
+    from ops.lib.setup_flags import FROZEN
+    flags = json.loads(FROZEN.read_text(encoding="utf-8"))["rollout_flags"]
+    chosen = {k.lstrip("-").replace("-", "_"): float(v) for k, v in zip(flags[::2], flags[1::2], strict=True) if k != "--harness"}
+    config = FROZEN.parent
+    generation = yaml.safe_load((config / "pipeline_config.yaml").read_text(encoding="utf-8"))["trajectory"]
+    val = yaml.safe_load((config / "grpo_db_bahn.yaml").read_text(encoding="utf-8"))["base"]["val"]
+    assert {k: generation[k] for k in chosen} == chosen
+    assert {k: val[k] for k in ("temperature", "top_p", "top_k")} == {k: chosen[k] for k in ("temperature", "top_p", "top_k")}
 
 
 def test_input_without_attempts_is_refused():

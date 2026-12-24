@@ -10,6 +10,8 @@ is asked; a pair with two different tickets counts twice.
     python evaluation/metrics/plan_test.py --data POOL --split dev --model NAME --api-base http://localhost:8000/v1 \\
         --out plans.jsonl [--k 1] [--n-tasks 50]
 
+The rule behind the ticket (aid plan_first) is not sent here: it asks for a tool call in the same message, PLAN_ONLY for none.
+
 Resumes a file that exists. Assess it with evaluation/metrics/report.py --plan-test NAME=plans.jsonl. Runs in the tau2
 venv, because prompt and tools come from the domain.
 """

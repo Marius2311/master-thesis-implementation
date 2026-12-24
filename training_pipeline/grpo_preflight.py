@@ -312,7 +312,9 @@ def main() -> int:
     # than the evaluation uses.
     def _parity():
         from transformers import AutoTokenizer
+        from agent_format.harness import ticket_message
         from agent_format.prompt import build_system_prompt
+        from ops.lib.setup_flags import frozen_aids
         tok = AutoTokenizer.from_pretrained(str(init))
         envx = get_environment(solo_mode=True)
         schemas = [t.openai_schema for t in envx.get_tools()]
@@ -320,7 +322,8 @@ def main() -> int:
         verl_prompt = tok.apply_chat_template(list(row["prompt"]), tools=schemas, tokenize=False,
                                               add_generation_prompt=True)
         eval_sys = build_system_prompt(envx.get_policy(), None, "native")
-        eval_prompt = tok.apply_chat_template([{"role": "system", "content": eval_sys}, list(row["prompt"])[1]],
+        ticket = json.loads(row["extra_info"]["task"])["ticket"]
+        eval_prompt = tok.apply_chat_template([{"role": "system", "content": eval_sys}, ticket_message(ticket, frozen_aids())],
                                               tools=schemas, tokenize=False, add_generation_prompt=True)
         diff = list(difflib.unified_diff(eval_prompt.splitlines(), verl_prompt.splitlines(), lineterm="", n=0))
         changed = sum(1 for d in diff if d[:1] in "+-" and not d.startswith(("+++", "---")))
