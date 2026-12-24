@@ -7,8 +7,13 @@ ops/smoke/large_check.sh.
 
     python ops/large_check.py --main MAIN --round ROUND --plan-first DONE --work WORK --data POOL --student M --teacher M --vllm .../bin/vllm
 
-One run: the 27B, 2 runs per ticket, with the seed and the limits (large_rule) of the check that prompt_B+plan_first passed. Those limits are
-not changed here. On the 4B, prompt_F+plan_first broke one fixed limit (format validity); this script does not judge that again.
+The 27B runs with the seed and the limits (large_rule) of the check that prompt_B+plan_first passed. Those limits are not changed here. To
+save time (asked for by Marius) it goes in two rounds, fixed before the first run:
+  round 1    all tickets once, against the first run of every ticket in the stored runs. PASSED if all limits hold and neither format validity
+             nor plans look worse by more than CLEAR points, because half the runs may miss a real loss there.
+  round 2    otherwise the result is UNCLEAR, never failed: every ticket runs a second time, and both rounds together decide under the
+             limits alone, exactly as for prompt_B+plan_first.
+ On the 4B, prompt_F+plan_first broke one fixed limit (format validity); this script does not judge that again.
 Everything else comes from stored runs and decides nothing:
   - solved AND format-valid in the same run, without retries: the nearest thing here to a usable training example. The data generation
     also refuses other faults and may retry, so its yield is another number;
@@ -28,11 +33,12 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from evaluation import harness_selection as S  # noqa: E402
-from ops.harness_selection import K_TEACHER, SEED, Stop, arguments, start, version, write_atomic  # noqa: E402
+from ops.harness_selection import K_TEACHER, SEED, Stop, arguments, read_records, start, version, write_atomic  # noqa: E402
 from ops.plan_first import LARGE_OLD, OLD, PlanLab, Runs, large_rule, missing, more_missing, pct  # noqa: E402
 from ops.round_numbers import ratio, share  # noqa: E402
 
 B, C = ("prompt_B", "plan_first"), ("prompt_F", "plan_first")
+CLEAR = 0.05
 SHOWN = ("task_success", "usable", "missing_plan", "format_valid", "detection_injected", "false_alarms_clean")
 
 
@@ -50,9 +56,32 @@ def differences(old: list[dict], new: list[dict], n_boot: int) -> dict:
     return c
 
 
-def report(rows: dict[str, list[dict]], goal: dict[str, bool], verdict: tuple[bool, str], comparisons: list[tuple[str, dict]], stamp: str) -> str:
+def clear_pass(ok: bool, c: dict) -> bool:
+    """Round 1 is enough: the limits hold, and what half the runs could hide does not even look bad."""
+    return ok and c["format_valid"]["diff"] >= -CLEAR - 1e-9 and c["missing_plan"]["diff"] <= CLEAR + 1e-9
+
+
+class RoundLab(PlanLab):
+    """Round 1 has its own name; round 2 starts with its rollouts, so nothing runs twice."""
+    first_round = False
+
+    def name(self, model, sampling, changes):
+        return super().name(model, sampling, changes) + ("_round1" if self.first_round else "")
+
+    def rollouts(self, model, sampling, changes, k, ids, out):
+        round1 = out.with_name(f"{out.stem}_round1.jsonl")
+        if not self.first_round and round1.exists():
+            n = min(self.a.shards, len(ids))
+            for i in range(n):       # the same split as in Lab.rollouts, which continues such files
+                part, mine = out.with_name(f"{out.stem}.part{i}.jsonl"), set(ids[i::n])
+                if not part.exists():
+                    write_atomic(part, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in read_records(round1) if r["task_id"] in mine))
+        super().rollouts(model, sampling, changes, k, ids, out)
+
+
+def report(rows: dict[str, list[dict]], goal: dict[str, bool], verdict: tuple[str, str], comparisons: list[tuple[str, dict]], stamp: str) -> str:
     md = ["# The 27B with prompt_C and the plan rule (prompt_F+plan_first)", "", f"Version: {stamp}", "",
-          f"**{'PASSED' if verdict[0] else 'FAILED'}: {verdict[1]}** (same limits as for prompt_B+plan_first)", ""]
+          f"**{verdict[0]}: {verdict[1]}** (same limits as for prompt_B+plan_first)", ""]
     for title, c in comparisons:
         md += [f"- {title}", *(f"  - {m}: {S._diff(c[m])}" for m in SHOWN), f"  - tokens per run: x{c['token_ratio']:.2f}"]
     md += ["", "| Complete runs, percent | Runs | Solved | Detailed | Goal only | No plan | Format valid | Solved and format valid | Detected | False alarms |",
@@ -78,7 +107,7 @@ def main() -> int:
         print("the task pool is not the one of the plan-first round")
         return 1
     work.mkdir(parents=True, exist_ok=True)
-    lab = start(a, work, stamp, PlanLab)
+    lab = start(a, work, stamp, RoundLab)
     if lab is None:
         return 1
     try:
@@ -96,21 +125,35 @@ def main() -> int:
             add("27B old prompt", source / "main_rows" / f"{LARGE_OLD}.json", main_run / "runs" / f"{LARGE_OLD}.jsonl")
             times = json.loads(p.read_text()) if (p := done / "times.json").exists() else {}
             if t := times.get(f"27B_t0.6_{'+'.join(B)}"):
-                lab.say(f"the same run with prompt_B took {t['minutes']:.0f} minutes, including the start of the model")
-
-            lab.stage, lab.seed = "the 27B with prompt_C and the rule", SEED
-            made = lab.run(a.teacher, S.DEFAULT_SAMPLING, C, K_TEACHER)
-            lab.stop_server()
-            runs.add("27B C + rule", made, work / "runs" / f"{lab.name(a.teacher, S.DEFAULT_SAMPLING, C)}.jsonl")
-            rows = {n: with_usable(runs.rows[n]) for n in ("4B old prompt", "4B B + rule", "4B C + rule", "27B old prompt", "27B B + rule", "27B C + rule")}
-            if {r["task_id"] for r in rows["27B B + rule"]} != {r["task_id"] for r in made}:
-                raise Stop("the stored runs hold other tickets")
-            ok, why, _ = large_rule(runs.rows["27B old prompt"], runs.rows["27B C + rule"], a.n_boot)
-            comparisons = [(f"{x} against {y}, same tickets and seeds", differences(rows[y], rows[x], a.n_boot)) for x, y in (
-                ("27B C + rule", "27B old prompt"), ("27B C + rule", "27B B + rule"), ("4B C + rule", "4B B + rule"), ("4B C + rule", "4B old prompt"))]
-            text = report(rows, {t: k["goal_only"] for t, k in lab.keys.items()}, (ok, why), comparisons, stamp)
-        write_atomic(work / "report.md", text)
-        print(text, flush=True)
+                lab.say(f"with prompt_B two runs per ticket took {t['minutes']:.0f} minutes, including the start of the model; round 1 needs "
+                        f"a bit more than half: about {t['minutes'] * 0.55:.0f} minutes")
+            goal = {t: k["goal_only"] for t, k in lab.keys.items()}
+            lab.seed = SEED
+            for number in range(1, K_TEACHER + 1):
+                lab.first_round, lab.stage = number == 1, f"the 27B with prompt_C and the rule, round {number}"
+                made = lab.run(a.teacher, S.DEFAULT_SAMPLING, C, number)
+                runs.add("27B C + rule", made, work / "runs" / f"{lab.name(a.teacher, S.DEFAULT_SAMPLING, C)}.jsonl")
+                if {r["task_id"] for r in runs.rows["27B B + rule"]} != {r["task_id"] for r in made}:
+                    raise Stop("the stored runs hold other tickets")
+                ok, why, limits = large_rule(runs.rows["27B old prompt"], runs.rows["27B C + rule"], a.n_boot)
+                if number == 1 and clear_pass(ok, limits):
+                    verdict = ("PASSED", f"{why}; one run per ticket was enough")
+                elif number == 1:
+                    verdict = ("UNCLEAR", f"{why}; the second run per ticket follows by itself and decides")
+                else:
+                    verdict = ("PASSED" if ok else "FAILED", f"{why}; both runs per ticket")
+                lab.say(": ".join(verdict))
+                # the table shows every setting on the runs per ticket that are compared; the 4B keeps all of its own
+                rows = {n: with_usable(S.first_samples(runs.rows[n], number) if n.startswith("27B") else runs.rows[n])
+                        for n in ("4B old prompt", "4B B + rule", "4B C + rule", "27B old prompt", "27B B + rule", "27B C + rule")}
+                comparisons = [(f"{x} against {y}, same tickets and seeds", differences(rows[y], rows[x], a.n_boot)) for x, y in (
+                    ("27B C + rule", "27B old prompt"), ("27B C + rule", "27B B + rule"), ("4B C + rule", "4B B + rule"), ("4B C + rule", "4B old prompt"))]
+                text = report(rows, goal, verdict, comparisons, stamp)
+                write_atomic(work / "report.md", text)
+                print(text, flush=True)
+                if verdict[0] == "PASSED":
+                    break
+        lab.stop_server()
         lab.stage = "finished"
         lab.progress(f"result: {work / 'report.md'}")
         lab.say(f"ALL DONE - copy {work / 'report.md'}")
