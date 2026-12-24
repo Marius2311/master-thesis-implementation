@@ -1101,6 +1101,9 @@ def main():
     ap.add_argument("--turn-resamples", type=int, default=3, help="--generation: extra samples per turn")
     ap.add_argument("--gen-segments", type=int, default=8,
                     help="--generation: rollouts per task, counting those continued from a good prefix")
+    ap.add_argument("--solve-only", action="store_true",
+                    help="with --generation: only the free runs, until one solves the task. For demonstrations without plans and "
+                         "checks (--harness react), where nothing but the outcome may select")
     ap.add_argument("--free-runs", type=int, default=3,
                     help="--generation: rollouts without any selection, until one solves the task (the data of the "
                          "outcome-only ablation)")
@@ -1138,7 +1141,9 @@ def main():
         ap.error(f"--harness: {e}")
     if args.harness_aids and (args.branch_on_fail or args.max_regen or args.backend != "openai"):
         ap.error("--harness needs --max-regen 0 and --backend openai, without --branch-on-fail")
-    if args.generation and (stateful := set(args.harness_aids) - set(RESUMABLE)):
+    if args.solve_only and not args.generation:
+        ap.error("--solve-only is a form of --generation")
+    if args.generation and not args.solve_only and (stateful := set(args.harness_aids) - set(RESUMABLE)):
         ap.error(f"--generation continues episodes from the middle and does not support {', '.join(sorted(stateful))}")
     if args.generation and args.seed is not None:
         ap.error("--generation samples a state again to get another answer; with --seed it would get the same one")

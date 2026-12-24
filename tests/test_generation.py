@@ -1,6 +1,7 @@
 """Training-data mode of the rollouts (sdg_pipeline/db_bahn/generation.py) with scripted teachers."""
 import json
 import os
+import re
 import subprocess
 import sys
 from argparse import Namespace
@@ -367,6 +368,20 @@ def test_aids_with_a_state_of_their_own_are_refused(tmp_path, tasks, keys, pair)
                             "0", "--output", str(tmp_path / "x.jsonl"), *extra], capture_output=True, text=True,
                            env={**os.environ, "PYTHONPATH": "."})
         assert r.returncode != 0 and message in r.stderr
+
+
+def test_solve_only_stops_at_the_first_solved_run_and_ignores_the_format(tasks, keys, pair):
+    """Demonstrations without plans and checks: a wrong answer is run again, nothing but the outcome selects."""
+    def bare(turn, n, text):
+        text = re.sub(r"<(plan|check|revise)\b.*?</\1>", "", text, flags=re.S).strip()
+        return "MA-99999 did it." if n == 1 and "<tool_call>" not in text else text
+    for tid in pair:
+        _, res = _solve(tasks, keys, tid, bare, free_runs=4, solve_only=True, harness_aids=("react",))
+        assert [(a["kind"], a["accepted"]) for a in res["attempts"]] == [("free", False), ("free", True)]
+        assert res["generation"]["usable"] and res["recovery_mode"] == "generation" and res["score"]["score"] == 1.0
+        assert "<plan>" not in json.dumps(res["messages"])
+    _, res = _solve(tasks, keys, pair[0], lambda *a: "No.", free_runs=2, solve_only=True, harness_aids=("react",))
+    assert len(res["attempts"]) == 2 and res["generation"]["why_not"] == ["not_solved"]
 
 
 # --- a message with only the plan (every rollout, not only the training-data mode) ------------------

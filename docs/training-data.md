@@ -83,3 +83,28 @@ The same command continues after an interruption. A task that was hit by a serve
 `training_pipeline/check_sft_data.py` reports the token lengths. Set `--max-seq-len` of `train_traj.py` so that no trace is dropped, because a dropped trace breaks its pair.
 
 The former three-leg data path (`format_traj_for_training.py`, `build_sft_mix.py`, `derive_db_caps.py`, the ToolACE and AReaL converters, `ops/build_sft_data.sh`) is no longer used: Marius decided on 22 Dec 2026 that every variant trains on the custom domain only.
+
+## 6. Comparison models without plans and checks
+
+Asked for by Marius on 24 Dec 2026: two further versions of the fine-tuned 4B show what the method adds to fine-tuning. Both learn from plain ReAct demonstrations of the same teacher (`--harness react`: no plan and check format, no instructions for it). Only the outcome selects a demonstration, and the later RL reward is the outcome alone.
+
+| Model | File | SFT tickets (full pool) | RL tickets (full pool) |
+|---|---|---|---|
+| full method, for comparison | `full` | 5,900 clean + 2,065 with a deviation | 900 + 315 |
+| ReAct with deviation tickets | `react_twins` | the same | the same |
+| ordinary fine-tuning | `react_clean` | the same 5,900 clean + 2,065 other clean ones | the same 900 + 315 other clean ones |
+
+- **Same number of tickets** (choice of Claude): the amount of data cannot explain a difference. The other clean tickets are the splits `sft_extra_clean` and `rl_extra_clean`. They are drawn after all other splits, which stay as they were. In the full pool 2,095 of the 2,380 have the template of the ticket they replace; eight templates are used up, and there the class (goal-only or detailed) is the same. "Clean" means without a deviation, as everywhere: ordinary scenario facts such as a delay may occur.
+- **Shared runs:** ticket and prompt of a clean task are the same for both models, so one ReAct run serves both.
+- **Order:** the ReAct runs follow the main generation and use the tickets it kept. A ticket the teacher does not solve without plans is dropped with its twin, so these files can be a little smaller than `full`; `manifest.json` counts it.
+- **More distinct tickets:** a pair shows one ticket twice, the replacement is a new ticket. This favours ordinary fine-tuning, so it makes the comparison harder for the method, not easier.
+- **What can be compared:** these models write no plans and no checks. Plan quality and detection cannot be measured for them; task success with and without deviations and its consistency over repeated runs can.
+
+```bash
+R="python sdg_pipeline/db_bahn/rollout.py --generation --solve-only --free-runs 8 --harness react --max-regen 0 ..."
+$R --split sft_train --task-ids-file KEPT_IDS --output react_main.jsonl
+$R --split sft_extra_clean --output react_extra.jsonl
+python data_pipeline/build_react_sft.py --main MAIN/sft --input react_main.jsonl react_extra.jsonl --data POOL --out OUT
+```
+
+`--solve-only` repeats a task until one run solves it and never looks at plans or checks. The launch script follows when the system prompt is frozen, because ReAct has to use the same domain part of it.
