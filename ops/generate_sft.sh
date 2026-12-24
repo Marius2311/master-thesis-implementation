@@ -36,6 +36,7 @@ cd "$(dirname "$0")/.."
 REPO=$(pwd)
 SETUP=${SETUP:-$REPO/config/agent_setup.json}
 [ -f "$SETUP" ] || { echo "no setup in $SETUP"; exit 1; }
+SETUP=$(realpath "$SETUP"); export AGENT_SETUP=$SETUP     # for the planning test, which gets no flags
 WORK=$(mkdir -p "${WORK:-$REPO/sft_generation}" && cd "${WORK:-$REPO/sft_generation}" && pwd)
 TRIAL=${TRIAL:-1}
 TEACHER=${TEACHER:-Qwen/Qwen3.8-27B}

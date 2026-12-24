@@ -16,14 +16,17 @@ description of the domain, but the plain loop. The aids of the setup go, because
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
-from agent_format.harness import RESUMABLE, opening_note, parse_aids
+from agent_format.harness import RESUMABLE, opening_note, parse_aids, with_prompt_aids
 from agent_format.prompt import build_system_prompt, prompt_sha
 from evaluation.harness_selection import SAMPLINGS, rollout_flags
 
-FROZEN = Path(__file__).resolve().parents[2] / "config/agent_setup.json"
+# AGENT_SETUP names another file while two prompts are still in question (config/agent_setup_c.json); code that builds a prompt without
+# flags (planning test, RL pool, preflight) follows it through frozen_aids()
+FROZEN = Path(os.environ.get("AGENT_SETUP") or Path(__file__).resolve().parents[2] / "config/agent_setup.json")
 
 
 def frozen_aids() -> tuple[str, ...]:
@@ -40,7 +43,7 @@ def setup_flags(setup: dict, react: bool = False) -> list[str]:
     if flags != setup["rollout_flags"]:
         raise ValueError(f"the file says {setup['rollout_flags']}, this version of the code says {flags}")
     from sdg_pipeline.db_bahn.tau2_domain.environment import POLICY_PATH
-    now = prompt_sha(build_system_prompt(POLICY_PATH.read_text(encoding="utf-8"), None, "native"))
+    now = prompt_sha(with_prompt_aids(build_system_prompt(POLICY_PATH.read_text(encoding="utf-8"), None, "native"), aids))
     if now != setup["prompt_sha"]:
         raise ValueError(f"the system prompt {now} is not the chosen one, {setup['prompt_sha']}")
     if (now := prompt_sha(opening_note(aids))) != setup["ticket_note_sha"]:

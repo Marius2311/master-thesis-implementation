@@ -49,7 +49,7 @@ import pandas as pd
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from agent_format.harness import ticket_message  # noqa: E402
+from agent_format.harness import ticket_message, with_prompt_aids  # noqa: E402
 from ops.lib.setup_flags import frozen_aids  # noqa: E402
 from training_pipeline.grpo_sampling import EPS_DEFAULT, MIX_DEFAULT, PoolTask, compute_weights  # noqa: E402
 
@@ -70,7 +70,7 @@ def sha256_16(path: Path) -> str:
 def student_system_prompt(env) -> str:
     """The student's system prompt (native tool mode: the chat template renders the tools)."""
     from agent_format.prompt import build_system_prompt
-    return build_system_prompt(env.get_policy(), None, "native")
+    return with_prompt_aids(build_system_prompt(env.get_policy(), None, "native"), frozen_aids())
 
 
 def signal_by_task(traces: Path) -> dict[str, str]:

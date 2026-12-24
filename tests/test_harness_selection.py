@@ -113,7 +113,7 @@ def test_upper_limits_and_vote_cost():
 def test_flags():
     assert S.rollout_flags("t0.6", ("no_thinking", "reminder", "examples"))[-3:] == ["--no-enable-thinking", "--harness", "reminder,examples"]
     from agent_format.harness import AIDS
-    assert set(S.CANDIDATES + S.REFERENCES) - {"no_thinking"} == set(AIDS) - {"plan_first"}      # tried later (docs/harness-selection.md, §5a)
+    assert set(S.CANDIDATES + S.REFERENCES) - {"no_thinking"} == set(AIDS) - {"plan_first", "work_c"}      # tried later (docs/harness-selection.md, §5a)
 
 
 # --- the whole script ----------------------------------------------------------------------------------------------------

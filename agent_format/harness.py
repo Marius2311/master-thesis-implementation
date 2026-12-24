@@ -17,6 +17,7 @@ Which of them are used is decided ONCE on dev with untrained models and then hol
     react          the plain loop: no plan, check or revision in the prompt
     plan_first     one short rule behind the ticket: write the plan before the first tool call (docs/harness-selection.md, §5a);
                    the only one in use (config/agent_setup.json)
+    work_c         not an aid but the other working instructions still to decide on (agent_format/work_block_c.py)
 
 No aid judges a result, except `verifier`, which is a reference run and no candidate: judging is what the model is to learn.
 
@@ -41,14 +42,15 @@ from collections import Counter
 from agent_format.parser import PlanVersion, Step, parse_trace
 from agent_format.prompt import FORMAT_BLOCK
 from agent_format.spec import strip_think
+from agent_format.work_block_c import WORK_BLOCK_C
 
 NOTE = "harness_note"
 ONLY = "harness_only"
-AIDS = ("reminder", "plan_status", "format_fix", "final_check", "examples", "drop_thinking", "verifier", "vote", "react", "plan_first")
+AIDS = ("work_c", "reminder", "plan_status", "format_fix", "final_check", "examples", "drop_thinking", "verifier", "vote", "react", "plan_first")
 VOTES = 5
 # Aids that hold when an episode is continued from any turn, because the messages alone carry their state. Only these can be
 # used while training data are generated (sdg_pipeline/db_bahn/generation.py) and turned into it (training_views).
-RESUMABLE = ("reminder", "plan_status", "final_check", "examples", "plan_first")
+RESUMABLE = ("work_c", "reminder", "plan_status", "final_check", "examples", "plan_first")
 
 PLAN_FIRST = """Your first message starts with the plan. A plan in your reasoning does not count: it has to be written out as visible
 text. When your reasoning is done, never go straight to a tool call. Write in this order:
@@ -89,7 +91,7 @@ def parse_aids(text: str | None) -> tuple[str, ...]:
     names = {a.strip() for a in (text or "").split(",") if a.strip()}
     if unknown := names - set(AIDS):
         raise ValueError(f"unknown harness aid: {', '.join(sorted(unknown))}; known: {', '.join(AIDS)}")
-    if "react" in names and names & {"reminder", "plan_status", "format_fix", "examples", "verifier", "plan_first"}:
+    if "react" in names and names & {"reminder", "plan_status", "format_fix", "examples", "verifier", "plan_first", "work_c"}:
         raise ValueError("react has no plan and no checks, so it cannot be combined with an aid that needs them")
     return tuple(a for a in AIDS if a in names)
 
@@ -106,10 +108,10 @@ text. State only facts that a tool returned."""
 
 def with_prompt_aids(system_prompt: str, aids: tuple[str, ...]) -> str:
     """The one prompt of agent_format.prompt.build_system_prompt, changed only by the aids that concern the prompt."""
-    if "react" in aids:
+    if new := REACT_BLOCK if "react" in aids else WORK_BLOCK_C if "work_c" in aids else "":
         if system_prompt.count(FORMAT_BLOCK) != 1:
             raise ValueError("the system prompt holds no format block to replace")
-        system_prompt = system_prompt.replace(FORMAT_BLOCK, REACT_BLOCK)
+        system_prompt = system_prompt.replace(FORMAT_BLOCK, new)
     return f"{system_prompt}\n\n{examples_block()}" if "examples" in aids else system_prompt
 
 
