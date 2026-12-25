@@ -189,6 +189,9 @@ def test_04b_the_current_time_of_the_policy_is_not_invented(info_crew):
 def test_04c_a_time_after_midnight_may_be_written_both_ways():
     corpus = _grounding_corpus([{"role": "tool", "content": '{"arrival": "25:30"}'}], "")
     assert _grounding_pass("Arrival 25:30, that is 01:30 on the next day.", corpus) == (True, [])
+    late = _grounding_corpus([{"role": "tool", "content": '{"arrival": "28:13"}'}, {"role": "tool", "content": '{"delay_minutes": 105}'}], "")
+    assert _grounding_pass("With the delay it arrives at 29:58 (05:58).", late) == (True, [])
+    assert _grounding_pass("It arrives at 29:59.", late)[0] is False
     assert _grounding_pass("Arrival 01:31.", corpus) == (False, ["01:31"])
 
 

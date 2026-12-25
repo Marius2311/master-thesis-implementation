@@ -10,6 +10,8 @@
 #   RAW_RUNS=1         also one run WITHOUT any selection of the teacher and of STUDENT on all dev tasks, and then the
 #                      WP4 metrics with the judge on them (ops/smoke/wp4_metrics.sh). They measure the models; the
 #                      generated data does not.
+#   TASK_IDS_FILE=FILE only the training tickets named there, one id per line (ops/fill_gaps.sh)
+#   GENERATE_ONLY=1    stops after the rollouts: no training sets, no report (ops/fill_gaps.sh builds them from all parts)
 #
 # Continues after any interruption: start it again with the same WORK. Finished tasks are kept; a crashed server is
 # restarted; after MAX_STARTS failures in a row without 50 new tasks the script gives up. It also stops when less than STOP_BELOW of
@@ -161,6 +163,7 @@ raw() {    # raw MODEL NAME OUTPUT: one run on every dev task, nothing selected;
 # --- 4. generation, and the runs that measure the models ------------------------------------------
 GEN="$WORK/traces_sft.jsonl"
 GEN_LIMIT=(); [ -n "$N_TASKS" ] && GEN_LIMIT=(--n-tasks "$N_TASKS")
+[ -n "${TASK_IDS_FILE:-}" ] && GEN_LIMIT+=(--task-ids-file "$TASK_IDS_FILE")
 starts=0 before=-50
 until [ -f "$GEN.done" ]; do
   have=$(cat "$GEN" 2>/dev/null | wc -l)
@@ -193,6 +196,7 @@ if [ "$RAW_RUNS" = 1 ]; then
   fi
 fi
 stop_vllm
+[ "${GENERATE_ONLY:-0}" = 1 ] && { say "ALL DONE (rollouts only)"; exit 0; }
 
 # --- 5. training sets -----------------------------------------------------------------------------
 say "[5/6] building the training sets"

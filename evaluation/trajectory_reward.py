@@ -229,6 +229,9 @@ def _grounding_corpus(messages: list[dict], ticket: str) -> str:
                 continue
             for total in ((h * 60 + mi + d) % 1440, (h * 60 + mi - d) % 1440):
                 derived.append(f"{total // 60:02d}:{total % 60:02d}")
+            # after midnight the hours count on (policy): 28:13 + 105 min is 29:58
+            if (total := h * 60 + mi + d) >= 1440:
+                derived.append(f"{total // 60:02d}:{total % 60:02d}")
     # The policy itself states the current time and that times after midnight count on ("25:30 is 01:30 on the next day").
     # An answer that repeats either ("it left at 06:34, it is 12:00 now") invents nothing.
     derived += [f"{h - 24:02d}:{mi:02d}" for h, mi in times if h >= 24] + [SIM_DATE, SIM_NOW[:5]]

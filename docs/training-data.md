@@ -151,3 +151,19 @@ The teacher failed some tickets in the same way every time. `evaluation/lost_tic
 - **Stored runs** are graded again with `evaluation/regrade.py`, with the pool they were made with and without a GPU. Only tickets whose wording changed need new runs.
 - **Not changed:** the fixed phrases of rule 7 ("not changed", "needs approval") stay literal, because every model is told them. Wrong argument names, a malformed "for each" step and missing checks are real errors of the teacher.
 - **Search for further cases:** `evaluation/repeated_failures.py` lists tickets whose finished attempts are nearly all rejected with the same result, and counts over all attempts which values were refused as invented and which required words were missing. The list holds suspects, not errors: each one has to be read.
+
+## 9. Second try and replacements for lost pairs
+
+Asked for by Marius on 25 Dec 2026: no kind of ticket that is tested may be missing or rare in the training data. `ops/fill_gaps.sh` runs after the main generation, in its own folder. No quality rule changes.
+
+1. **Count.** `evaluation/coverage.py` compares the complete pairs with the plan, per template, per recipe and per combination of both. The target is always the plan and never the test: the columns about the test only show how much of it a gap concerns.
+2. **Second try.** The teacher gets the same budget once more (§1) for every side without a demonstration. The good side of the pair is kept. If the wording of a ticket was corrected (§8), both sides run again, because a pair must show the same ticket. The attempts carry `"round": 2`.
+3. **Replacements.** For pairs still missing, `sdg_pipeline/db_bahn/gen_spare.py` makes new pairs of the same template with the same recipes, up to the plan, in at most three rounds (`SPARE_ROUNDS`, 0 = none). They come from tickets that no split uses, then from `sft_extra_clean`, whose ticket then moves. Ids and texts differ from every ticket of dev, test and RL (tested). They stand in the split `sft_spare` of a copy of the pool; all splits that are measured stay the same.
+
+In a simulation that lost 611 of the 3,979 pairs, 576 could be replaced. `t_goal_station_gap` and `t_info_iteration_conditional` have no ticket left, so only the second try can help there.
+
+**Why in this order.** A second try keeps the planned tickets, also the hard ones. A replacement keeps the number per template and recipe, but within this group it prefers tickets the teacher can solve. So it comes second.
+
+**To state in the thesis:** a ticket had up to two full searches; how many examples come from the second try and from replacements (`manifest.json`, `summary.txt`); demonstrations are selected by success, so the hardest tickets of a kind are under-represented even where the numbers are complete; evaluation never repeats or replaces a run.
+
+`PREVIEW=1 bash ops/fill_gaps.sh` counts the gaps on the CPU, also during the main run.
