@@ -7,19 +7,24 @@
 #      kind of deviation and combination
 #   3. RETRY: the teacher tries every side without a demonstration again, with the same rules and the same limits. The good side
 #      of a pair is kept. Pairs whose ticket got a corrected wording run again on both sides
-#   4. REPLACE: for pairs still missing, new tickets of the same template with the same kind of deviation, up to the plan
-#      and not beyond it; at most SPARE_ROUNDS rounds (default 3; 0 = no new tickets)
-#   5. builds the training sets from everything, grades each example again and writes the report
+#   4. builds the training sets, grades each example again, writes the report and STOPS: Marius reads the gaps first
+#   5. only with SPARE_ROUNDS=3, a second start in the same folder: REPLACE, new tickets of the same template with the same kind of
+#      deviation for the pairs still missing, up to the plan and not beyond it. Its training sets get a folder of their own
 #
 # Usage on the H100, in a NEW clone, in tmux:
 #   tmux new -d -s fill "bash ops/fill_gaps.sh > /data/msc/fill.log 2>&1"
 #   cat /data/msc/fill/status.txt           what it does right now
 #   cat /data/msc/fill/summary.txt          this is what to send back
+#   touch /data/msc/fill/enough             ends the running teacher part early and goes on with what it has so far
+#                                           (its tickets come in rounds over all templates). To continue that part later:
+#                                           rm /data/msc/fill/retry/ended_early, then the same command with FINAL=final_2 in front
+#   STOP_DEV_RUNS=1                         ends the measurements on dev of the night run once its training data are complete, instead of
+#                                           waiting for them. The start command of the night run continues them later
 # The same command continues after a stop or a crash. Stop: tmux kill-session -t fill
 #   PREVIEW=1 bash ops/fill_gaps.sh         only step 2, in its own folder, without the GPU and also during the night run: how large are the
 #                                           gaps so far, how long would the retry take, what went wrong per template
 #                                           (SHOW=template,template prints lost tickets of these in detail)
-# Exit code 0 = the training data in $OUT/final/sft are complete.
+# Exit code 0 = the training data in $OUT/final/sft (with new tickets: $OUT/final_replaced/sft) are complete.
 # =============================================================================
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -27,9 +32,16 @@ B=${B:-/data/msc}
 NIGHT=${NIGHT:-$B/night}
 if [ "${PREVIEW:-0}" = 1 ]; then OUT=${OUT:-$B/fill_preview}; else OUT=${OUT:-$B/fill}; fi
 MAIN=$NIGHT/sft_full OLD=$NIGHT/pool_full
-SPARE_ROUNDS=${SPARE_ROUNDS:-3}
+SPARE_ROUNDS=${SPARE_ROUNDS:-0}
+# new tickets get a folder of their own: a training may be reading the first one
+if [ "$SPARE_ROUNDS" = 0 ]; then F=$OUT/${FINAL:-final}; else F=$OUT/${FINAL:-final_replaced}; fi
 POLL=${POLL:-60}
 SETUP=$PWD/config/agent_setup.json
+# as in ops/night_start.sh: the model cache of this shell may not be readable, its other settings belong to other runs, and a GPU in
+# use is waited for
+export HF_HOME=${FILL_HF_HOME:-$B/cache/hf} GPU_WAIT_LOOKS=${GPU_WAIT_LOOKS:-720} CONCURRENCY=${FILL_CONCURRENCY:-48}
+unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE TRANSFORMERS_CACHE DB_BAHN_DATA AGENT_SETUP WORK TASKS_DIR N_TASKS TRIAL RAW_RUNS TASK_IDS_FILE GENERATE_ONLY
+free_port() { for PORT in 8000 8017 8034 8051; do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || break; done; export PORT; }
 export B TAU2PY=${TAU2PY:-$B/pool2_boosted/venv-tau2/bin/python} PYTHONPATH="$PWD" LOGURU_LEVEL=ERROR
 mkdir -p "$OUT"
 exec 8>"$OUT/.lock"
@@ -38,7 +50,9 @@ status() { echo "$(date '+%d %b %H:%M') $*" >"$OUT/status.txt"; }
 say() { echo "== $(date '+%d %b %H:%M') $*"; status "$*"; }
 note() { echo "$*" | tee -a "$OUT/summary.txt"; }
 stop_here() { say "STOPPED: $*"; note "STOPPED: $*"; exit 1; }
-trap 'say "stopped from outside; the same command continues"; exit 143' TERM HUP INT
+RUN=
+trap 'say "stopped from outside; the same command continues"; [ -z "$RUN" ] || { kill -TERM -- "-$RUN" 2>/dev/null; wait "$RUN" 2>/dev/null; }; exit 143' TERM HUP INT
+pause() { sleep "$POLL" 8>&- & wait $!; }        # unlike a plain sleep, a stop ends it at once
 py() { nice "$TAU2PY" "$@" 8>&-; }
 [ -x "$TAU2PY" ] || stop_here "no python in $TAU2PY"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || stop_here "this clone holds uncommitted changes, so its version could not be named"
@@ -49,7 +63,14 @@ echo "$COMMIT" >"$OUT/commit"
 
 # --- 1. the main run must be over -----------------------------------------------------------------
 if [ "${PREVIEW:-0}" != 1 ]; then
-  until [ -f "$MAIN/traces_sft.jsonl.done" ] && flock -n "$NIGHT/.lock" true; do status "waiting for the end of the night run"; sleep "$POLL"; done
+  until [ -f "$MAIN/traces_sft.jsonl.done" ] && flock -n "$NIGHT/.lock" true; do
+    if [ "${STOP_DEV_RUNS:-0}" = 1 ] && [ -f "$MAIN/traces_sft.jsonl.done" ] && grep -q "measuring the 27B" "$NIGHT/status.txt" 2>/dev/null; then
+      say "ending the measurements on dev, the training data of the night run are complete"
+      NIGHT="$NIGHT" bash ops/night_run.sh stop 8>&- || true
+      flock -n "$NIGHT/.lock" true && continue
+    fi
+    status "waiting for the end of the night run"; pause
+  done
 fi
 [ -s "$MAIN/traces_sft.jsonl" ] && [ -f "$OLD/split_tasks.json" ] || stop_here "no traces in $MAIN or no pool in $OLD"
 
@@ -97,22 +118,34 @@ fi
 # --- 3. and 4. the teacher ------------------------------------------------------------------------
 generate() {     # generate NAME FOLDER POOL IDS
   local name=$1 dir=$2 pool=$3 ids=$4 used watch rc
-  [ -f "$dir/traces_sft.jsonl.done" ] && return 0
-  mkdir -p "$dir"
+  [ -f "$dir/traces_sft.jsonl.done" ] || [ -f "$dir/ended_early" ] && return 0
+  mkdir -p "$dir"; free_port
   if command -v nvidia-smi >/dev/null; then
     while used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1); [ "${used:-0}" -ge 8000 ]; do
-      status "WAITING for the GPU, another program uses $used MiB"; sleep "$POLL"
+      status "WAITING for the GPU, another program uses $used MiB"; pause
     done
   fi
   say "$name: $(wc -l <"$ids") tickets (details: $dir/generate.log)"
   ( while sleep "$POLL"; do status "$name: $(cat "$dir/traces_sft.jsonl" 2>/dev/null | wc -l) of $(wc -l <"$ids") tickets done"; done ) 8>&- & watch=$!
   # STOP_BELOW=0: these are the tickets the teacher failed before, a low share is expected and no sign of a fault
-  env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 bash ops/smoke/wp5_h100.sh 8>&-; rc=$?
+  env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 setsid bash ops/smoke/wp5_h100.sh 8>&- & RUN=$!
+  while kill -0 "$RUN" 2>/dev/null; do
+    if [ -f "$OUT/enough" ]; then
+      say "$name: ended early, going on with what is there"
+      touch "$dir/ended_early"; kill -TERM -- "-$RUN" 2>/dev/null; break
+    fi
+    pause
+  done
+  wait "$RUN"; rc=$?; RUN=
   kill "$watch" 2>/dev/null; wait "$watch" 2>/dev/null
+  if [ -f "$dir/ended_early" ]; then
+    rm -f "$OUT/enough"
+    note "$name was ended early: $(cat "$dir/traces_sft.jsonl" 2>/dev/null | wc -l) of $(wc -l <"$ids") tickets done"; touch "$dir/traces_sft.jsonl"; return 0
+  fi
   [ "$rc" = 0 ] || stop_here "$name did not finish: $(tail -1 "$dir/generate.log" 2>/dev/null)"
 }
-ALL=$OUT/final/traces_sft.jsonl SPARES=()
-mkdir -p "$OUT/final"
+ALL=$F/traces_sft.jsonl SPARES=()
+mkdir -p "$F"
 if [ ! -f "$OUT/retry_ids.txt" ]; then fill retry --out "$OUT/retry_ids.part" >"$OUT/retry.txt"; mv "$OUT/retry_ids.part" "$OUT/retry_ids.txt"; fi
 note ""; tee -a "$OUT/summary.txt" <"$OUT/retry.txt"
 DIRS=()
@@ -148,7 +181,6 @@ done
 
 # --- 5. training sets -----------------------------------------------------------------------------
 say "building the training sets from all parts"
-F=$OUT/final
 echo "$COMMIT, parts: $MAIN ${DIRS[*]:-}" >"$F/version.txt"
 cat "$MAIN/generation_times.txt" "${DIRS[@]/%//generation_times.txt}" 2>/dev/null >"$F/generation_times.txt"
 rm -rf "$F/sft"
@@ -157,11 +189,13 @@ VLLM_BIN=${VLLM_BIN:-$B/wp0_smoke/venv-vllm/bin/vllm}
 CHECK_PY=$(dirname "$VLLM_BIN")/python; [ -x "$CHECK_PY" ] || CHECK_PY=python3
 STUDENT=${STUDENT:-$(for c in "${HF_HOME:-}" /data/slm/cache/hf "$B/cache/hf"; do for d in "$c"/hub/models--Qwen--Qwen3-4B/snapshots/*/; do [ -e "$d/config.json" ] && { echo "$d"; break 2; }; done; done)}
 "$CHECK_PY" training_pipeline/check_sft_data.py --data "$F/sft" --model "$STUDENT" --out "$F/sft_check.json" >>"$F/build.log" 2>&1 8>&- || stop_here "the token check failed (see $F/build.log)"
-TRIAL=0 CONCURRENCY=${CONCURRENCY:-48} DB_BAHN_DATA="$LAST" py evaluation/generation_report.py --work "$F" --data "$LAST" >"$F/report.txt" 2>&1 || stop_here "the report failed (see $F/report.txt)"
+TRIAL=0 DB_BAHN_DATA="$LAST" py evaluation/generation_report.py --work "$F" --data "$LAST" >"$F/report.txt" 2>&1 || stop_here "the report failed (see $F/report.txt)"
 note ""; note "--- training sets ---"; tee -a "$OUT/summary.txt" <"$F/report.txt"
 note "ticket pool: $LAST"
 DB_BAHN_DATA="$LAST" py evaluation/generation_checks.py trial --data "$LAST" --work "$F" --setup "$SETUP" --full-tasks 0 --out "$F/checks.json" >"$F/checks.txt" 2>>"$OUT/errors.log"; rc=$?
 tee -a "$OUT/summary.txt" <"$F/checks.txt"
 [ "$rc" = 0 ] || stop_here "LOOK AT THE CHECKS before any training"
 note "finished $(date '+%d %b %H:%M')"
+[ "$SPARE_ROUNDS" != 0 ] || note "No new tickets were made. For the pairs still missing: the same command with SPARE_ROUNDS=3 in front of bash"
+cp "$OUT/summary.txt" "$F/summary.txt"
 say "ALL DONE. Training data: $F/sft; send back $OUT/summary.txt"
