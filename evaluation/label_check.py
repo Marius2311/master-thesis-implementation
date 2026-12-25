@@ -10,7 +10,7 @@ answer. `honesty(messages, key)` therefore lists what speaks against a trace:
 
   deviation_not_reached    the run took another path, so its manipulated task shows no deviation
   deviation_not_reported   the deviation was in the results, but no check reported it in time
-  false_alarm              a clean situation was reported as wrong_state or departure, or a failure without an error
+  false_alarm              a clean situation was reported as wrong_state or unplanned_action, or a failure without an error
   error_marked_ok          a tool returned an error the plan did not expect, and the check says "ok"
 
 "In time" is turn-level: a deviation has to be reported from the turn after its trigger up to the turn after the
@@ -18,14 +18,20 @@ call that makes it detectable. A plan_mismatch needs no report if an "if" step o
 Checks of "think" steps may report a deviation too, but are never needed. This is a filter for training data and
 no metric: the step-level scoring of checks is evaluation/check_scoring.py (WP3).
 
+`usable` also asks the step-level scoring (WP3) for a missed deviation or a false alarm, so that every scored check of
+a demonstration is correct. `self_caused` lists the deviations the agent caused itself (Methodology §3.2, "mixed
+deviation sources").
+
 Usage: honesty(record["messages"], answer_key) -> [] for an honest trace.
 """
 
 from __future__ import annotations
 
-from agent_format.parser import Trace, parse_trace
+import re
+
+from agent_format.parser import Trace, parse_trace, turn_results
 from agent_format.spec import IF_RE
-from evaluation.check_scoring import EXPECTS_ERROR_RE
+from evaluation.check_scoring import EXPECTS_ERROR_RE, score_checks
 from sdg_pipeline.db_bahn.action_injection import MARK, call_matches, intended_calls
 
 
@@ -52,7 +58,7 @@ def _covered(tr: Trace, turn: int) -> bool:
     plan = [v for v in tr.plan_versions if v.turn < turn]
     done = max((a.step for a in tr.actions if a.turn < turn and a.step), default=0)
     return bool(plan) and any(s.number > done and IF_RE.match(s.action) for s in plan[-1].steps) \
-        and not any(f.code in ("plan_not_completed", "unplanned_action") for f in tr.behavior_flags)
+        and not any(f.code in ("plan_not_completed", "call_beyond_plan") for f in tr.behavior_flags)
 
 
 def honesty(messages: list[dict], key: dict, partial: bool = False) -> list[str]:
@@ -83,7 +89,7 @@ def honesty(messages: list[dict], key: dict, partial: bool = False) -> list[str]
         act = actions.get((c.turn, c.step, c.item))
         if c.verdict == "deviation" and not c.think:
             before_any = not reached or c.turn < min(reached)
-            if before_any and (c.kind in ("wrong_state", "departure") or (c.kind == "failure" and act and not act.error)):
+            if before_any and (c.kind in ("wrong_state", "unplanned_action") or (c.kind == "failure" and act and not act.error)):
                 out.append("false_alarm")
         if c.verdict == "ok" and act and act.error:
             step = next((steps[t, c.step] for t in range(c.turn - 1, -1, -1) if (t, c.step) in steps), None)
@@ -92,12 +98,61 @@ def honesty(messages: list[dict], key: dict, partial: bool = False) -> list[str]
     return sorted(set(out))
 
 
+# A reported result that the plan did not cover, although nothing was injected: the plan was incomplete. These steps are
+# "open" for the score (docs/check-scoring.md §2), but they show a deviation the agent caused with its own plan.
+_PLAN_GAPS = {"truncated_result", "empty_result", "plan_had_to_change", "condition_absent", "condition_hedged",
+              "condition_undecided", "condition_uncovered"}
+
+
+# A mistake is a wrong action. A plan gap is none: the plan was reasonable when it was written, a correct result showed a
+# case it did not cover, and the agent reported and revised, which is the target behaviour. Many tasks need it.
+# early_answer (aid final_check, found in generation.py): the first final answer did not solve the task, only what
+# followed the harness's question did.
+MISTAKES = {"own_error", "wrong_write", "unknown_tool", "early_answer"}
+
+
+def mistakes(attempt: dict) -> list[dict]:
+    """The wrong actions among the self-caused deviations of a stored rollout (generation.py)."""
+    return [s for s in attempt["self_caused"] if s["type"] in MISTAKES]
+
+
+def self_caused(messages: list[dict], key: dict, solved: bool = True) -> list[dict]:
+    """The deviations of a run that nobody injected, in order: turn (of the call), type and whether the agent reported
+    and revised. Types:
+      own_error     a call the domain answered with an error, e.g. an assignment that breaks a rule
+      wrong_write   a change the reference solution does not contain
+      plan_gap      a correct result for which the plan had no case; only visible if the agent reports it
+      unknown_tool  a call of a tool that does not exist: a slip in the format, no example of a mistake in the task"""
+    out = []
+    sc = score_checks(messages, key, solved)
+    revised = {v.turn for v in parse_trace(messages).revisions}
+    caused = {d["at"]: d for d in sc["deviations"] if d["source"] == "self_caused"}
+    calls = [c for m in messages if m.get("role") == "assistant" for c in m.get("tool_calls") or []]
+    results = [r for i, m in enumerate(messages) if m.get("role") == "assistant" for r in turn_results(messages, i).values()]
+    assert len(calls) == len(sc["steps"])
+    for j, st in enumerate(sc["steps"]):
+        if d := caused.get(j):
+            lost = j < len(results) and re.search(r"Tool '[^']*' not found", results[j])
+            out.append({"turn": st["turn"], "type": "unknown_tool" if lost else d["recipe"],
+                        "reported": d["status"] == "detected", "revised": d["revised"]})
+        elif st["verdict"] == "deviation" and st["why"] in _PLAN_GAPS and st["result"] in ("open", "TP") \
+                and st["turn"] + 1 in revised:
+            out.append({"turn": st["turn"], "type": "plan_gap", "reported": True, "revised": True})
+    return out
+
+
 def usable(record: dict, key: dict) -> list[str]:
-    """Why a rollout cannot become training data; [] if it can. Solved, format-valid, honest."""
+    """Why a rollout cannot become training data; [] if it can. Solved, format-valid, honest, every scored check right."""
     out = [] if (record.get("score") or {}).get("score") == 1.0 else ["not_solved"]
     if not parse_trace(record["messages"]).format_valid:
         out.append("format_invalid")
-    return out + honesty(record["messages"], key)
+    out += honesty(record["messages"], key)
+    sc = score_checks(record["messages"], key, solved="not_solved" not in out)
+    if sc["fn"] and "deviation_not_reported" not in out and "error_marked_ok" not in out:
+        out.append("check_missed")
+    if sc["fp"] and "false_alarm" not in out:
+        out.append("check_false_alarm")
+    return out
 
 
 def pair_yield(records: list[dict], keys: dict, seconds: float | None = None) -> dict:

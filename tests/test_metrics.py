@@ -88,7 +88,7 @@ def test_adherence_compares_every_call_with_the_due_step():
     assert _follows([(READ, "{}", OK), (OTHER, "{}", OK)])[1] == "no"
 
 
-def test_two_calls_of_one_step_are_a_format_error_but_no_departure():
+def test_two_calls_of_one_step_are_a_format_error_but_no_unplanned_action():
     plan = [f"{READ['name']}(x=1), {READ2['name']}(y=2) | expect: v", WRITE, BACK]
     msgs = _episode([(READ, "{}", OK), (READ2, "{}", OK)], plan)
     calls = [(0, "get_a", {"x": 1}), (1, "get_b", {"y": 2})]
@@ -166,7 +166,7 @@ def test_a_revision_called_as_a_tool_and_then_written_is_not_missing():
 
 
 def test_two_deviations_in_one_report_ask_for_one_revision():
-    key = _task("manipulated", _label(), _label(1, kind="departure"))
+    key = _task("manipulated", _label(), _label(1, kind="unplanned_action"))
     m = _m(_row(_with(0, DEV, PATH[1:]), key))
     assert m["detection"][1] == 2 and m["revision_quality"][1] == 1
 
@@ -217,8 +217,8 @@ def test_over_correction_needs_a_twin_a_revision_and_a_failure():
 
 def test_kind_and_recipe_restrict_only_the_deviation_metrics():
     row = _row(CLEAN, _task("manipulated", _label(kind="failure", held_out=True)), solved=False)
-    assert _m(row, kind="failure")["detection"] == (0, 1) and _m(row, kind="departure")["detection"] == (0, 0)
-    assert _m(row, held_out=False)["detection"] == (0, 0) and _m(row, kind="departure")["task_success"] == (0, 1)
+    assert _m(row, kind="failure")["detection"] == (0, 1) and _m(row, kind="unplanned_action")["detection"] == (0, 0)
+    assert _m(row, held_out=False)["detection"] == (0, 0) and _m(row, kind="unplanned_action")["task_success"] == (0, 1)
 
 
 # --- the judge's answers ------------------------------------------------------------------------------------
@@ -357,6 +357,26 @@ def test_the_report_end_to_end(pool):
         "rules_confirmed": 24, "rules_refuted": 0, "judge_confirmed": 0, "judge_refuted": 0, "undecided": 0}
     assert {json.loads(x)["rule"] for x in (tmp / "decided.jsonl").open()} == {"yes"}
     assert "Task success" in (tmp / "report.md").read_text() and (tmp / "items.jsonl").exists()
+
+
+def test_matched_tickets_are_compared_in_pairs(tmp_path):
+    from evaluation.metrics.report import summarise, to_markdown
+    rows = []
+    for i in range(12):
+        for sel in ("any", "highest" if i % 2 else "lowest"):
+            key = {**_task(template="t_goal_x"), "match_id": f"g{i}", "selection": sel}
+            rows.append({**analyse(_run(CLEAN, solved=sel != "highest", task=f"g{i}{sel}"), key), "file": 0})
+    # left out: a ticket whose other version was not run, and a manipulated one
+    lone = {**_task(template="t_goal_x"), "match_id": "lone", "selection": "any"}
+    dev = {**_task("manipulated", _label(kind="failure"), template="t_goal_x", pair="p"), "match_id": "g0", "selection": "any"}
+    rows += [{**analyse(_run(CLEAN, solved=False, task=t), k), "file": 0} for t, k in (("lone", lone), ("dev", dev))]
+    res = summarise(rows, 500)
+    d = res["one_vs_any"]["task_success"]
+    assert (d["base"], d["cand"], d["reliable"]) == (1.0, 0.5, True)
+    by = res["by"]["matched"]
+    assert (by["exactly one: lowest id"]["metrics"]["task_success"]["value"], by["exactly one: highest id"]["runs"]) == (1.0, 6)
+    text = to_markdown({"runs": {"m": res}, "plan_test": {}, "warnings": [], "comparisons": {}})
+    assert "| Task success | m | 100.0 | 50.0 | -50.0 |" in text
 
 
 @pytest.mark.parametrize("change, message", [

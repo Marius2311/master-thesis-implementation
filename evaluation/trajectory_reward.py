@@ -17,9 +17,9 @@ Scoring (all deterministic — the P0-1/P0-2 fixes; do NOT trust tau2's read-onl
   BOTH:
       actions_pass  : answer-key expected_tools ⊆ called tools (normalized set-membership, order-free); the
                       timetable counts as a source of the next stop in place of the position report
-      communicate   : every communicate_info string is a (case-insensitive) substring of assistant text
-                      OUTSIDE the format tags (plan/check/revise of agent_format; a plan's expectation
-                      is not a reported fact)
+      communicate   : every communicate_info string stands in the assistant text (case-insensitive) or in an
+                      equivalent form of the same fact (`missing_facts`), OUTSIDE the format tags (plan/check/
+                      revise of agent_format; a plan's expectation is not a reported fact)
       grounding     : every entity-like token in the FINAL answer (ids, times, dates, train numbers)
                       appears in the grounding corpus = ticket + tool observations (+ tool-call args)
                       → hallucinated ids/times score 0.
@@ -34,8 +34,15 @@ Aux: turns_used, n_tool_calls, n_tool_errors, tool_calls_valid, n_tool_turns (as
 plan_revised (the agent wrote a <revise>), components dict.
 
 Injected deviations (WP2): environment deviations are initialization actions and behave in this replay as in
-the rollout. Departures were caused by the harness in the rollout; the messages hold the EXECUTED calls and
+the rollout. Unplanned actions were caused by the harness in the rollout; the messages hold the EXECUTED calls and
 mark them (`injected_action`), so they are replayed as recorded and nothing is injected again here.
+
+Verdicts (key `status`, set by the generator from the world): `status_right` fails an answer that says "needs approval"
+where somebody suitable exists or the request is impossible anyway, and one that says both to be safe.
+
+Several right answers (key `choices`, sdg_pipeline/db_bahn/choices.py): the reference solution first takes over the
+value the agent chose, if it is one of the right ones. `choice_valid` covers what the final state cannot show: a change
+that the system refused was tried with a right value, and an answer offers nobody unsuitable along with a right person.
 
 Trajectory format (produced by sdg_pipeline/db_bahn/rollout.py): OpenAI-style messages —
 assistant turns may carry tool_calls=[{id,type,function:{name,arguments:<json str>}}], observations are
@@ -52,6 +59,7 @@ from agent_format.spec import answer_text, strip_tool_markup
 from data_pipeline.common import args_dict, final_answer
 from evaluation.check_scoring import combined_reward, score_checks
 from sdg_pipeline.db_bahn.action_injection import altered_ids
+from sdg_pipeline.db_bahn.choices import choices_valid, resolve
 
 DEFAULT_MAX_REPLAY_CALLS = 64
 
@@ -109,18 +117,55 @@ def _flat(s: str) -> str:
     return re.sub(r"\s+\(", "(", s.translate(_TYPO_MAP).lower())
 
 
+# --- required facts: the same fact in an equivalent form -----------------------------------------------------------------
+# 23.12.2026: right answers failed because they said "a 75-minute delay" for "75 min" or "a technical fault" for the cause
+# "technical fault on the train". Accepted are only forms that state the same fact; the fixed phrases of policy rule 7
+# stay literal, because every model is told them and they separate outcomes that exclude each other.
+_MINUTES = r"[\s-]*min(?:ute)?s?(?![a-z])"
+_DURATION = re.compile(rf"(?<!\d)(?<!\d[.,:])(?:(\d+)[\s-]*(?:hours?|hrs?|h)(?![a-z])(?:[\s-]*(?:and\s+)?(\d+){_MINUTES})?|(\d+){_MINUTES})")
+_FAULT = "technical fault on the train"      # the only cause of the domain that names a technical fault
+
+
+def _fact_pattern(fact: str) -> str:
+    """Regular expression of one required fact (already _flat). Numbers must be whole, so "ICE 157" is not in "ICE 1576"."""
+    if fact == _FAULT:
+        return r"(?<!no )(?<!not a )(?<!not )(?<!not due to a )technical fault"
+    if fact in ("suitable", "reached"):      # their opposite contains them
+        return rf"(?<!not )(?<!un){fact}"
+    if re.fullmatch(r"0\d:\d\d", fact):
+        return rf"(?<!\d)0?{fact[1:]}(?!\d)"
+    return ((r"(?<!\d)" if fact[:1].isdigit() else "") + re.escape(fact) + (r"(?!\d)" if fact[-1:].isdigit() else ""))
+
+
+def missing_facts(facts: list[str], text: str) -> list[str]:
+    """The required facts that a text does not state, neither literally nor in an equivalent form."""
+    text = re.sub(r"[*`]", "", _flat(text))      # emphasis inside a fact ("**75** min") changes nothing about it
+    minutes = {int(h) * 60 + int(m or 0) if h else int(only) for h, m, only in _DURATION.findall(text)}
+    out = []
+    for fact in facts:
+        f = _flat(fact or "")
+        length = re.fullmatch(r"(\d+) min", f)
+        if not (int(length[1]) in minutes if length else re.search(_fact_pattern(f), text)):
+            out.append(fact)
+    return out
+
+
 # The next stop follows from the position report as well as from the timetable (with the delay). Whether the agent
 # reports the right one is checked by `communicate`, so either tool is a valid source. Not for tasks about a missing
 # position report (only the position tool shows that there is none), and not where the position tool itself holds the
 # labelled deviation: skipping it would skip the deviation.
 _SAME_SOURCE = {"get_train_position": "get_timetable"}
+# A goal-only ticket asks how passengers travel on, not to check a connection: the delays and the timetable give the
+# same answer (the tool description names the transfer buffer). `communicate` checks the train that is reported.
+_SAME_SOURCE_GOAL = {**_SAME_SOURCE, "check_connection": "get_delay"}
 
 
 def _tools_missing(key: dict, called: set[str], comm: list[str]) -> set[str]:
     missing = set(key.get("expected_tools") or []) - called
     needed = {lab["trigger"]["tool"] for lab in key.get("deviations") or []}
     if "no position report" not in comm:
-        missing -= {t for t in missing if t not in needed and _SAME_SOURCE.get(t) in called}
+        same = _SAME_SOURCE_GOAL if key.get("goal_only") else _SAME_SOURCE
+        missing -= {t for t in missing if t not in needed and same.get(t) in called}
     return missing
 
 
@@ -137,6 +182,18 @@ def _final_answer(messages: list[dict]) -> str:
         if m.get("role") == "assistant" and _visible(m.get("content")).strip():
             return _visible(m["content"])
     return ""
+
+
+def _status_right(final: str, expected: list[str]) -> bool:
+    """"not possible" and "needs approval" exclude each other (policy rule 7), so the final answer must not give the
+    wrong one, nor both to be safe. `communicate` checks that the right one was given at all; an expected approval also has to stand
+    in the final answer. "Needs approval" is wrong
+    wherever the key does not expect it, because then somebody suitable exists or no manager could help. "Not possible"
+    is only checked where approval is the answer: elsewhere it may rightly describe a person who was passed over."""
+    text = _flat(answer_text(final))
+    if "needs approval" not in expected:
+        return "needs approval" not in text
+    return "needs approval" in text and ("not possible" in expected or "not possible" not in text)
 
 
 def _completed(messages: list[dict]) -> bool:
@@ -231,6 +288,8 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
             from sdg_pipeline.db_bahn.tau2_domain import get_environment as get_env  # tau2 venv only
 
         t = task if isinstance(task, dict) else task.model_dump()
+        # several answers can be right: compare with the reference solution for the agent's own right choice
+        answer_key, t = resolve(messages, answer_key, t)
         crit = t.get("evaluation_criteria") or {}
         init_actions = ((t.get("initial_state") or {}).get("initialization_actions")) or []
         ticket = t.get("ticket") or ""
@@ -321,12 +380,16 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         out["format_valid"] = 1.0 if trace.format_valid else 0.0
         out["n_format_errors"] = len(trace.format_errors)
 
-        # --- communicate substrings ---------------------------------------------------------
+        # --- communicate: the required facts ------------------------------------------------
         # graded on what the agent TELLS the user: the text outside plan/check/revise tags, so an
         # expectation in a plan ("expect: 45 minutes delay") can never pass for a reported fact
-        atext = _flat(_answer_text(messages))
-        comm = crit.get("communicate_info") or []
-        comp["communicate"] = all(_flat(c or "") in atext for c in comm)
+        comp["communicate"] = not missing_facts(crit.get("communicate_info") or [], _answer_text(messages))
+
+        if "status" in key:
+            comp["status_right"] = _status_right(_final_answer(messages), key["status"])
+
+        if key.get("choices"):
+            comp["choice_valid"] = choices_valid(messages, key)
 
         # --- anti-hallucination grounding ---------------------------------------------------
         final = _final_answer(messages)

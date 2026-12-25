@@ -208,7 +208,7 @@ def test_a_wrong_change_after_a_missed_deviation_is_its_consequence():
 
 def test_setting_a_wrong_status_back_is_a_repair():
     undo = {"name": "set_maintenance_status", "arguments": {"order_id": "W2", "status": "planned"}}
-    out = score_checks(_episode([CLEAN[0], (WRONG, "{}", "deviation: departure – wrong order", [undo]), (undo, "{}", OK)]),
+    out = score_checks(_episode([CLEAN[0], (WRONG, "{}", "deviation: unplanned_action – wrong order", [undo]), (undo, "{}", OK)]),
                        _key(), False)
     assert [(s["why"], s["result"]) for s in out["steps"][1:]] == [("wrong_write", "TP"), ("undoes_change", "open")]
 

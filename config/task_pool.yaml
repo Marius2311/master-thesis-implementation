@@ -1,5 +1,6 @@
 # Size and composition of the db_bahn task pool (sdg_pipeline/db_bahn/gen_tasks.py; docs/deviations.md §5-§7).
-# A GROUP is one task or one twin pair. Every split holds about the same number of groups from every template
+# A GROUP is one task or one twin pair. Every split holds about the same number of groups from every template,
+# goal-only templates about twice as many, so that they make up about a third
 # (docs/deviations.md §6). Check the success of the base model on dev (ops/smoke/wp2_calibration.sh), then freeze
 # the pool before any training.
 
@@ -9,16 +10,26 @@ deviations:
   double_share: 0.10       # share of the manipulated tasks with two independent deviations
   held_out_share: 0.20     # share of the test labels from held-out recipes (never used in other splits)
 
+matched_share: 0.5         # share of the suitable tickets that also exist with a rule which leaves one right person
+                           # (docs/deviations.md §6.2)
+departed_share: 0.20       # share of the tickets of a crew template that concern a train which has left ("not possible").
+                           # Four crew templates never do, so this makes about 13 % of all crew requests and 5 % of all
+                           # tickets (docs/deviations.md §6.0)
+
+# pair_share: share of the groups that are twin pairs. 1.0 in both training splits: every ticket has its twin, so exactly half of the
+# training tickets hold a deviation (decided by Marius, 24 Dec 2026; docs/deviations.md §5). Every template can carry one; the few single
+# tasks that cannot stay in as normal tickets without a twin (3 of 7,965).
 profiles:
-  small:                   # while coding, for the tests and for CI: about 24 tasks per template
+  small:                   # while coding, for the tests and for CI: about 20 tasks per template, goal-only ones twice as many
     groups_per_template: {test: 4, dev: 4, rl_train: 3, sft_train: 5}
-    pair_share: {test: 0.7, dev: 0.6, rl_train: 0.4, sft_train: 0.4}
-    max_per_template: 24   # eligible tasks generated per template to choose from
+    pair_share: {test: 0.7, dev: 0.6, rl_train: 1.0, sft_train: 1.0}
+    max_per_template: 40   # eligible tasks generated per template to choose from
     enforce: false         # targets below are only reported
   full:                    # the real data generation, run separately
-    groups: {test: 640, dev: 500, rl_train: 900, sft_train: 5900}
-    pair_share: {test: 0.84, dev: 0.87, rl_train: 0.35, sft_train: 0.35}
+    groups: {test: 640, dev: 500, rl_train: 608, sft_train: 3982}
+    pair_share: {test: 0.84, dev: 0.87, rl_train: 1.0, sft_train: 1.0}
     max_per_template: 420
+    even_held_out: true    # test: a held-out kind that lags behind gets every task that can carry it
     enforce: true          # the build fails if a target is missed
 
 targets:                   # of the full pool

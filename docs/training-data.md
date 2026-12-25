@@ -1,0 +1,137 @@
+# Training data for SFT (WP5)
+
+One teacher run produces the demonstrations of every trained variant. The teacher solves each training task, every rollout is stored, and the training sets are selected afterwards. Code: `sdg_pipeline/db_bahn/generation.py` (rollouts), `data_pipeline/build_sft_variants.py` (selection), `training_pipeline/collator_multiturn.py` (masking), `ops/generate_sft.sh` (the run).
+
+## 1. What the teacher does for each task
+
+| Phase | When | What for |
+|---|---|---|
+| `free` | always; up to 3 rollouts, until one solves the task | No check influences these runs, so they show what a filter by outcome alone would see (ablation A1). A good one also serves the full method |
+| `gated` | if the free run is not usable; up to 8 rollouts | The search goes back to the last good turn and continues. Each turn is tested before it is executed; a broken or dishonest one is sampled again. A change that the reference solution does not contain is found when the run is over, and the search goes back before it |
+| `clean` | if the usable run contains a mistake of the teacher; up to 3 rollouts | One branch continues **before** the mistake, so that the demonstration does not show it |
+
+The teacher never gets a hint; it only continues from an unchanged history.
+
+**Usable** means: solved, format-valid, and every scored check right (`evaluation/label_check.py`). A **demonstration** is a usable run without a mistake of the teacher.
+
+Nothing is thrown away: the record holds all rollouts in `attempts`, with every rejected turn. Another filter therefore needs no new GPU run.
+
+## 2. Mistakes of the teacher are replaced, not shown
+
+Decided by Marius on 23 Dec 2026: the demonstrations contain **no mistake of the teacher, not even a repaired one**. The model meets its own mistakes in RL.
+
+A mistake is a wrong action: a call the domain rejects (`own_error`), a change the reference solution does not contain (`wrong_write`), or a call of a tool that does not exist (`unknown_tool`).
+
+A **plan gap** is no mistake and stays: a correct result shows a case the plan did not cover, the teacher reports it and revises. That is the target behaviour, and many tasks need it, because the plan is written before the facts are known. In a check with one training task per template and twin role, the reference agent itself had to do it in 19 of 56 templates.
+
+Reasons for the decision:
+
+- **Too rare to matter.** The 27B made a rejected call in 5 of 288 runs without retries (dev, 22 Dec 2026, debug only).
+- **No reliable way to add more.** No paper read tests which share of repaired mistakes is best for agents. The shares used differ widely: about 20% in STeP (arXiv 2505.20023, calculated from its counts), about 67 to 90% in Agent-R (2501.11425), 80% in PALADIN (2509.25238). Taking the mistakes from the small model would mix a second source into the demonstrations of the teacher.
+- **Twins.** A mistake in the clean twin would put a deviation on both sides of the pair.
+
+With the aid `final_check`, a first answer that did not solve the task is a mistake too (`early_answer`), even if the harness's question led to the right result afterwards. Clean demonstrations therefore confirm their answer after the question.
+
+The behaviour is still taught in SFT through injected deviations: an unplanned action replaces the call of the teacher by a wrong one, and an injected failure rejects a call.
+
+**Limitation to state:** STeP performed better with repaired mistakes than without them (0.672 against 0.624 on average), and artificial mistakes transferred poorly to a model's own ones in another study (2512.02389). SFT-only is therefore not trained on real mistakes.
+
+## 3. What each variant trains on
+
+| File | Conditions | Selected trace |
+|---|---|---|
+| `full` | C1, C3, A2 | the first demonstration (§1) |
+| `outcome_only` | A1 | the first free rollout that solved the task, whatever its checks and format look like |
+
+**The main set does not depend on the ablation** (decided by Marius, 25 Dec 2026). `full` holds every pair whose two sides have a demonstration. `outcome_only` holds one trace for each of the same tasks, but some of them have no solved free run yet; `manifest.json` lists them under `outcome_only_missing` and counts what was lost and why. Before A1 is compared with the main condition, both have to be trained on **the same tasks**, so that neither the tasks nor the amount of data explain a difference: either further free runs fill the missing tasks, or both are compared on the shared ones (not decided yet).
+
+**A2** starts from the same SFT model as C3 and differs only in the RL reward: deviations that the model caused itself are not scored. Outcome, clean tasks and injected deviations count in both. For SFT alone there is no such ablation. A2 only shows something if the model still causes deviations itself after SFT, so count them on dev before spending GPU time on it.
+
+A consequence for the interpretation of **A1**: about half of the teacher's free runs that solve the task break the format somewhere (dev, 22 Dec 2026, debug only: 27B solved 262 of 288 runs, 143 were usable). A1 therefore also learns from imperfect formats, and from the few mistakes of the teacher. This is part of what "outcome only" means and has to be stated with the results.
+
+## 4. What gives no loss
+
+| Tokens | Why |
+|---|---|
+| system, ticket, tool results | not written by the model |
+| a call the harness altered (`injected_action`) | the agent did not choose it; the rest of the turn is trained |
+
+This holds for both variants. A message marks an altered call with the key `mask` (`{"calls": [i]}`). The collator finds the text in the rendered conversation, checks that the token ids are the same as without a mask, and fails if it cannot place one.
+
+**Aids of the harness** (`docs/harness-selection.md`). The data contain what the model sees at inference: the chosen system prompt, and the notes the harness appends to the ticket and to tool results (`wire_view`; no loss on them). With `final_check` the harness sends a second user message, and the chat template drops all reasoning before the last user message. One row would therefore lose the loss of the whole episode except its last answer. So such an episode becomes two rows (`training_views`): the first ends with the first answer, the second with the confirmed one, and each turn is trained once, with its reasoning. `manifest.json` counts `traces` and `rows` apart.
+
+The tool schemas are rendered by the chat template (`tools` in each row), as at inference (`docs/agent-format.md`, canonical student rendering).
+
+## 5. How to run
+
+```bash
+WORK=/data/x bash ops/generate_sft.sh            # trial: small pool, 120 training tasks
+WORK=/data/y TRIAL=0 bash ops/generate_sft.sh    # the real run: full pool, all of sft_train
+```
+
+The setup is `config/agent_setup.json`: sampling, aids and the fingerprint of the system prompt (another file: `SETUP=FILE`). The script stops if the prompt in the code is not the chosen one. It hands the same flags to the teacher, to the runs that measure the models and to the dry run, writes them into `version.txt`, and refuses a folder that was started with another setup. Data can be generated with the aids `reminder`, `plan_status`, `final_check` and `examples`; the others keep a state that is lost when the search continues an episode from the middle, so they are refused.
+
+**The teacher samples like every other model.** The search needs different answers from the same state, and temperature 0.6 is expected to give them. If the trial shows many turns that fail in all samples, the number of samples is raised first, not the temperature.
+
+The trial takes the same steps with the same settings as the real run, on fewer tasks.
+
+The same command continues after an interruption. A task that was hit by a server failure is not written and is repeated. The tasks run in rounds over the templates with both twins next to each other, so an unfinished run already holds complete pairs of every template. The script refuses to mix two code versions, pools or setups in one folder.
+
+`RAW_RUNS=1` adds the runs **without** any selection on dev and the WP4 metrics. Only those measure the models: the generated data was selected with the answer key.
+
+`training_pipeline/check_sft_data.py` reports the token lengths. Set `--max-seq-len` of `train_traj.py` so that no trace is dropped, because a dropped trace breaks its pair.
+
+**Half of the training tickets hold a deviation** (decided by Marius, 24 Dec 2026): `docs/deviations.md` §5.
+
+The former three-leg data path (`format_traj_for_training.py`, `build_sft_mix.py`, `derive_db_caps.py`, the ToolACE and AReaL converters, `ops/build_sft_data.sh`) is no longer used: Marius decided on 22 Dec 2026 that every variant trains on the custom domain only.
+
+## 6. Comparison models without plans and checks
+
+Asked for by Marius on 24 Dec 2026: two further versions of the fine-tuned 4B show what the method adds to fine-tuning. Both learn from plain ReAct demonstrations of the same teacher (`--harness react`: no plan and check format, no instructions for it). Only the outcome selects a demonstration, and the later RL reward is the outcome alone.
+
+| Model | File | SFT tickets (full pool) | RL tickets (full pool) |
+|---|---|---|---|
+| full method, for comparison | `full` | 3,982 clean + 3,979 with a deviation | 609 + 609 |
+| ReAct with deviation tickets | `react_twins` | the same | the same |
+| ordinary fine-tuning | `react_clean` | the same 3,982 clean + 3,979 other clean ones | the same 609 + 609 other clean ones |
+
+- **Same number of tickets** (choice of Claude): the amount of data cannot explain a difference. The other clean tickets are the splits `sft_extra_clean` and `rl_extra_clean`. They are drawn after all other splits, which stay as they were. In the full pool 4,167 of the 4,588 have the template of the ticket they replace; eight templates are used up, and there the class (goal-only or detailed) is the same. "Clean" means without a deviation, as everywhere: ordinary scenario facts such as a delay may occur.
+- **Shared runs:** ticket and prompt of a clean task are the same for both models, so one ReAct run serves both.
+- **Order:** the ReAct runs follow the main generation and use the tickets it kept. A ticket the teacher does not solve without plans is dropped with its twin, so these files can be a little smaller than `full`; `manifest.json` counts it.
+- **More distinct tickets:** a pair shows one ticket twice, the replacement is a new ticket. This favours ordinary fine-tuning, so it makes the comparison harder for the method, not easier.
+- **What can be compared:** these models write no plans and no checks. Plan quality and detection cannot be measured for them; task success with and without deviations and its consistency over repeated runs can.
+
+```bash
+R="python sdg_pipeline/db_bahn/rollout.py --generation --solve-only --free-runs 8 --harness react --max-regen 0 ..."
+$R --split sft_train --task-ids-file KEPT_IDS --output react_main.jsonl
+$R --split sft_extra_clean --output react_extra.jsonl
+python data_pipeline/build_react_sft.py --main MAIN/sft --input react_main.jsonl react_extra.jsonl --data POOL --out OUT
+```
+
+`--solve-only` repeats a task until one run solves it and never looks at plans or checks. `ops/lib/setup_flags.py config/agent_setup.json --react` prints the flags: the frozen sampling and `--harness react`. The model then sees the same domain part of the prompt and neither the format nor the rule about the plan (tested). The launch script is still missing.
+
+## 7. Trial, checks and full run in one command
+
+```bash
+tmux new -d -s night "bash ops/night_start.sh > /data/msc/night.log 2>&1"     # H100; the same command continues after a stop or a crash
+cat /data/msc/night/status.txt                                                # what it does now, and the time left
+bash ops/night_run.sh stop                                                    # ends everything incl. the model server
+```
+
+Asked for by Marius on 24 Dec 2026: if the trial shows nothing alarming, the full generation starts without waiting for a person. The script builds both pools, runs the trial (120 tasks), checks it, freezes the full pool (write-protected, `FROZEN` holds commit and hashes) and generates. The runs without selection, the judge and the label page come last and cannot hold up the data.
+
+The limits were fixed before the trial (`LIMITS` in `evaluation/generation_checks.py`, with the numbers they rest on). They judge the data and the machine, never a condition of the thesis. **STOP** ends the run:
+
+| Check | Stops if |
+|---|---|
+| pool | a size is wrong, a ticket stands in training and in dev or test, a pair is split, a held-out deviation is outside test |
+| setup | one task ran with another prompt, rule or sampling than `config/agent_setup.json` |
+| demonstrations | one training example fails when it is graded again from its messages (solved, format, checks, no mistake) |
+| reasoning | less than half of the turns hold any |
+| yield | less than 65% of the tasks usable, less than 40% of the pairs complete, less than half solved at the first try, or less than a quarter usable for a kind of deviation with at least 8 tasks |
+| harness, server | our code failed on more than 2% of the tasks, or the server refused a request in more than 5% |
+| time, disk | the full run would take more than 96 hours, or the disk is too small |
+
+**WARN** (only in `summary.txt`): the same values close to a limit, training examples of 16,384 tokens or more, and a pool that differs from the tested one (`config/frozen_pool.json`). During the full run `rollout.py --stop-below 0.5` ends the generation if less than half of the last 200 tasks became a demonstration.
+
+**Lost tickets.** `evaluation/generation_losses.py --traces WORK/traces_sft.jsonl --data POOL` shows, also during a run, why tickets and pairs were lost (never solved, format, checks, a mistake, no run for the outcome-only set), split by template, kind of deviation, side of the pair and length, and whether dropping them shifts the data.

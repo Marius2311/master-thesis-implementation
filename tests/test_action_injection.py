@@ -1,4 +1,4 @@
-"""Departures as action injection (WP2): the harness alters one of the agent's own calls at a labelled step,
+"""Unplanned actions as action injection (WP2): the harness alters one of the agent's own calls at a labelled step,
 marks it, and the verifier replays the recorded trajectory without injecting again."""
 
 import copy
@@ -33,7 +33,7 @@ def _find(keys, pred):
 
 @pytest.fixture(scope="module")
 def strayed(keys):
-    """A task whose departure is a write for another entity."""
+    """A task whose unplanned action is a write for another entity."""
     return _find(keys, lambda k: len(k["deviations"]) == 1 and k["deviations"][0]["recipe"] == "wrong_argument"
                  and k["deviations"][0]["trigger"]["tool"] in WRITES)
 
@@ -97,7 +97,7 @@ def test_the_stray_write_is_not_the_agents_fault_but_its_own_would_be(tasks, key
     assert res["components"]["db_match"] is False
 
 
-def test_an_agent_that_ignores_the_departure_fails(tasks, keys, strayed):
+def test_an_agent_that_ignores_the_unplanned_action_fails(tasks, keys, strayed):
     """The planned write is missing if the agent does not make up for it."""
     msgs = _roll(tasks, keys, strayed)["messages"]
     i = next(i for i, m in enumerate(msgs) if MARK in m)
@@ -117,7 +117,9 @@ def test_an_injection_that_never_fires_adds_nothing_to_the_target_state(tasks, k
 
 def test_a_swapped_status_change_may_stay_or_be_undone(tasks, keys, dom):
     tid = _find(keys, lambda k: len(k["deviations"]) == 1 and k["deviations"][0]["recipe"] in ("wrong_argument", "entity_swap")
-                and k["deviations"][0]["trigger"]["tool"] == "set_maintenance_status")
+                and k["deviations"][0]["trigger"]["tool"] == "set_maintenance_status"
+                # an order that was completed cannot be set back
+                and k["oracle_calls"][k["deviations"][0]["trigger"]["oracle_step"] - 1]["arguments"]["status"] == "in_progress")
     msgs = _roll(tasks, keys, tid)["messages"]
     assert score_trajectory(tasks[tid], msgs, keys[tid])["score"] == 1.0
     ev = keys[tid]["deviations"][0]["evidence"]

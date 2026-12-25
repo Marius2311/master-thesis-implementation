@@ -24,12 +24,15 @@ from collections import Counter
 
 from agent_format.parser import Action, PlanVersion, Step, Trace, _parse_steps
 from agent_format.spec import IF_RE, strip_think
+from sdg_pipeline.db_bahn.choices import is_valid, with_values
 from evaluation.check_scoring import WRITE_TOOLS     # schedule_maintenance, assign_crew, set_maintenance_status
 
 YES, NO, UNCLEAR = "yes", "no", "unclear"
 
 # the verifier accepts the timetable as a source of the next stop (trajectory_reward._SAME_SOURCE)
 SAME_SOURCE = {"get_train_position": "get_timetable"}
+# a plan that uses the second tool in place of the first is not refuted: whether it works out is for the judge
+MAYBE_INSTEAD = {**SAME_SOURCE, "check_connection": "get_delay"}
 
 _ENTITY_RE = re.compile(r"^(?:(?:ICE|IC|EC|ECE|RJ|EN)\s?\d+|MA-\d+|WO-\d{4}-\d+|[A-Za-z0-9]+-9\d{3}|\d{4}-\d{2}-\d{2}.*|\d{1,2}:\d{2})$")
 _PLACEHOLDER_RE = re.compile(r"\b(?:step|from|result|each|chosen|selected|first|found|same|that|this|new|its|their|earlier|"
@@ -175,7 +178,7 @@ def _judge_steps(steps: list[Step], paths: list[list[dict]], done: frozenset[str
         if cover is None:
             absent = {c["name"] for c in need} - {t for t in {c["name"] for c in need} for s in steps
                                                   if re.search(rf"\b{t}\b", s.action)}
-            absent -= {t for t in absent if any(SAME_SOURCE.get(t, "-") in s.action for s in steps)} | done
+            absent -= {t for t in absent if any(MAYBE_INSTEAD.get(t, "-") in s.action for s in steps)} | done
             problems.append(("missing_tool:" + ",".join(sorted(absent))) if absent else "call_not_covered")
         elif not _in_order(cover, need):
             problems.append("other_order")
@@ -256,6 +259,15 @@ def _unread(tr: Trace, turn: int) -> bool:
     return any(e.code == "unparsed_step_line" and e.turn == turn for e in tr.format_errors)
 
 
+def _planned_choices(steps: list[Step], key: dict) -> dict:
+    """The key with the right values the plan itself states. A plan may name a due date before anything is executed,
+    and in the isolated planning test nothing is executed at all."""
+    stated = [(tool, named) for s in steps for tool, named, _, _ in stated_calls(s.action)]
+    values = [next((n[c["arg"]] for tool, n in stated if tool == c["tool"] and is_valid(c, n.get(c["arg"]))), None)
+              for c in key.get("choices") or []]
+    return with_values(values, key)[0]
+
+
 def plan_quality(tr: Trace, key: dict, twin: dict | None = None) -> tuple[str, str]:
     """Would the first plan solve the task if it were executed as intended?"""
     if not tr.plan_versions:
@@ -263,6 +275,7 @@ def plan_quality(tr: Trace, key: dict, twin: dict | None = None) -> tuple[str, s
     plan = tr.plan_versions[0]
     if any(a.turn < plan.turn for a in tr.actions):
         return NO, "plan_after_action"      # written with knowledge of results: no plan in the sense of §3.2
+    key, twin = _planned_choices(plan.steps, key), twin and _planned_choices(plan.steps, twin)
     return _judge_steps(plan.steps, _with_timetable(initial_paths(key, twin), key), unread=_unread(tr, plan.turn))
 
 
@@ -362,7 +375,7 @@ def revision_missing(tr: Trace, turn: int, dev: dict, key: dict, calls: list[tup
 
 def _tools_of(tr: Trace, turn: int, numbers: set) -> set[str]:
     """All tools named in the steps with these numbers. A step should name one (the parser reports the others as a
-    format error), but a second call that such a step announces is not a departure from the plan."""
+    format error), but a second call that such a step announces does not deviate from the plan."""
     plan = next((v.steps for v in reversed(tr.plan_versions) if v.turn <= turn), [])
     named = [t for s in plan if s.number in numbers for t in _TOOL_RE.findall(s.action)]
     return set(named) if len(named) > len({s.number for s in plan if s.number in numbers}) else set()

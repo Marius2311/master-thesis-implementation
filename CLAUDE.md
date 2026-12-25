@@ -13,9 +13,9 @@ It compares SFT, RL and SFT→RL plus two ablations under equal conditions, in a
 ## Layout
 - `sdg_pipeline/db_bahn/`: world seeding, task templates (`gen_templates*.py`, acted out through `gen_case.py`), deviations and twins (`deviations.py`, `action_injection.py`), pool building and splits (`gen_tasks.py`, sizes in `config/task_pool.yaml`: `--profile small` while coding, `full` only for the real data generation), teacher rollout harness. Spec: `docs/deviations.md`.
 - `sdg_pipeline/db_bahn/tau2_domain/`: the τ² domain (tools, injections, assertions, policy).
-- `agent_format/`: the output format of the target behaviour (O1): spec, the one system-prompt builder for every condition and model, the trace parser. Spec: `docs/agent-format.md`.
+- `agent_format/`: the output format of the target behaviour (O1): spec, the one system-prompt builder for every condition and model, the trace parser. Spec: `docs/agent-format.md`. `harness.py`: optional aids around the loop and their selection, spec `docs/harness-selection.md`.
 - `evaluation/`: the check on dev that the task pool is neither too easy nor too hard (`calibration.py`), the deterministic verifier (`trajectory_reward.py`), the step-by-step scoring of the checks (`check_scoring.py`, spec: `docs/check-scoring.md`), the metrics, the LM judge and the report (`metrics/`, spec: `docs/metrics.md`), the GRPO reward seam, eval reports, benchmark harnesses (`benchmarks/bfcl`, `benchmarks/tau2`).
-- `data_pipeline/`: converting traces into training data and assembling the SFT mix.
+- `data_pipeline/`: training data; `build_sft_variants.py` selects the SFT data of every variant from one teacher run (spec: `docs/training-data.md`).
 - `training_pipeline/`: SFT (LoRA, multi-turn collator) and GRPO on verl.
 - `ops/`: the scripts that launch generation, training and evaluation; they are the source of truth for how runs were started.
 - `config/`: pipeline and GRPO configs. `tests/`: pytest suite, CPU only. `docker/`: images (originally built for the GB10) plus a CPU override.

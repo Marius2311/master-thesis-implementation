@@ -15,7 +15,7 @@ import json
 
 import pytest
 
-from evaluation.trajectory_reward import score_trajectory
+from evaluation.trajectory_reward import missing_facts, score_trajectory
 from tests.db_bahn_helpers import Scenes, copy, env_for, mk_call, oracle_trace
 
 
@@ -624,3 +624,47 @@ def test_the_timetable_is_a_valid_source_for_the_next_stop():
 def test_a_space_before_a_bracket_does_not_make_another_station():
     from evaluation.trajectory_reward import _flat
     assert _flat("St. Gallen (CH)") == _flat("St. Gallen(CH)") != _flat("St. Gallen")
+
+
+# --- 23.12.2026: the same fact in an equivalent form (docs/metrics.md, "Required facts") ---------------------------------
+@pytest.mark.parametrize("fact, text", [
+    ("75 min", "The train is 75 min late."), ("75 min", "It has a 75-minute delay."), ("75 min", "Delay: **75** minutes"),
+    ("75 min", "75mins late"), ("75 min", "It is 1 hour and 15 minutes late."), ("75 min", "delay of 1 h 15 min"),
+    ("60 min", "It is one train, 1 hour late."), ("120 min", "a delay of 2 hours"),
+    ("technical fault on the train", "The cause is a technical fault."),
+    ("technical fault on the train", "It is late due to a Technical Fault on the train."),
+    ("08:05", "It leaves at 8:05."), ("08:05", "It leaves at 08:05:00."), ("ICE 157", "ICE 157, on time"),
+    ("3 on time", "There are **3** on time."), ("suitable", "The person is suitable."),
+])
+def test_23_equivalent_forms_of_a_fact_count(fact, text):
+    assert missing_facts([fact], text) == [], text
+
+
+@pytest.mark.parametrize("fact, text", [
+    ("75 min", "It is 70 minutes late."), ("5 min", "It is 75 min late."), ("15 min", "It is 1 hour 15 minutes late."),
+    ("60 min", "It is 1 hour 15 minutes late."), ("75 min", "The delay is 75."), ("5 min", "It is 1.5 minutes late."),
+    ("120 min", "It is 1.2 hours late."), ("75 min", "It leaves at 08:75 min"), ("30 min", "It is 1.5 hours late."),
+    ("technical fault on the train", "The cause is a signal failure."),
+    ("technical fault on the train", "The cause is a fault."),
+    ("technical fault on the train", "It is not a technical fault."), ("technical fault on the train", "It is not due to a technical fault."), ("technical fault on the train", "There is no technical fault."),
+    ("signal failure", "The cause is a technical fault."), ("signal failure", "a failure of the signals"),
+    ("08:05", "It leaves at 18:05."), ("ICE 157", "ICE 1576 is late."), ("MA-123", "MA-1234"), ("3 on time", "13 on time"),
+    ("suitable", "The person is not suitable."), ("suitable", "unsuitable"), ("reached", "The connection is not reached."),
+    # the phrases of policy rule 7 are agreed words that every model reads; a paraphrase is not one of them
+    ("not possible", "The train cannot be cancelled."), ("not changed", "The order cannot be modified."),
+    ("not found", "There is no such train."), ("needs approval", "A manager has to agree."),
+])
+def test_23b_another_fact_does_not_count(fact, text):
+    assert missing_facts([fact], text) == [fact], text
+
+
+def test_23c_the_verifier_uses_the_equivalent_forms(t2_double_fault):
+    task, key, comm, msgs = t2_double_fault
+    minutes = next(c for c in comm if c.endswith(" min"))
+    n = int(minutes.split()[0])
+    reworded = copy(msgs)
+    reworded[-1]["content"] = reworded[-1]["content"].replace(minutes, f"a {n}-minute delay")
+    assert score_trajectory(task, reworded, key)["score"] == 1.0
+    wrong = copy(msgs)
+    wrong[-1]["content"] = wrong[-1]["content"].replace(minutes, f"a {n + 5}-minute delay")
+    assert not score_trajectory(task, wrong, key)["components"]["communicate"]

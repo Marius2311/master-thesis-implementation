@@ -227,6 +227,8 @@ def stops(recs, traces):
     texts = [[extract_think(m.get("content") or "") for m in r["messages"] if m["role"] == "assistant"] for r in recs]
     cont = [bool(r.get("continued_after_plan")) for r in recs]
     return {"continued_after_plan": sum(cont), "continued_and_solved": sum(c and s for c, s in zip(cont, solved)),
+            "continued_after_revision": sum(bool(r.get("continued_after_revision")) for r in recs),
+            "continued_after_revision_and_solved": sum(bool(r.get("continued_after_revision")) and s for r, s in zip(recs, solved)),
             "stopped_after_plan": sum(plan_only), "without_any_tool_call": sum(not t.actions for t in traces),
             "solved_if_not_stopped": round(sum(going) / len(going), 3) if going else None,
             "foreign_script_visible": sum(any(FOREIGN.search(v) for _, v in t) for t in texts),

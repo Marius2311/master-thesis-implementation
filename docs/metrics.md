@@ -43,8 +43,9 @@ Every metric is a sum of numerators divided by a sum of denominators over the ru
 - Also reported: format validity, late reports, injected deviations never reached, runs with a false alarm, how often a necessary revision is missing or written in a wrong form, how often a run ends right after a report although steps are open, and the accuracy of the named kind (diagnostic only, never scored).
 - **Unreached deviations** are left out of the detection rate and reported separately. This differs on purpose from the reward (`docs/check-scoring.md` §4), where giving up early must not pay.
 - **Groups:** domain, with and without a deviation, task family, kind of deviation, trained and held-out recipes. For a kind or recipe, the deviation metrics only count deviations of that kind.
+- **Matched tickets** (`docs/deviations.md` §6.2): the same tickets without a deviation, once with several right answers and once with a rule that leaves one, compared in pairs within each run; success is also given per rule ("lowest", "highest"). Tickets with only one version among the runs are left out.
 - **Failure causes:** each failed run is assigned to the first point at which the behaviour broke down (no plan, wrong plan, missed deviation, failed revision, unnecessary revision, plan left, cut off, wrong answer, other). A second number counts the runs that contain this breakdown at all.
-- **Uncertainty:** bootstrap with 10,000 draws over tasks. All runs of a task and both twins of a pair are drawn together. A comparison uses the same draws for both sides; it is reliable if the 95% interval excludes zero. No interval is given for fewer than 10 tasks, or where every task has the same value.
+- **Uncertainty:** bootstrap with 10,000 draws over tasks. All runs of a task, both twins of a pair and both versions of a matched ticket are drawn together. A comparison uses the same draws for both sides; it is reliable if the 95% interval excludes zero. No interval is given for fewer than 10 tasks, or where every task has the same value.
 
 ## 3. Rules for plans, revisions and adherence
 
@@ -59,6 +60,7 @@ Every metric is a sum of numerators divided by a sum of denominators over the ru
 - **Necessary** are all changes and all distinct reads of a required tool, except re-reads that only confirm a change.
 - **Undecided** is everything between the two columns, e.g. another order, another value, an additional change, a step in free words, or a second call that one step announces.
 - **What a plan can know:** it is written before the first result. A manipulated task is therefore compared with the path of its unmanipulated twin. As long as the result that decides a condition of the ticket is still to come, a plan or revision for either case is accepted, but one that prepares for neither is not.
+- **Several right answers:** the reference solution first takes over the right values the run chose or the plan states (`docs/deviations.md` §6.1). The judge gets the other right values as a note under the reference solution.
 - **Next stop:** the timetable of the train is accepted in place of its position, with the same two exceptions as in the verifier (`trajectory_reward.py`).
 - **Values:** a placeholder ("id from step 1") fits every value. A stated value that differs is never confirmed.
 - **State of a revision:** reads that already delivered their result need no step.
@@ -100,7 +102,28 @@ Neither the rules nor the judge are trusted without a check. Marius labels 100 c
 
 The first plan of a normal run is also written before any result, so its quality is reported too. The two differ in what they show: the plan of a run is missing when a model acts without writing one, while the planning test shows whether it can plan when asked. The planning test is the measure defined in the Methodology.
 
-## 7. Limits
+## 7. Required facts in the answer
+
+The verifier component `communicate` asks whether the answer states every required fact (`missing_facts` in
+`evaluation/trajectory_reward.py`). Since 23.12.2026 an equivalent form of the same fact counts, because right answers were
+rejected for their wording. The rule was written from answers of the 4B on dev.
+
+| Required | Also accepted | Still rejected |
+|---|---|---|
+| `75 min` | 75 minutes, 75-minute delay, 1 hour 15 minutes, **75** min | 75 without a unit, 70 minutes, 1.5 hours |
+| `technical fault on the train` | technical fault (no other cause of the domain contains it) | no technical fault, a fault |
+| `08:05` | 8:05 | 18:05 |
+
+It also became stricter where the literal check accepted a wrong fact: numbers must be whole ("5 min" no longer passes in "75 min",
+"ICE 157" not in "ICE 1576"), and "not suitable" no longer passes for `suitable`.
+
+The fixed phrases of policy rule 7 ("not possible", "needs approval", "not found", ...) stay literal. Every model is told them, they
+separate outcomes that exclude each other, and a free paraphrase cannot be graded without a judge.
+
+Stored runs keep the grade they got. `evaluation/rescore_heldout.py` regrades a file, `ops/regrade_runs.py` a whole harness
+selection with its decisions.
+
+## 8. Limits
 
 - The rules know one reference solution per branch. How many plans stay undecided depends on the model, so compare plan or revision quality between models only with the judge's answers.
 - The first cause of a failure can be undecided while a plan or revision is undecided; the report counts these runs.

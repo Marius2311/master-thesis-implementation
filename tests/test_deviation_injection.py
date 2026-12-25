@@ -34,7 +34,7 @@ def test_entity_swap_fires_once_and_the_echo_reveals_it(trains):
     env = _env({"recipe": "entity_swap", "tool": "get_timetable", "match": {"train_number": a},
                 "arg": "train_number", "value": b})
     first = env.use_tool("get_timetable", train_number=a)
-    assert first["train_number"] == b                                   # the departure is visible in the echo
+    assert first["train_number"] == b                                   # the other entity is visible in the echo
     assert env.use_tool("get_timetable", train_number=a)["train_number"] == a   # a re-read recovers
 
 

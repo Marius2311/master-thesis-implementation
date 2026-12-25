@@ -11,7 +11,7 @@ Every executed tool call gets a TRUTH, which is then compared with the verdict o
 
 Self-caused deviations (D7) follow from the reference solution alone, never from a guess about the agent:
   own_error     the call returned an error that is no injected deviation; the reference path holds no such error
-  wrong_write   a change the reference solution does not contain (or a second time). Only the FIRST one after the
+  wrong_write   a change that no right solution contains (or a second time). Only the FIRST one after the
                 last known deviation is labelled: what follows from it is its consequence, not a new error.
 A different read is no deviation, because several reads can lead to the same solution.
 
@@ -33,6 +33,7 @@ from collections import Counter
 from agent_format.parser import Action, PlanVersion, Step, Trace, parse_trace
 from agent_format.spec import FOR_EACH_RE, IF_RE
 from sdg_pipeline.db_bahn.action_injection import MARK, call_matches, intended_calls
+from sdg_pipeline.db_bahn.choices import resolve
 
 WRITE_TOOLS = ("schedule_maintenance", "assign_crew", "set_maintenance_status")
 
@@ -176,7 +177,7 @@ def combined_reward(outcome: float, check_score: float, format_valid: bool) -> f
 def score_checks(messages: list[dict], key: dict | None, solved: bool, self_caused: bool = True) -> dict:
     """Scores every check of one episode. solved: the outcome of the task (it decides how a deviation the run never
     reached counts). self_caused=False leaves the agent's own deviations out of the score (ablation A2)."""
-    key = key or {}
+    key = resolve(messages, key)[0]     # another suitable person or date is no wrong change (choices.py)
     tr = parse_trace(messages)
     turns = [m for m in messages if m.get("role") == "assistant"]
     calls = [(t, name, args) for t, m in enumerate(turns) for name, args in intended_calls(m)]
@@ -300,7 +301,7 @@ def score_checks(messages: list[dict], key: dict | None, solved: bool, self_caus
                 if since is not None:
                     st.update(truth="open", why="consequence")
                     continue
-                kind, why = "departure", "wrong_write"
+                kind, why = "unplanned_action", "wrong_write"
         if kind is None:
             continue
         if st["truth"] == "deviation":  # one step holds one deviation

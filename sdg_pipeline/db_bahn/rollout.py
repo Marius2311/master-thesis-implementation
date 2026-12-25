@@ -49,7 +49,7 @@ import re
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -60,9 +60,13 @@ except ImportError:
     mlflow = None
 
 from sdg_pipeline.db_bahn.action_injection import MARK, ActionInjector, intended_calls, strip_marks
+from sdg_pipeline.db_bahn.choices import resolve
 from sdg_pipeline.db_bahn.tau2_domain import get_environment
 from sdg_pipeline.db_bahn.tau2_domain.environment import DATA_DIR
-from agent_format.parser import is_plan_only, turn_results
+from agent_format.harness import (AIDS, FINAL_CHECK, NOTE, ONLY, RESUMABLE, VOTES, action_key, format_fault,
+                                  notes_after_results, opening_note, parse_aids, read_verdict, scored, verifier_requests, vote, wire_view,
+                                  with_prompt_aids)
+from agent_format.parser import is_plan_only, is_revision_only, turn_results
 from agent_format.prompt import build_system_prompt
 from agent_format.spec import CONTINUE_MESSAGE, TOOL_MARKUP_RE
 from data_pipeline.common import load_config
@@ -79,8 +83,8 @@ MAX_TOOL_CONTENT = 4000
 # The system prompt comes from agent_format.prompt.build_system_prompt — ONE builder for every condition,
 # model and backend (decisions D3/O1). text mode: tool signatures + <tool_call> blocks in the prompt;
 # native mode (API backends, --native-tools): tools as the request parameter, same instructions otherwise.
-def system_prompt(env, native: bool) -> str:
-    return build_system_prompt(env.get_policy(), openai_tools(env), "native" if native else "text")
+def system_prompt(env, native: bool, harness: tuple = ()) -> str:
+    return with_prompt_aids(build_system_prompt(env.get_policy(), openai_tools(env), "native" if native else "text"), harness)
 
 
 # home-format tool markup that survived WITHOUT a parsed call (native mode) = a format error, not an answer
@@ -90,17 +94,16 @@ THINK_TAG_RE = re.compile(r"<(?:seed:)?think>|</(?:seed:)?think>|\[THINK\]|\[/TH
 def resolve_teacher(config: dict, api_base=None, model=None) -> dict:
     t = (config.get("teacher") or {}).get("vllm_local", {})
     traj = config.get("trajectory") or {}
-    # wave-3 defaults = the official Qwen3.6 thinking-mode recipe (model card): temp 1.0,
-    # top_p 0.95, top_k 20, min_p 0, presence_penalty 1.5 (the anti-loop knob), thinking ON.
+    # defaults = the sampling of every model and condition (config/agent_setup.json)
     return {"api_base": api_base or t.get("api_base", "http://localhost:8000/v1"),
             "model": model or t.get("model", ""),
             "api_key": t.get("api_key", "token-local"),
             "max_tokens": int(traj.get("max_tokens_per_turn", t.get("max_tokens", 2048))),
-            "temperature": float(traj.get("temperature", 1.0)),
+            "temperature": float(traj.get("temperature", 0.6)),
             "top_p": float(traj.get("top_p", 0.95)),
             "top_k": int(traj.get("top_k", 20)),
             "min_p": float(traj.get("min_p", 0.0)),
-            "presence_penalty": float(traj.get("presence_penalty", 1.5)),
+            "presence_penalty": float(traj.get("presence_penalty", 0.0)),
             "enable_thinking": bool(traj.get("enable_thinking", True)),
             "legacy_stop": bool(traj.get("legacy_stop", False))}
 
@@ -120,7 +123,9 @@ def to_wire(messages: list[dict]) -> list[dict]:
     return out
 
 
-def make_teacher_call(cfg: dict, timeout: float = 600.0):
+def make_teacher_call(cfg: dict, timeout: float = 600.0, seed_key: tuple | None = None):
+    """seed_key (with cfg["seed"]): every request gets its own seed derived from it, so that two settings draw the same
+    random numbers for the same task, sample and turn (paired comparison)."""
     import httpx
     client = httpx.Client(timeout=timeout)
     url = cfg["api_base"].rstrip("/") + "/chat/completions"
@@ -132,6 +137,7 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
         # (vLLM 400s on tools without --enable-auto-tool-choice — exactly the server dependency we avoid).
         # NATIVE (--native-tools): `tools` + tool_choice auto, the server's parsers split calls and reasoning;
         # no `strict` on the tools -> vLLM applies no grammar (same freedom as prompt mode).
+        messages = wire_view(messages, cfg.get("harness") or ())
         payload = {"model": cfg["model"], "messages": to_wire(messages) if native else strip_marks(messages),
                    "temperature": cfg["temperature"], "max_tokens": cfg["max_tokens"],
                    # top_k/min_p are vLLM protocol extensions (accepted at the top level)
@@ -157,13 +163,21 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
             # models whose </think> and <tool_call> are special tokens (Qwen4): the server would drop them from the
             # raw text, and every call would look like a plain answer
             payload.update(skip_special_tokens=False, spaces_between_special_tokens=False)
+        if cfg.get("n", 1) > 1:
+            payload["n"] = cfg["n"]
+        if cfg.get("seed") is not None:
+            from sdg_pipeline.db_bahn.seed_worldstate import rng
+            payload["seed"] = rng(cfg["seed"], "request", *(seed_key or ()), len(call.usage)).randrange(2 ** 31)
         r = client.post(url, json=payload, headers=headers)
         if r.status_code >= 400:  # include the body — vLLM puts the actual reason there
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
         data = r.json()
         usage = data.get("usage") or {}
         call.usage.append((usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0))
-        choice = data["choices"][0]
+        call.candidates = [read_choice(c) for c in data["choices"]]
+        return call.candidates[0]
+
+    def read_choice(choice: dict) -> tuple[str, list[dict], str]:
         msg = choice["message"]
         content = msg.get("content") or ""
         if cfg.get("keep_special_tokens"):
@@ -176,6 +190,7 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0):
             content = f"<think>\n{reasoning}\n</think>\n\n{content}"
         return content, msg.get("tool_calls") or [], choice.get("finish_reason", "")
 
+    call.candidates = []   # all samples of the last request (more than one only with cfg["n"], --harness vote)
     call.usage = []   # (prompt, completion) tokens per request; one closure serves one rollout
     return call
 
@@ -186,6 +201,12 @@ class FatalApiError(RuntimeError):
     request would fail the same way, and error records would be counted as done by a resume."""
 
 
+class ServerUnavailable(RuntimeError):
+    """The model server failed (--generation). Nothing is written for the task, so a resume repeats it; in a run of
+    many hours one crash would otherwise mark thousands of tasks as done and failed."""
+
+
+SERVER_ERROR_STREAK = 5    # tasks in a row that hit a failing server -> stop, exit 3
 API_THINKING = {"type": "adaptive", "display": "summarized"}   # thinking ON (adaptive), summary visible
 API_ERROR_STREAK = 10   # error rollouts in a row (API backend) = systematic outage -> stop without writing them
 _CACHE = {"type": "ephemeral"}                                  # 5-min prompt cache (kept warm by the eval traffic)
@@ -207,7 +228,7 @@ def anthropic_tools(tools: list[dict]) -> list[dict]:
 
 
 def _raw_with_executed(message: dict, blocks: list) -> list:
-    """The raw blocks of a turn; a call the harness altered (WP2 departure) is shown as executed, so the API
+    """The raw blocks of a turn; a call the harness altered (WP2 unplanned action) is shown as executed, so the API
     model sees the same history as every other model. Thinking blocks stay untouched (they are signed)."""
     done = {k["call_id"]: k["executed"] for k in message.get(MARK) or []}
     return [{"type": "tool_use", "id": b.id, "name": done[b.id]["name"], "input": done[b.id]["arguments"]}
@@ -468,6 +489,25 @@ def coerce_xml_args(calls: list[dict], tools: list[dict]) -> list[dict]:
     return calls
 
 
+def read_turn(content: str, server_calls: list[dict], tools: list[dict]) -> tuple[dict, str, list[dict], int, int]:
+    """One sample of the model -> (assistant message, its visible text without parsed calls, calls, unreadable calls,
+    characters after the last call)."""
+    # wave 3: capture the reasoning and store it INLINE (canonical <think> rewrap). The same messages list is the next
+    # turn's context, so prior-turn think stays visible to the teacher — matching both the Qwen template's single-query
+    # behavior and what the student will see in training and at inference.
+    think, visible = extract_think(content)
+    clean, calls, tail_chars = parse_tool_calls(visible, server_calls)
+    if not server_calls:
+        calls = coerce_xml_args(calls, tools)
+    lost, rest = unparsed_calls(visible, calls)
+    if lost:
+        clean = rest
+    assistant = {"role": "assistant", "content": (f"<think>\n{think}\n</think>\n\n" if think else "") + clean}
+    if calls:
+        assistant["tool_calls"] = calls
+    return assistant, clean, calls, lost, tail_chars
+
+
 def openai_tools(env) -> list[dict]:
     return [{"type": "function", "function": t.openai_schema["function"]} for t in env.get_tools()]
 
@@ -481,8 +521,9 @@ _ORACLE_EXPECT = {
     "get_maintenance_status": "the vehicle id and its maintenance orders",
     "get_train_crew": "the crew assigned to the train",
     "get_employee_details": "the employee's role, qualifications and shift",
+    "get_employee_assignments": "the employee's trains today and on the next two days",
     "search_trains": "the matching trains",
-    "search_employees": "the matching employees, smallest id first",
+    "search_employees": "the matching employees",
     "list_maintenance_orders": "the matching maintenance orders",
     "check_connection": "the buffer and whether the connection is reachable",
     "schedule_maintenance": "the created maintenance order",
@@ -565,6 +606,10 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
     def call(messages, tools):
         if broken:
             return (f"Max Muster (MA-99999) is recorded as responsible. {' '.join(comm)}", [], "stop")
+        facts = " ".join(str(c) for c in comm) or "Task done."
+        answer = f"Result: {facts} (details in the tool outputs for {train_number}.)"
+        if messages and messages[-1].get("content") == FINAL_CHECK:
+            return answer, [], "stop"
         i = state["i"]
         if i == 0:
             head = "<plan>\n" + "\n".join(_oracle_step(n + 1, *c) for n, c in enumerate(plan_from(0))) + "\n</plan>\n"
@@ -585,15 +630,15 @@ def make_oracle(task: dict, key: dict, broken: bool = False):
         if i < len(path):
             state["i"] += 1
             return head + tool_block(*path[i]), [], "stop"
-        facts = " ".join(str(c) for c in comm) or "Task done."
-        return head + f"Result: {facts} (details in the tool outputs for {train_number}.)", [], "stop"
+        return head + answer, [], "stop"
 
     return call
 
 
 # --- the multi-turn rollout ------------------------------------------------------------------
 def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_timeout_s: float,
-                resume_messages: list | None = None, native: bool = False, gate=None) -> dict:
+                resume_messages: list | None = None, native: bool = False, gate=None,
+                harness: tuple = (), verifier_call=None) -> dict:
     """One multi-turn rollout, scored by the verifier.
 
     resume_messages (A1 branch-on-failure): if given, the env state is reconstructed by replaying the
@@ -602,6 +647,8 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     gate (--generation, sdg_pipeline/db_bahn/generation.py): checks each turn before it is executed; a rejected
     turn is sampled again, and the episode ends as 'turn_rejected' when the resamples run out. Never in evals.
     native (--native-tools): system prompt without our tools block / format rule.
+    harness: the aids of agent_format/harness.py. `messages` of the result is the scored trajectory; `context` is added
+    when the model saw more than that (turns returned by format_fix). verifier_call: the model behind the aid `verifier`.
     In both modes a turn without a parsed call but with leftover tool markup ends as finish 'tool_format_error',
     not as a final answer; `n_unparsed_calls` counts every unreadable call of the episode, also in turns whose
     other calls were fine. The malformed text stays in the record.
@@ -612,14 +659,18 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     inits = (task.get("initial_state") or {}).get("initialization_actions") or []
     if inits:
         env.run_env_function_calls([EnvFunctionCall.model_validate(a) for a in inits])
-    # WP2 departures: the harness executes another call than the agent wrote at a labelled step. A resumed
+    # WP2 unplanned actions: the harness executes another call than the agent wrote at a labelled step. A resumed
     # prefix already holds its altered calls (as executed), so they are replayed and not altered again.
     injector = ActionInjector(key.get("action_injections"), resume_messages)
     tools = openai_tools(env)
     if resume_messages is None:
-        messages = [{"role": "system", "content": system_prompt(env, native)},
+        messages = [{"role": "system", "content": system_prompt(env, native, harness)},
                     {"role": "user", "content": task["ticket"]}]
+        if note := opening_note(harness):
+            messages[1][NOTE] = note
     else:
+        if stateful := set(harness) - set(RESUMABLE):
+            raise ValueError(f"a resumed rollout does not know the state of {', '.join(sorted(stateful))}")
         messages = [dict(m) for m in resume_messages]  # continue from the verified prefix
         # reconstruct env state: replay the prefix's tool calls (order-faithful)
         for i, m in enumerate(messages):
@@ -652,8 +703,12 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
     finish = "max_turns"
     truncated = False
     tail_total = n_unparsed = 0
-    continued = False
-    for _ in range(max_turns):
+    continued: set[str] = set()     # "plan", "revision": each kind of message is continued once
+    fixed: set[str] = set()         # format_fix: "plan", "check", each returned once
+    # a prefix that holds the final check has used it up
+    aid_log: dict = {"fixes": 0, "final_check": any(m["role"] == "user" and m["content"] == FINAL_CHECK for m in messages),
+                     "votes": [], "verdicts": []}
+    for n_turn in range(max_turns):
         if time.time() - t0 > rollout_timeout_s:
             finish = "timeout"
             break
@@ -667,21 +722,14 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
                 # rollout gracefully (score 0: `completed` is False), keep partial trace, don't abort
                 finish = f"teacher_error:{type(e).__name__}: {str(e)[:120]}"
                 break
-            # wave 3: capture the reasoning and store it INLINE (canonical <think> rewrap). The same
-            # messages list is the next turn's context, so prior-turn think stays visible to the
-            # teacher — matching both the Qwen template's single-query behavior and what the student
-            # will see in training and at inference.
-            think, visible = extract_think(content)
-            clean, calls, tail_chars = parse_tool_calls(visible, server_calls)
-            if not server_calls:
-                calls = coerce_xml_args(calls, tools)
-            lost, rest = unparsed_calls(visible, calls)
-            if lost:
-                clean = rest
-            assistant = {"role": "assistant",
-                         "content": (f"<think>\n{think}\n</think>\n\n" if think else "") + clean}
-            if calls:
-                assistant["tool_calls"] = calls
+            assistant, clean, calls, lost, tail_chars = read_turn(content, server_calls, tools)
+            if "vote" in harness and len(options := getattr(teacher_call, "candidates", [])) > 1:
+                read = [(read_turn(c, sc, tools), f) for c, sc, f in options]
+                ballot = [action_key(t[2], t[3], (is_plan_only(t[1], t[2]) or is_revision_only(t[1], t[2])), f)
+                          for t, f in read]
+                win = vote(ballot)
+                (assistant, clean, calls, lost, tail_chars), fr = read[win]
+                aid_log["votes"].append({"keys": ballot, "chosen": win})
             rejected = bool(gate and gate.rejects(messages, assistant, fr, lost))
             if not rejected:
                 break
@@ -692,6 +740,15 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
             break
         tail_total += tail_chars
         n_unparsed += lost
+        if "format_fix" in harness and calls and fr not in ("length", "refusal") and \
+                (fault := format_fault(messages, assistant, fixed)):
+            # returned before anything is executed: the model sees the turn and the error, the scoring neither of them
+            fixed.add(fault[0])
+            aid_log["fixes"] += 1
+            messages.append({**assistant, ONLY: True})
+            messages += [{"role": "tool", "tool_call_id": tc["id"], ONLY: True,
+                          "content": json.dumps({"error": fault[1]}, ensure_ascii=False)} for tc in calls]
+            continue
         if calls and fr not in ("length", "refusal"):
             injector.apply(assistant)
         messages.append(assistant)
@@ -704,9 +761,12 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
             break
         # the plan alone, without the first call: go on once, the same for every model. The episode stays
         # format-invalid (plan_without_call), so it never becomes training data. With a gate the turn was rejected.
-        if not lost and not continued and is_plan_only(clean, calls) \
-                and not any(m.get("tool_calls") for m in messages):
-            continued = True
+        # The same holds for a new plan without its next call (revision_without_call): it ended 105 of 288 runs of
+        # the untrained 4B on 22 Dec 2026, although steps were still open.
+        acted = any(m.get("tool_calls") for m in messages)
+        what = "revision" if acted else "plan"
+        if not lost and what not in continued and (is_revision_only if acted else is_plan_only)(clean, calls):
+            continued.add(what)
             messages.append({"role": "user", "content": CONTINUE_MESSAGE})
             continue
         if not calls:
@@ -714,6 +774,11 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
                 finish = "tool_format_error"
             else:
                 finish = "final_answer" if clean.strip() else f"empty({fr})"
+            if finish == "final_answer" and "final_check" in harness and not aid_log["final_check"] \
+                    and n_turn < max_turns - 1:
+                aid_log["final_check"], finish = True, "max_turns"
+                messages.append({"role": "user", "content": FINAL_CHECK})
+                continue
             break
         for tc in calls:
             fn = tc["function"]
@@ -724,12 +789,37 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
                 content_s = json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False)
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "content": content_s[:MAX_TOOL_CONTENT]})
+        if harness:
+            verdicts = []
+            if "verifier" in harness:
+                try:
+                    for label, request in verifier_requests(messages):
+                        verdict, reason = read_verdict(verifier_call(request, [])[0])
+                        aid_log["verdicts"].append({"turn": n_turn, "step": label, "verdict": verdict, "reason": reason})
+                        if verdict != "unreadable":
+                            verdicts.append(f"{label}: {verdict}" + (f": {reason}" if verdict == "deviation" and reason else ""))
+                except FatalApiError:
+                    raise
+                except Exception as e:
+                    finish = f"teacher_error:{type(e).__name__}: {str(e)[:120]}"
+                    break
+            if note := notes_after_results(messages, harness, verdicts):
+                messages[-1][NOTE] = note
+    context, messages = messages, scored(messages)
     score = score_trajectory(task, messages, key, cut_off=truncated)
     res = {"messages": messages, "score": score, "finish_reason": finish,
            "truncated": truncated, "degen": degen_stats(messages),
            "roleplay_tail_chars": tail_total, "n_unparsed_calls": n_unparsed,
-           **({"continued_after_plan": True} if continued else {}),
+           **{f"continued_after_{what}": True for what in sorted(continued)},
            "wall_s": round(time.time() - t0, 2)}
+    if harness:
+        res["harness_log"] = aid_log
+    if len(context) > len(messages):
+        res["context"] = context
+    if getattr(verifier_call, "usage", None):   # part of the cost of this setting, listed apart
+        res["verifier_usage"] = {"requests": len(verifier_call.usage),
+                                 "prompt_tokens": sum(p for p, _ in verifier_call.usage),
+                                 "completion_tokens": sum(c for _, c in verifier_call.usage)}
     if hasattr(teacher_call, "api_calls"):  # API backend: per-call token usage (cost) — absent on every other path
         res["api_calls"] = list(teacher_call.api_calls)
     if getattr(teacher_call, "usage", None):   # vLLM: tokens of this rollout, for the cost per usable trace
@@ -765,7 +855,7 @@ def choose_branch_point(messages: list, key: dict) -> list | None:
     """Longest prefix of the rollout that still tracks the gold path (key['oracle_calls']); cut BEFORE the
     first deviation (safe even for a clean-but-wrong WRITE, which has no error observation). Returns the
     message prefix to resume from, or None if there is no matching progress (→ full restart)."""
-    oracle = key.get("oracle_calls") or []
+    oracle = resolve(messages, key)[0].get("oracle_calls") or []
     if not oracle:
         return None
     calls = _agent_calls(messages)
@@ -791,7 +881,7 @@ def choose_harvest_point(messages: list, key: dict) -> list | None:
     NON-MUTATING (a READ, or a WRITE that was rejected/errored) — a mutating WRITE cannot be undone to reach
     the gold state. Returns the prefix (incl. the mistake), or None → fall back to yield-mode. Unlike
     choose_branch_point this also fires on a step-1 divergence (the hard search tails yield-mode can't reuse)."""
-    oracle = key.get("oracle_calls") or []
+    oracle = resolve(messages, key)[0].get("oracle_calls") or []
     if not oracle:
         return None
     calls = _agent_calls(messages)
@@ -884,7 +974,11 @@ def solve_task(task: dict, key: dict, make_call, args, teacher_cfg) -> dict:
     branch_on = getattr(args, "branch_on_fail", False)
 
     native = getattr(args, "native_tools", False)
-    best = run_rollout(task, key, make_call(), args.max_turns, args.rollout_timeout_s, native=native)
+    harness = getattr(args, "harness_aids", ())
+    if harness and (args.max_regen or branch_on):
+        raise ValueError("harness aids need --max-regen 0 and no --branch-on-fail: they are measured on single runs")
+    best = run_rollout(task, key, make_call(), args.max_turns, args.rollout_timeout_s, native=native, harness=harness,
+                       verifier_call=make_call.verifier() if "verifier" in harness else None)
     n_branch = 0
     mode = "direct" if accepted(best) else None
 
@@ -913,6 +1007,27 @@ def solve_task(task: dict, key: dict, make_call, args, teacher_cfg) -> dict:
     best["n_branch_attempts"] = n_branch
     best["recovery_mode"] = mode or ("direct" if accepted(best) else "failed")
     return best
+
+
+def mixed_order(ids: list[str], keys: dict, n: int | None = None) -> list[str]:
+    """The tasks in rounds over the templates, twins next to each other, each round in a fixed random order. With `n`
+    the first n tasks, plus the partner of the last one if the cut would separate a pair."""
+    from sdg_pipeline.db_bahn.seed_worldstate import rng
+    groups: dict[str, list[str]] = {}
+    for t in sorted(ids):
+        groups.setdefault(keys[t].get("pair_id") or t, []).append(t)
+    seen: Counter = Counter()
+    order = []
+    for g in sorted(groups, key=lambda g: (rng(0, "order", g).random(), g)):
+        template = keys[groups[g][0]]["template"]
+        order.append((seen[template], len(order), groups[g]))
+        seen[template] += 1
+    out: list[str] = []
+    for _, _, members in sorted(order):
+        if n and len(out) >= n:
+            break
+        out += members
+    return out
 
 
 def main():
@@ -964,10 +1079,16 @@ def main():
                          "Sonnet 5.5 high / Haiku 5.5 medium, so a later default change can't shift a run)")
     ap.add_argument("--api-max-retries", type=int, default=8,
                     help="--backend anthropic: SDK retries for 429/5xx/529 (exponential backoff, honours retry-after)")
-    ap.add_argument("--order", choices=("task", "round"), default="task",
+    ap.add_argument("--order", choices=("task", "round", "mixed"), default="task",
                     help="schedule: task = all k samples of a task in a row (default, historical); round = sample 0 "
                          "for ALL tasks, then sample 1, ... -> an aborted run (e.g. API balance) leaves r complete "
-                         "rounds over every task (clean pass^r via eval_report --max-sample r); RESUME fills the rest")
+                         "rounds over every task (clean pass^r via eval_report --max-sample r); RESUME fills the rest; "
+                         "mixed = task, but one twin pair of every template after the other, so --n-tasks and an "
+                         "interrupted data generation give complete pairs of every template")
+    ap.add_argument("--harness", default="", metavar="AID[,AID]",
+                    help=f"aids of agent_format/harness.py ({', '.join(AIDS)}); needs --max-regen 0. Recorded in every record")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="send a seed with every request, derived from this number, the task, the sample and the turn")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--max-turns", type=int, default=20)
     ap.add_argument("--max-regen", type=int, default=2, help="re-sample a failed rollout up to N times "
@@ -979,6 +1100,18 @@ def main():
     ap.add_argument("--turn-resamples", type=int, default=3, help="--generation: extra samples per turn")
     ap.add_argument("--gen-segments", type=int, default=8,
                     help="--generation: rollouts per task, counting those continued from a good prefix")
+    ap.add_argument("--solve-only", action="store_true",
+                    help="with --generation: only the free runs, until one solves the task. For demonstrations without plans and "
+                         "checks (--harness react), where nothing but the outcome may select")
+    ap.add_argument("--free-runs", type=int, default=3,
+                    help="--generation: rollouts without any selection, until one solves the task (the data of the "
+                         "outcome-only ablation)")
+    ap.add_argument("--clean-tries", type=int, default=3,
+                    help="--generation: branches per task that replace a mistake of the teacher")
+    ap.add_argument("--stop-below", type=float, default=0.0, metavar="SHARE",
+                    help="--generation: end the run with exit code 4 when less than this share of the last --stop-window tasks "
+                         "became a demonstration, so that a long run does not go on for nothing")
+    ap.add_argument("--stop-window", type=int, default=200)
     ap.add_argument("--branch-on-fail", action="store_true",
                     help="A1: on a failed rollout, keep the gold-path prefix and resample only the tail")
     ap.add_argument("--branch-attempts", type=int, default=2,
@@ -1005,6 +1138,18 @@ def main():
         ap.error("--tool-parser client needs --native-tools and --backend openai")
     if args.generation and args.split == "test":
         ap.error("--generation selects with the answer key and must never touch the test split")
+    try:
+        args.harness_aids = parse_aids(args.harness)
+    except ValueError as e:
+        ap.error(f"--harness: {e}")
+    if args.harness_aids and (args.branch_on_fail or args.max_regen or args.backend != "openai"):
+        ap.error("--harness needs --max-regen 0 and --backend openai, without --branch-on-fail")
+    if args.solve_only and not args.generation:
+        ap.error("--solve-only is a form of --generation")
+    if args.generation and not args.solve_only and (stateful := set(args.harness_aids) - set(RESUMABLE)):
+        ap.error(f"--generation continues episodes from the middle and does not support {', '.join(sorted(stateful))}")
+    if args.generation and args.seed is not None:
+        ap.error("--generation samples a state again to get another answer; with --seed it would get the same one")
     extra_kwargs = None
     if args.chat_template_kwargs:
         try:
@@ -1050,7 +1195,9 @@ def main():
         if not split_ids:
             ap.error(f"no valid task ids in {args.task_ids_file}")
         print(f"task-ids-file: {len(split_ids)} tasks selected (subset of --split {args.split})")
-    if args.n_tasks and args.stratify:
+    if args.order == "mixed":
+        split_ids = mixed_order(split_ids, keys, args.n_tasks)
+    elif args.n_tasks and args.stratify:
         by_tpl = {}
         for tid in split_ids:
             by_tpl.setdefault(keys[tid]["template"], []).append(tid)
@@ -1076,6 +1223,9 @@ def main():
     # resume: skip (task_id, sample_idx) already written
     done = set()
     if out_path.exists():
+        with open(out_path, "rb+") as f:     # a killed run may leave half a line; the next record must not join it
+            if f.seek(0, 2) and (f.seek(-1, 2), f.read(1))[1] != b"\n":
+                f.write(b"\n")
         with open(out_path) as f:
             for line in f:
                 try:
@@ -1121,6 +1271,12 @@ def main():
             teacher_cfg["tool_parser"] = "client"
         if args.keep_special_tokens:
             teacher_cfg["keep_special_tokens"] = True
+        if args.harness_aids:
+            teacher_cfg["harness"] = args.harness_aids
+            if "vote" in args.harness_aids:
+                teacher_cfg["n"] = VOTES
+        if args.seed is not None:
+            teacher_cfg["seed"] = args.seed
     lock = threading.Lock()
     stats = {"n": 0, "verified": 0, "replan": 0, "turns": 0.0,
              "branched": 0, "emergent_rec": 0, "scripted_rec": 0,
@@ -1128,16 +1284,25 @@ def main():
     tmpl_n, tmpl_verified = Counter(), Counter()  # per-template yield (eval breakdown)
     out_f = open(out_path, "a")
 
-    def make_call_for(task, key):
-        """Factory: make_call(temp_bump=0.0) -> a teacher_call closure (oracle ignores temp)."""
+    def make_call_for(task, key, sample=0):
+        """Factory: make_call(temp_bump=0.0) -> a teacher_call closure (oracle ignores temp). make_call.verifier() -> the
+        same model with the same sampling for the aid `verifier`, without tools and without the other aids."""
         if args.dry_run or args.dry_run_broken:
-            return lambda temp_bump=0.0: make_oracle(task, key, broken=args.dry_run_broken)
+            def oracle(temp_bump=0.0):
+                return make_oracle(task, key, broken=args.dry_run_broken)
+            oracle.verifier = lambda: lambda messages, tools: ("VERDICT: ok", [], "stop")
+            return oracle
         def factory(temp_bump=0.0):
             if teacher_cfg.get("backend") == "anthropic":   # no temperature on the API -> nothing to bump
                 return make_anthropic_call(teacher_cfg, timeout=args.request_timeout_s)
             cfg = teacher_cfg if not temp_bump else {**teacher_cfg,
                                                      "temperature": teacher_cfg["temperature"] + temp_bump}
-            return make_teacher_call(cfg, timeout=args.request_timeout_s)
+            return make_teacher_call(cfg, timeout=args.request_timeout_s, seed_key=(task["id"], sample))
+
+        def verifier():
+            cfg = {k: v for k, v in teacher_cfg.items() if k not in ("native_tools", "tool_parser", "harness", "n")}
+            return make_teacher_call(cfg, timeout=args.request_timeout_s, seed_key=(task["id"], sample, "verifier"))
+        factory.verifier = verifier
         return factory
 
     stop, fatal = threading.Event(), []   # FatalApiError: stop scheduling, write nothing for the hit rollouts
@@ -1148,6 +1313,8 @@ def main():
     # wording, 429 storm after all SDK retries, network down): drop the held rows, stop, exit 3 -> RESUME continues.
     brake = teacher_cfg is not None and teacher_cfg.get("backend") == "anthropic"
     pending_err = []
+    server_errors, streak = [], [0]       # --generation: tasks left out because the server failed
+    recent, collapsed = deque(maxlen=max(1, args.stop_window)), []      # --stop-below
 
     def emit(rec, res):
         """Write one record + update the counters (caller holds the lock)."""
@@ -1187,7 +1354,7 @@ def main():
             solve = solve_task
             if args.generation:
                 from sdg_pipeline.db_bahn.generation import solve_generation as solve
-            res = solve(task, key, make_call_for(task, key), args, teacher_cfg)
+            res = solve(task, key, make_call_for(task, key, s), args, teacher_cfg)
         except FatalApiError as e:  # account-level: every further request fails alike -> stop the run cleanly
             with lock:
                 if not fatal:
@@ -1195,6 +1362,14 @@ def main():
                     print(f"  ABBRUCH (API, Account-Ebene): {e}")
                 pending_err.clear()   # held error rows of the same outage are never written
             stop.set()
+            return
+        except ServerUnavailable as e:
+            with lock:
+                server_errors.append(str(e))
+                streak[0] += 1
+                if streak[0] >= SERVER_ERROR_STREAK and not stop.is_set():
+                    print(f"  STOP: {streak[0]} tasks in a row hit a failing server: {e}")
+                    stop.set()
             return
         except Exception as e:  # per-request isolation (trace_capture lesson): never kill the pool
             res = {"messages": [], "finish_reason": f"error:{type(e).__name__}: {str(e)[:200]}",
@@ -1222,13 +1397,15 @@ def main():
                 **({"chat_template_kwargs": teacher_cfg["chat_template_kwargs"]}
                    if teacher_cfg.get("chat_template_kwargs") else {}),
                 **({"tool_mode": "native"} if teacher_cfg.get("native_tools") else {}),
-                **({"tool_parser": "client"} if teacher_cfg.get("tool_parser") == "client" else {})},
+                **({"tool_parser": "client"} if teacher_cfg.get("tool_parser") == "client" else {}),
+                **({"seed": teacher_cfg["seed"]} if teacher_cfg.get("seed") is not None else {})},
+               **({"harness": list(args.harness_aids)} if args.harness_aids else {}),
                "score": sc, "finish_reason": res["finish_reason"],
                "wall_s": res["wall_s"],
                **({"api_calls": res["api_calls"]} if "api_calls" in res else {}),
-               **({"usage": res["usage"]} if "usage" in res else {}),
-               **({"continued_after_plan": True} if res.get("continued_after_plan") else {}),
-               **({"generation": res["generation"]} if "generation" in res else {}),
+               **{k: res[k] for k in ("usage", "verifier_usage", "harness_log", "context") if k in res},
+               **{k: True for k in ("continued_after_plan", "continued_after_revision") if res.get(k)},
+               **({"generation": res["generation"], "attempts": res["attempts"]} if "generation" in res else {}),
                "messages": res["messages"]}
         with lock:
             if brake and str(rec["finish_reason"]).startswith(("teacher_error", "error")):
@@ -1246,7 +1423,14 @@ def main():
             for held in pending_err:       # a non-error rollout followed -> those were isolated errors: keep them
                 emit(*held)
             pending_err.clear()
+            streak[0] = 0
             emit(rec, res)
+            if args.stop_below and args.generation:
+                recent.append(bool((res.get("generation") or {}).get("usable")))
+                if len(recent) == args.stop_window and sum(recent) < args.stop_below * len(recent) and not stop.is_set():
+                    collapsed.append(f"only {sum(recent)} of the last {len(recent)} tasks became a demonstration")
+                    print(f"  STOP: {collapsed[0]}")
+                    stop.set()
 
     try:
         with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
@@ -1263,6 +1447,13 @@ def main():
               f"(keine Fehlerzeilen geschrieben -> RESUME=1 setzt nach der Ursache fort)\n"
               f"  vollstaendige Runden: {rounds} von {args.k} (alle Tasks mit sample_idx < {rounds})"
               + (f" -> eval_report.py --max-sample {rounds}" if 0 < rounds < args.k else ""))
+        sys.exit(3)
+    if collapsed:
+        print(f"\nSTOPPED -> {out_path}: {collapsed[0]}. The same command continues.")
+        sys.exit(4)
+    if server_errors:
+        print(f"\nINCOMPLETE -> {out_path}: {stats['n']} tasks written, {len(todo) - stats['n']} open, because the server "
+              f"failed ({server_errors[-1]}). The same command continues.")
         sys.exit(3)
 
     n = max(1, stats["n"])

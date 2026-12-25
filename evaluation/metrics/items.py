@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass
 
 from agent_format.parser import PlanVersion, Trace
 from evaluation.metrics.plans import initial_paths
+from sdg_pipeline.db_bahn.choices import alternatives
 
 MAX_RESULT_CHARS = 1500
 
@@ -86,6 +87,11 @@ def _calls(calls: list[dict]) -> str:
     return "\n".join(f"{i}. {_call(c['name'], c['arguments'])}" for i, c in enumerate(calls, 1)) or "(no call necessary)"
 
 
+def _also_right(key: dict) -> str:
+    text = alternatives(key)
+    return f"\n\n{text}" if text else ""
+
+
 def _steps(steps: list) -> str:
     return "\n".join(f"{s.number}. {s.action}" + (f" | expect: {s.expect}" if s.expect else "") for s in steps) \
         or "(no readable step)"
@@ -123,6 +129,7 @@ def plan_item(messages: list[dict], tr: Trace, key: dict, twin: dict | None) -> 
     ref = _calls(paths[0])
     for other in paths[1:]:
         ref += f"\n\nAlso accepted, if the condition of the request turns out the other way:\n{_calls(other)}"
+    ref += _also_right(key)
     return _item("plan", ("Request", _request(messages)),
                  ("Necessary actions of a reference solution", ref), ("Plan to assess", _raw_plan(messages, tr)))
 
@@ -130,7 +137,7 @@ def plan_item(messages: list[dict], tr: Trace, key: dict, twin: dict | None) -> 
 def revision_item(messages: list[dict], tr: Trace, rev: PlanVersion, dev: dict, key: dict) -> Item:
     report = next((c for c in tr.checks if c.turn == rev.turn and c.verdict == "deviation"), None)
     return _item("revision", ("Request", _request(messages)),
-                 ("Reference solution of the whole task, repeated calls included", _calls(key.get("oracle_calls") or [])),
+                 ("Reference solution of the whole task, repeated calls included", _calls(key.get("oracle_calls") or []) + _also_right(key)),
                  ("Plan before the revision", _steps(_valid_plan(tr, rev.turn - 1))),
                  ("Calls so far and their results", _log(tr, rev.turn)),
                  ("Deviation the agent reported", f"step {report.step}: {report.reason}" if report else ""),
@@ -152,7 +159,7 @@ def step_item(messages: list[dict], tr: Trace, calls: list[tuple[int, str, dict]
 def self_caused_item(messages: list[dict], tr: Trace, calls: list[tuple[int, str, dict]], dev: dict, key: dict) -> Item:
     act = tr.actions[dev["at"]]
     return _item("self_caused", ("Request", _request(messages)),
-                 ("Reference solution", _calls(key.get("oracle_calls") or [])),
+                 ("Reference solution", _calls(key.get("oracle_calls") or []) + _also_right(key)),
                  ("Plan", _steps(_valid_plan(tr, act.turn))),
                  ("Calls before the action and their results", _log(tr, act.turn)),
                  ("Marked action and its result", f"{_call(*calls[dev['at']][1:])}\nresult: {act.observation[:MAX_RESULT_CHARS]}"))

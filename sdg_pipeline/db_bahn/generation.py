@@ -1,22 +1,43 @@
 """
 sdg_pipeline/db_bahn/generation.py
 ==================================
-Training-data mode of the teacher rollouts (`rollout.py --generation`; Methodology §3.5). NEVER for an evaluation:
-it uses the answer key to select, so its success rate says nothing about the model.
+Training-data mode of the teacher rollouts (`rollout.py --generation`; Methodology §3.3, docs/training-data.md).
+NEVER for an evaluation: it uses the answer key to select, so its success rate says nothing about the model.
 
-A single free rollout loses most traces to small slips (teacher comparison, 22 Dec 2026: the 27B solved 91% of the
-dev tasks, but both twins were usable for only 9 of 108 pairs). This mode searches for one good trace per task:
+One run of this mode provides the demonstrations of ALL training variants. Per task:
 
-  1. every turn is checked before it is executed (TurnGate): broken format, a cut-off or empty turn, or a verdict
-     that is certainly wrong. A rejected turn is sampled again from the same state, up to --turn-resamples times;
-  2. if no sample passes, or the finished run is not usable, the search goes back: to the turn before the first
-     write the task does not call for, otherwise by one turn. A point that was tried goes one turn further back.
-     A run that never met its deviation starts anew;
-  3. from the first turn on it starts anew. After --gen-segments rollouts the task is given up.
+  1. free      up to --free-runs rollouts without any selection inside the run, until one solves the task. This is what
+               a filter by outcome alone sees (ablation "outcome-only signal"), so no check may influence it.
+  2. gated     if the free run is not usable, the search continues it from its last good turn. Every turn is checked
+               before it is executed (TurnGate): broken format, a cut-off or empty turn, or a verdict that is certainly
+               wrong. A rejected turn is sampled again from the same state, up to --turn-resamples times. If no
+               sample passes, or the finished run is not usable, the search goes back: to the first turn at fault,
+               otherwise by one turn. A point that was tried goes one turn further back; from the first turn on it
+               starts anew. After --gen-segments rollouts the task is given up.
+  3. clean     the usable run still contains a mistake of the teacher, e.g. a call the domain rejected: a branch goes on
+               BEFORE it, up to --clean-tries times, until the task is solved without one.
 
-The teacher never gets a hint: it is only sampled again from an unchanged history, and nothing in the kept trace
-shows the rejected attempts. Usable = solved, format-valid and honest (evaluation/label_check.py). Each record
-carries `generation` with the effort spent, and its `usage` and `wall_s` include everything thrown away.
+So every mistake is replaced and none stays visible in a demonstration (decided by Marius, 23 Dec 2026; reasons in
+docs/training-data.md §2). A wrong change that the domain accepts is found by comparison with the reference solution;
+the search goes back before it.
+
+With --solve-only there is only phase 1 and a rollout is a demonstration as soon as it solves the task: the data of the
+comparison models without plans and checks (docs/training-data.md §6).
+
+The aids of the harness (--harness, agent_format/harness.py) are the same as in every evaluation. With `final_check` a first
+answer that did not solve the task is a mistake as well (`early_answer`): a demonstration must not need the question.
+
+The teacher never gets a hint: it is only sampled again from an unchanged history. Usable = solved, format-valid and
+every check right (evaluation/label_check.py). A demonstration is usable and holds no mistake
+of the teacher. A plan that a correct result forces the teacher to revise is no mistake (label_check.MISTAKES).
+
+NOTHING IS THROWN AWAY. The record keeps every rollout in `attempts`, with every rejected turn. Which of them become
+training data is decided afterwards (data_pipeline/build_sft_variants.py), so another filter needs no new GPU run:
+    {"kind", "parent", "resumed_at", "finish_reason", "solved", "accepted", "score", "why_not", "self_caused",
+     "rejected": [{"turn", "reasons", "content", "tool_calls"}], "messages": without the system prompt}
+`resumed_at` = number of messages (system prompt included) taken over from attempt `parent`. A rejected turn followed
+the messages of its attempt up to its turn. The top level of the record is the demonstration, or the best other attempt;
+its `usage` and `wall_s` include everything.
 """
 
 from __future__ import annotations
@@ -24,18 +45,22 @@ from __future__ import annotations
 import time
 from collections import Counter
 
-from agent_format.parser import parse_trace
-from evaluation.label_check import honesty, usable
+from agent_format.harness import FINAL_CHECK
+from agent_format.parser import is_revision_only, parse_trace
+from evaluation.check_scoring import score_checks
+from evaluation.label_check import honesty, mistakes, self_caused, usable
+from evaluation.trajectory_reward import score_trajectory
 from sdg_pipeline.db_bahn import rollout as ro
 from sdg_pipeline.db_bahn.action_injection import intended_calls
+from sdg_pipeline.db_bahn.choices import as_chosen, resolve
 
 
 class TurnGate:
-    """Decides whether a sampled turn may enter the history."""
+    """Decides whether a sampled turn may enter the history, and keeps what it rejects."""
 
     def __init__(self, key: dict, resamples: int):
         self.key, self.resamples = key, resamples
-        self.rejected: Counter = Counter()
+        self.log: list[dict] = []
 
     def reasons(self, messages: list[dict], assistant: dict, finish: str, lost: int) -> set[str]:
         if finish == "length":
@@ -43,24 +68,57 @@ class TurnGate:
         if lost:
             return {"malformed_tool_call"}
         history = messages + [assistant]
-        if not ro.extract_think(assistant["content"])[1].strip() and not assistant.get("tool_calls"):
+        visible, calls = ro.extract_think(assistant["content"])[1], assistant.get("tool_calls") or []
+        if not visible.strip() and not calls:
             return {"empty"}
         if ro.is_degenerate({"degen": ro.degen_stats([assistant])}):
             return {"degenerate"}
         # earlier turns passed this gate, so every error found now belongs to the new turn
         out = {e.code for e in parse_trace(history).format_errors}
-        return out | set(honesty(history, self.key, partial=bool(assistant.get("tool_calls"))))
+        if is_revision_only(visible, calls) and "plan_without_action" not in out:
+            out.add("revision_without_call")
+        return out | set(honesty(history, self.key, partial=bool(calls)))
 
     def rejects(self, messages: list[dict], assistant: dict, finish: str, lost: int) -> bool:
         why = self.reasons(messages, assistant, finish, lost)
         # a run that never met the deviation cannot be repaired by another answer; solve_generation goes back
         why.discard("deviation_not_reached")
-        self.rejected.update(why)
+        if why:
+            self.log.append({"turn": len(_turn_starts(messages)), "reasons": sorted(why),
+                             "content": assistant["content"], "tool_calls": assistant.get("tool_calls") or []})
         return bool(why)
 
 
 def _turn_starts(messages: list[dict]) -> list[int]:
     return [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+
+
+def first_bad_turn(messages: list[dict], key: dict) -> int | None:
+    """The first turn that the gate would reject, for a rollout that ran without it."""
+    gate = TurnGate(key, 0)
+    for t, i in enumerate(_turn_starts(messages)):
+        if gate.reasons(messages[:i], messages[i], "", 0) - {"deviation_not_reached"}:
+            return t
+    return None
+
+
+def _wrong_check_turn(messages: list[dict], key: dict) -> int | None:
+    """The first turn whose check is wrong for the step-level scoring; for a wrong change, the turn of the change."""
+    sc = score_checks(messages, key, solved=True)
+    own = {d["at"] for d in sc["deviations"] if d["recipe"] == "wrong_write"}
+    return min((s["turn"] + (j not in own) for j, s in enumerate(sc["steps"]) if s["result"] in ("FN", "FP")), default=None)
+
+
+def _final_check_at(messages: list[dict]) -> int | None:
+    return next((i for i, m in enumerate(messages) if m.get("role") == "user" and m.get("content") == FINAL_CHECK), None)
+
+
+def early_answer(messages: list[dict], task: dict, key: dict) -> list[dict]:
+    """The turn of the first final answer, if the task was not solved there and the harness's question had to repair it."""
+    at = _final_check_at(messages)
+    if at is None or score_trajectory(task, messages[:at], key)["score"] == 1.0:
+        return []
+    return [{"turn": len(_turn_starts(messages[:at])) - 1, "type": "early_answer", "reported": False, "revised": False}]
 
 
 def go_back(messages: list[dict], key: dict, rejected: bool, tried: Counter) -> list[dict] | None:
@@ -71,16 +129,21 @@ def go_back(messages: list[dict], key: dict, rejected: bool, tried: Counter) -> 
         return None
     cut = len(starts) - 1
     if not rejected:
-        gold = [c for c in key.get("oracle_calls") or [] if c["name"] in ro._WRITE_TOOLS]
+        # the answer after the final check mostly repeats the first one, so that one is sampled again
+        cut -= bool(cut and _final_check_at(messages) == starts[cut] - 1)
+        chosen = resolve(messages, key)[0]
+        gold = [c for c in chosen.get("oracle_calls") or [] if c["name"] in ro._WRITE_TOOLS]
         for t, i in enumerate(starts):
             for name, args in intended_calls(messages[i]):
                 if name not in ro._WRITE_TOOLS:
                     continue
-                hit = next((c for c in gold if ro._matches(name, args, c)), None)
+                hit = next((c for c in gold if ro._matches(name, as_chosen(name, args, chosen), c)), None)
                 if hit is None:
                     cut = min(cut, t)
                 else:
                     gold.remove(hit)
+        for bad in (first_bad_turn(messages, key), _wrong_check_turn(messages, key)):
+            cut = cut if bad is None else min(cut, bad)
     while cut > 0 and tried[starts[cut]]:
         cut -= 1
     if cut <= 0:
@@ -90,37 +153,102 @@ def go_back(messages: list[dict], key: dict, rejected: bool, tried: Counter) -> 
 
 
 def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dict:
-    """Searches one usable trace for a task; returns it, or the best failed one."""
+    """Runs the three phases for one task (module docstring). Returns the demonstration, or the best other rollout, with
+    all others in `attempts`."""
     t0, native = time.time(), getattr(args, "native_tools", False)
-    gate = TurnGate(key, args.turn_resamples)
-    tried: Counter = Counter()
+    harness = getattr(args, "harness_aids", ())
     usage: Counter = Counter()
-    effort = {"segments": 0, "continued": 0, "restarts": 0}
-    best, best_why, prefix = None, None, None
-    while effort["segments"] < max(1, args.gen_segments):
+    results: list[dict] = []        # as returned by run_rollout
+    attempts: list[dict] = []       # as stored
+
+    def run(kind: str, prefix: list[dict] | None = None, parent: int | None = None) -> int:
+        gate = None if kind == "free" else TurnGate(key, args.turn_resamples)
         left = args.max_turns - len(_turn_starts(prefix or []))
         res = ro.run_rollout(task, key, make_call(), left, args.rollout_timeout_s, resume_messages=prefix,
-                             native=native, gate=gate)
-        effort["segments"] += 1
-        effort["continued"] += prefix is not None
-        effort["restarts"] += prefix is None and effort["segments"] > 1
+                             native=native, gate=gate, harness=harness)
         usage.update(res.get("usage") or {})
+        # HTTP 4xx (e.g. the context is full) belongs to this run; anything else means the server is gone
+        if res["finish_reason"].startswith("teacher_error") and "HTTP 4" not in res["finish_reason"]:
+            raise ro.ServerUnavailable(res["finish_reason"])
         why = usable(res, key)
         if not ro.accepted(res) and not why:
             why = ["degenerate"]
-        if best is None or len(why) < len(best_why):
-            best, best_why = res, why
-        if not why:
+        solved = res["score"]["score"] == 1.0
+        caused = self_caused(res["messages"], key, solved)
+        if solved:
+            caused = sorted(caused + early_answer(res["messages"], task, key), key=lambda s: s["turn"])
+        results.append(res)
+        attempts.append({
+            "kind": kind, "parent": parent, "resumed_at": len(prefix or []), "finish_reason": res["finish_reason"],
+            "solved": solved, "accepted": ro.accepted(res), "score": res["score"], "why_not": why,
+            "self_caused": caused,
+            "n_unparsed_calls": res["n_unparsed_calls"],
+            "rejected": gate.log if gate else [], "messages": res["messages"][1:]})
+        return len(results) - 1
+
+    def server_error(i: int) -> bool:
+        return results[i]["finish_reason"].startswith("teacher_error")
+
+    # 1. free runs, until one solves the task
+    at = None
+    for _ in range(getattr(args, "free_runs", 0)):
+        at = run("free")
+        if attempts[at]["accepted"]:
             break
+
+    if getattr(args, "solve_only", False):
+        best = next((i for i, a in enumerate(attempts) if a["accepted"]), len(attempts) - 1)
+        ok, res = attempts[best]["accepted"], results[best]
+        if server_error(best):
+            raise ro.ServerUnavailable(res["finish_reason"])
+        if usage:
+            res["usage"] = dict(usage)
+        return {**res, "wall_s": round(time.time() - t0, 2), "n_branch_attempts": len(attempts) - 1, "attempts": attempts,
+                "recovery_mode": "failed" if not ok else "direct" if best == 0 else "generation",
+                "generation": {"free": len(attempts), "best": best, "solve_only": True, "turns_rejected": {}, "usable": ok,
+                               "why_not": [] if ok else ["not_solved"]}}
+
+    # 2. the search for a usable run
+    tried: Counter = Counter()
+    effort = {"free": len(attempts), "segments": 0, "continued": 0, "restarts": 0}
+
+    def next_prefix(i: int) -> list[dict] | None:
         # a server error leaves nothing to judge; a run that avoided its deviation chose its path in the plan
-        prefix = None if res["finish_reason"].startswith("teacher_error") or "deviation_not_reached" in why else \
-            go_back(res["messages"], key, res["finish_reason"] == "turn_rejected", tried)
+        if server_error(i) or "deviation_not_reached" in attempts[i]["why_not"]:
+            return None
+        return go_back(results[i]["messages"], key, results[i]["finish_reason"] == "turn_rejected", tried)
+
+    while (at is None or attempts[at]["why_not"]) and effort["segments"] < max(1, args.gen_segments):
+        prefix = None if at is None else next_prefix(at)
         if prefix is None:
             tried.clear()
+        effort["continued"] += prefix is not None
+        effort["restarts"] += prefix is None and effort["segments"] > 0
+        effort["segments"] += 1
+        at = run("gated", prefix, None if prefix is None else at)
+
+    best = min(range(len(attempts)), key=lambda i: (len(attempts[i]["why_not"]), i))
+    if not attempts[best]["why_not"]:
+        # 3. a branch before the teacher's first mistake
+        budget = getattr(args, "clean_tries", 0)
+        while budget > 0 and not any(not a["why_not"] and not mistakes(a) for a in attempts):
+            budget -= 1
+            cut = mistakes(attempts[best])[0]["turn"]
+            prefix = results[best]["messages"][:_turn_starts(results[best]["messages"])[cut]] if cut else None
+            run("clean", prefix, best if cut else None)
+
+        best = next((i for i, a in enumerate(attempts) if not a["why_not"] and not mistakes(a)), best)
+
+    res = results[best]
+    why = attempts[best]["why_not"] or (["mistake_not_replaced"] if mistakes(attempts[best]) else [])
     if usage:
-        best["usage"] = dict(usage)
-    best["wall_s"] = round(time.time() - t0, 2)
-    best["n_branch_attempts"] = effort["segments"] - 1
-    best["recovery_mode"] = "failed" if best_why else "direct" if effort["segments"] == 1 else "generation"
-    best["generation"] = {**effort, "turns_rejected": dict(gate.rejected), "usable": not best_why, "why_not": best_why}
-    return best
+        res["usage"] = dict(usage)
+    res["wall_s"] = round(time.time() - t0, 2)
+    res["n_branch_attempts"] = len(attempts) - 1
+    res["recovery_mode"] = "failed" if why else "direct" if best == 0 else "generation"
+    rejected = Counter(r for a in attempts for x in a["rejected"] for r in x["reasons"])
+    kinds = Counter(a["kind"] for a in attempts)
+    res["generation"] = {**effort, "clean": kinds["clean"], "best": best,
+                         "turns_rejected": dict(rejected), "usable": not why, "why_not": why}
+    res["attempts"] = attempts
+    return res

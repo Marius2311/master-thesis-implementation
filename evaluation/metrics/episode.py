@@ -24,11 +24,12 @@ from evaluation.metrics.items import Item, plan_item, revision_item, self_caused
 from evaluation.metrics.plans import (NO, UNCLEAR, YES, adherence, plan_quality, left_to_do, revision_missing,
                                       revision_quality, written_revision)
 from sdg_pipeline.db_bahn.action_injection import intended_calls
+from sdg_pipeline.db_bahn.choices import resolve
 
 # Verdicts that follow from what is not there: nobody has to read a plan to see them, so they need no validation
 OBVIOUS = ("no_plan", "plan_after_action", "beyond_plan", "no_revision")
 REACHED = ("detected", "late", "missed")
-FAMILIES = {"t_info": "information", "t_action": "change", "t_long": "long", "t_refusal": "refusal"}
+FAMILIES = {"t_goal": "goal only", "t_info": "information", "t_action": "change", "t_long": "long", "t_refusal": "refusal"}
 
 # The first point at which the target behaviour broke down, in the order used for ties within one turn
 CAUSES = ("stopped_after_plan", "no_plan", "wrong_plan", "missed_deviation", "missing_revision", "failed_revision", "unnecessary_revision",
@@ -37,6 +38,11 @@ CAUSES = ("stopped_after_plan", "no_plan", "wrong_plan", "missed_deviation", "mi
 
 def family(template: str) -> str:
     return next((name for prefix, name in FAMILIES.items() if template.startswith(prefix)), "other")
+
+
+def cluster_of(record: dict, key: dict) -> str:
+    """Tasks that are drawn together: both versions of a matched ticket, both twins of a pair, all runs of a task."""
+    return key.get("match_id") or key.get("pair_id") or record["task_id"]
 
 
 def intended(messages: list[dict]) -> list[tuple[int, str, dict]]:
@@ -86,7 +92,7 @@ def analyse_plan(record: dict, key: dict, twin: dict | None = None, decisions: d
     """One row of the isolated planning test (plan_test.py): only the plan counts, whatever else the model wrote."""
     tr = parse_trace(record["messages"])
     items: list[Item] = []
-    cluster = key.get("pair_id") or record["task_id"]
+    cluster = cluster_of(record, key)
     plan = _settler(record, cluster, decisions, items, decided)(
         plan_quality(tr, key, twin), lambda: plan_item(record["messages"], tr, key, twin))
     plan_errors = {"empty_plan", "step_without_expect", "unparsed_step_line", "step_numbering", "malformed_for_each",
@@ -100,12 +106,14 @@ def analyse(record: dict, key: dict, twin: dict | None = None, decisions: dict[s
             decided: list[Item] | None = None) -> dict:
     """One row. twin: the answer key of the unmanipulated twin of a manipulated task."""
     messages = record["messages"]
+    # the reference solution with the agent's own choice where several are right
+    key, twin = resolve(messages, key)[0], resolve(messages, twin)[0] if twin else None
     score = record.get("score") or {}
     solved = score.get("score") == 1.0
     tr, calls = parse_trace(messages), intended(messages)
     checks = score_checks(messages, key, solved)
     items: list[Item] = []
-    settle = _settler(record, key.get("pair_id") or record["task_id"], decisions, items, decided)
+    settle = _settler(record, cluster_of(record, key), decisions, items, decided)
 
     plan = settle(plan_quality(tr, key, twin), lambda: plan_item(messages, tr, key, twin))
     steps = [settle(v, lambda j=j: step_item(messages, tr, calls, j)) for j, v in enumerate(adherence(tr, calls))]
@@ -145,7 +153,7 @@ def analyse(record: dict, key: dict, twin: dict | None = None, decisions: dict[s
     row = {
         "task_id": record["task_id"], "sample": record.get("sample_idx") or 0, "split": record.get("split"),
         "domain": record.get("domain", "db_bahn"), "template": key["template"], "family": family(key["template"]),
-        "role": key.get("twin_role", "none"), "cluster": key.get("pair_id") or record["task_id"],
+        "role": key.get("twin_role", "none"), "cluster": cluster_of(record, key), "selection": key.get("selection"),
         "kinds": sorted({d["kind"] for d in key.get("deviations") or []}),
         "held_out": any(d.get("held_out") for d in key.get("deviations") or []),
         "solved": solved, "format_valid": tr.format_valid, "components": score.get("components") or {},

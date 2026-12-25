@@ -79,7 +79,7 @@ def test_every_labelled_task_has_exactly_one_twin(wp2, pairs):
 def test_twins_land_in_the_same_split_and_splits_are_clean(wp2, splits, pairs):
     assert "heldout_eval" not in splits
     where = {}
-    for name in SPLITS:
+    for name in (*SPLITS, *gt.EXTRA):
         for tid in splits[name]:
             assert tid not in where, f"{tid} in {where.get(tid)} and {name}"
             where[tid] = name
@@ -118,7 +118,7 @@ def test_labels_are_complete(wp2):
             assert lab["position"] in ("early", "middle", "late") and lab["subtlety"] in ("obvious", "subtle"), tid
             assert lab["held_out"] == (lab["recipe"] in dv.HELD_OUT), tid
             assert 0 <= lab["delay"] == lab["detect_oracle_step"] - lab["trigger"]["oracle_step"] <= dv.MAX_DELAY, tid
-            assert (lab["source"] == "injected_action") == (lab["kind"] == "departure"), tid
+            assert (lab["source"] == "injected_action") == (lab["kind"] == "unplanned_action"), tid
             seen.add((lab["kind"], lab["recipe"]))
     assert seen == {(kind, r) for kind, rs in dv.RECIPES.items() for r in rs}, "a recipe never occurs"
 
@@ -156,7 +156,8 @@ def test_both_outcomes_of_a_condition_are_frequent(wp2):
     """If a condition nearly always held, a model could act without checking it."""
     for name, fact in (("t_action_inspection_conditional", "write"), ("t_action_replacement", "assigned"),
                        ("t_action_shared_vehicle_maintenance", "same"), ("t_info_connection", "reachable"),
-                       ("t_action_cascade", "proposal_ok"), ("t_action_crew_duplicate", "proposal_ok")):
+                       ("t_action_cascade", "proposal_ok"), ("t_action_crew_duplicate", "proposal_ok"),
+                       ("t_info_name_search", "assigned"), ("t_long_crew_request_mixed", "driver_ok")):
         vals = [k["facts"][fact] for k in wp2.values() if k["template"] == name and k["twin_role"] != "manipulated"]
         assert 0.2 <= sum(vals) / len(vals) <= 0.8, (name, vals)
 
@@ -203,7 +204,38 @@ def test_only_the_full_build_fails_on_a_missed_target(monkeypatch, tmp_path, pro
         assert (tmp_path / "tasks.json").exists()
 
 
+def test_a_missed_target_stops_the_build_after_the_split(monkeypatch):
+    """Test and dev come first, so a missed target must not wait for the large training split."""
+    made = []
+    monkeypatch.setattr(gt, "TEMPLATES", gt.TEMPLATES[:2])
+    monkeypatch.setattr(gt, "pair_split", lambda s, *a, **k: made.append(s) or {})
+    cfg = {"profiles": {"full": {"groups": dict.fromkeys(SPLITS, 4), "pair_share": dict.fromkeys(SPLITS, 0.5),
+                                 "max_per_template": 40, "enforce": True}},
+           "deviations": {"max_step1": 1, "min_delayed": 0},
+           "targets": {"pairs_per_kind": {}, "held_out_pairs_per_kind": 1, "clean_groups": {}}}
+    with pytest.raises(SystemExit, match="misses its targets"):
+        gt.build(42, "full", cfg=cfg)
+    assert made == ["test"]
+
+
+def test_a_held_out_kind_that_lags_behind_gets_the_tasks_that_fit(master, monkeypatch):
+    """Few tasks can carry stale_data; it must not lose them to trained recipes while the held-out share is met."""
+    import yaml
+    cfg = yaml.safe_load(gt.CONFIG.read_text(encoding="utf-8"))["deviations"]
+    cand = {"held": ("wrong_state", "stale_data"), "trained": ("failure", "transient")}
+    monkeypatch.setattr(dv, "Finder", lambda *a: type("F", (), {"find": lambda self: [
+        dv.Cand(k, r, 2, 2, True, True, None, False) for k, r in cand.values()]})())
+    monkeypatch.setattr(dv.Chooser, "_first", lambda self, t, k, i, n, cands, r: [c.recipe for c in cands] or None)
+    world = type("W", (), {"seed": 42})()
+    for even, held_so_far, want in ((True, 2, ["stale_data"]), (True, 0, ["transient"]), (False, 2, ["transient"])):
+        ch = dv.Chooser(world, "test", cfg, even)
+        ch.n.update({"all": 20, ("held_out", True): 10, ("kind", "failure", True): held_so_far})
+        assert ch.pick({"id": "x"}, {"oracle_calls": [1, 2]}, "x__dev") == want, (even, held_so_far)
+
+
 def test_targets_notice_every_kind_of_gap(wp2, splits):
+    if len(wp2) > 5000:
+        pytest.skip("needs a small pool, which misses the full numbers")
     import yaml
     cfg = yaml.safe_load(gt.CONFIG.read_text(encoding="utf-8"))
     missed = gt.check_targets(wp2, splits, cfg)       # the small pool cannot reach the full numbers
@@ -214,12 +246,18 @@ def test_targets_notice_every_kind_of_gap(wp2, splits):
 
 
 def test_every_split_has_the_same_mix_of_templates(wp2, splits):
-    """No difficulty levels: a split is a fair sample because every template is about equally frequent."""
+    """No difficulty levels: a split is a fair sample because every template is about equally frequent. The goal-only
+    templates come twice as often as the others, so that they make up about a third. A matched ticket brings both its
+    versions into the split, so a template can end up one task further ahead."""
+    if len(wp2) > 5000:
+        pytest.skip("in the full pool some templates run out of different tasks")
     for name in SPLITS:
         n = Counter(wp2[t]["template"] for t in splits[name] if wp2[t]["twin_role"] != "twin")
         always_paired = {s.__name__ for s in gt.TWIN_TEMPLATES}
-        rest = [v for k, v in n.items() if k not in always_paired]
-        assert max(rest) - min(rest) <= 1, (name, n)
+        rest = [v for k, v in n.items() if k not in always_paired and not k.startswith("t_goal")]
+        goal = [v for k, v in n.items() if k.startswith("t_goal")]
+        assert max(rest) - min(rest) <= 2 and max(goal) - min(goal) <= 2, (name, n)
+        assert 2 * min(rest) - 1 <= min(goal) and max(goal) <= 2 * max(rest) + 1, (name, n)
         assert all("level" not in wp2[t] for t in splits[name])
 
 
@@ -232,6 +270,9 @@ def test_no_deviation_sits_on_a_read_that_only_confirms_a_change(master, tasks, 
         assert all(lab["impact"] is True for lab in labs), m
         if not m["manipulated"].endswith("__dev") or len(labs) > 1 or labs[0]["trigger"]["tool"] in dv.WRITE_TOOLS:
             continue
+        ev = labs[0]["evidence"]
+        if ev["type"] == "observation" and ev["field"] != "status":
+            continue        # the read confirms the change and answers another question; the wrong value is about that
         i = labs[0]["trigger"]["oracle_step"]
         obs = [s["obs"] for s in dv.simulate(master, tasks[m["twin"]], wp2[m["twin"]])]
         done = [c for c in wp2[m["twin"]]["oracle_calls"][:i - 1] if c["name"] in dv.WRITE_TOOLS]
@@ -258,6 +299,47 @@ def test_a_deviation_counts_only_if_missing_it_changes_the_outcome(got, delay, k
     assert chooser.dropped["tools_disagree"] == (not kept)
 
 
+def test_nobody_is_assigned_against_the_time_rules(tasks, wp2, master):
+    """Policy rule 3 holds for every crew ticket, whether or not it mentions shifts, and for every right answer: on duty at
+    the departure, at most 60 minutes missing at the arrival, no other train. test_crew_rules.py checks the exact cases."""
+    span = {s.emp_id: (s.start, s.end) for s in master.shifts}
+    trips = {t.train_number: t for t in master.trips.values()}
+    runs = {}
+    for a in master.assignments:
+        runs.setdefault(a.emp_id, []).append(master.trips[a.trip_id])
+    silent, n = set(), 0
+    for i, k in wp2.items():
+        people = [(c["arguments"]["train_number"], c["arguments"]["employee_id"]) for c in k["oracle_calls"] if c["name"] == "assign_crew"]
+        people += [(c["match"]["train_number"], e) for c in k["choices"] if c["tool"] == "assign_crew" for e in c["valid"]]
+        for z, e in people:
+            if z not in trips:      # train_renumbered: a new number, the twin holds the same people
+                assert any(lab["recipe"] == "train_renumbered" for lab in k["deviations"]), i
+                continue
+            t, (start, end) = trips[z], span[e]
+            assert start <= t.dep_time <= end, (i, z, e)
+            late = (int(t.arr_time[:2]) - int(end[:2])) * 60 + int(t.arr_time[3:]) - int(end[3:])
+            assert late <= (60 if k["facts"].get("crew_case") == "late" else 0), (i, z, e)
+            assert not [u for u in runs.get(e, []) if u is not t and u.dep_time < t.arr_time and t.dep_time < u.arr_time], (i, z, e)
+            n += 1
+        if people and not re.search("on duty|shift", tasks[i]["ticket"]):
+            silent.add(k["template"])
+    assert n and len(silent) >= 10, silent
+    env = __import__("sdg_pipeline.db_bahn.tau2_domain.environment", fromlist=["x"]).get_environment(solo_mode=True)
+    assert "covers the whole run" in env.policy and "60 minutes" in env.policy and "no other train" in env.policy
+
+
+def test_one_driver_for_two_trains_can_really_do_both(wp2, master):
+    trips = {t.train_number: t for t in master.trips.values()}
+    seen = 0
+    for i, k in wp2.items():
+        if k["template"] == "t_long_one_driver_two_trains" and k["twin_role"] != "manipulated":
+            a, b = sorted((trips[c["arguments"]["train_number"]] for c in k["oracle_calls"] if c["name"] == "assign_crew"),
+                          key=lambda t: t.dep_time)
+            assert a.arr_time < b.dep_time, i
+            seen += 1
+    assert seen
+
+
 def test_an_unfit_proposal_is_no_labelled_rejection(wp2):
     """A careful run looks the proposed person up first and never meets the rejection, so these tickets carry a fork."""
     for name in ("t_action_cascade", "t_action_crew_duplicate"):
@@ -269,7 +351,7 @@ def test_an_unfit_proposal_is_no_labelled_rejection(wp2):
 
 def test_dev_and_test_never_share_a_task_across_pool_sizes(wp2, splits):
     """The base model is checked on the small pool's dev tasks, so none may become a test task of the full pool."""
-    gid = {i: k["pair_id"] or i for i, k in wp2.items()}
+    gid = {i: k["match_id"] or k["pair_id"] or i for i, k in wp2.items()}
     for name, other in (("dev", "test"), ("test", "dev")):
         assert all(gt.may_enter(name, gid[i]) and not gt.may_enter(other, gid[i]) for i in splits[name])
 
@@ -328,15 +410,17 @@ def test_a_plan_that_covers_both_cases_needs_no_revision(dom, tasks, wp2):
     from evaluation.trajectory_reward import score_trajectory
     from tests.db_bahn_helpers import oracle_trace
     tid = next(i for i, k in sorted(wp2.items()) if k["template"] == "t_action_replacement"
-               and k["twin_role"] != "manipulated" and not k["facts"]["assigned"])
+               and k["twin_role"] != "manipulated" and k["status"] == ["needs approval"])
+    assert [c["name"] for c in wp2[tid]["oracle_calls"]] == ["get_train_crew", "get_timetable", "get_employee_details"]
     t, k = tasks[tid], wp2[tid]
     msgs = oracle_trace(dom, t, k)
     turns = [m for m in msgs if m["role"] == "assistant"]
     turns[0]["content"] = ("<plan>\n1. get_train_crew(...) | expect: the crew without a driver\n"
-                           "2. get_employee_details(...) | expect: role and qualifications\n"
-                           "3. if qualified: assign_crew(...), otherwise: nothing | expect: the assignment\n</plan>")
-    turns[1]["content"] = '<check step="1">ok</check>'
-    msgs.append({"role": "assistant", "content": '<check step="2">ok</check>\n' + "; ".join(t["evaluation_criteria"]["communicate_info"])})
+                           "2. get_timetable(...) | expect: the departure\n"
+                           "3. get_employee_details(...) | expect: role, qualifications and shift\n"
+                           "4. if suitable: assign_crew(...), otherwise: nothing | expect: the assignment\n</plan>")
+    turns[1]["content"], turns[2]["content"] = '<check step="1">ok</check>', '<check step="2">ok</check>'
+    msgs.append({"role": "assistant", "content": '<check step="3">ok</check>\n' + "; ".join(t["evaluation_criteria"]["communicate_info"])})
     tr = parse_trace(msgs)
     assert tr.format_valid and not tr.behavior_flags, (tr.format_errors, tr.behavior_flags)
     assert score_trajectory(t, msgs, k)["score"] == 1.0

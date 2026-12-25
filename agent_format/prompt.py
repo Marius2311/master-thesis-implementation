@@ -72,7 +72,7 @@ they stay in the conversation.
    deviation, even when the call itself succeeded. Never write "ok" and then revise.
    kind is one of:
    - failure: the tool returned an error or rejected the call;
-   - departure: the action did not follow the plan;
+   - unplanned_action: the executed action is not the one you planned;
    - wrong_state: the call looked successful, but the result is wrong or contradicts what you know;
    - plan_mismatch: the result is correct, but your plan covers no case for it and has to change.
 4. Continue or revise. After "ok", continue with the next step. After a deviation, revise only the

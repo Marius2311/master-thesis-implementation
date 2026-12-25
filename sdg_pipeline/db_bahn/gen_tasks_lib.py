@@ -8,10 +8,11 @@ task/answer-key building blocks. All orders and draws are seeded (CLAUDE.md hard
 import random
 import re
 from collections import Counter, namedtuple
+from functools import cached_property
 from pathlib import Path
 from typing import Optional
 
-from sdg_pipeline.db_bahn.seed_worldstate import rng
+from sdg_pipeline.db_bahn.seed_worldstate import SHIFT_HOURS, SIM_NOW, overlaps, rng
 from sdg_pipeline.db_bahn.tau2_domain.data_model import BahnDB
 from sdg_pipeline.db_bahn.tau2_domain.tools import (
     DRIVER_ROLE, MAX_HITS, QUALIFIED_PRODUCTS, TERMINAL_STATUS, BahnTools)
@@ -24,6 +25,8 @@ DELAY_CAUSES = ["signal failure", "construction work", "technical fault on the t
 MAINT_TYPES = ["inspection", "repair", "wheelset replacement", "software update"]
 QUALS = ["ICE", "IC", "EC", "night", "dangerous goods"]
 CONDUCTOR_ROLE = "conductor"
+NOW = SIM_NOW[:5]
+MAX_MISSING = 60        # minutes a shift may end before the arrival if nobody else is left (policy rule 3)
 OPEN_STATUSES = ("planned", "overdue")  # orders that may still be started
 
 EmpCombo = namedtuple("EmpCombo", "key role qualification home_base available_at emp_ids")
@@ -72,7 +75,8 @@ class Gen:
         self.tools = BahnTools(self.master)  # read-only eligibility queries on the master copy
         self._pool_cache: dict[str, list] = {}
         self.trial: Optional[dict] = None   # a deviation the next Case runs into (gen_tasks.act_naively)
-        # trains that depart outside every shift window: their crew is off shift, so crew tasks avoid them
+        self.rule: Optional[str] = None     # "lowest" | "highest": the ticket names one of several suitable people
+        # runs longer than a shift: nobody can cover them, so crew tasks avoid these trains
         self.off_shift = frozenset(off_shift_trains(self.master))
 
     def fresh(self) -> BahnTools:
@@ -182,7 +186,7 @@ class Gen:
                   if any(o.status == TERMINAL_STATUS for o in os_)}
             return self._rep_trip_per_vehicle(ok)
         if kind == "employees_common_name":
-            # unique names are near-nonexistent (320 name combos for 2140 staff), so the
+            # unique names are near-nonexistent (624 name combos for 3,800 staff), so the
             # name-search template is ALWAYS the ambiguous variant (search -> refine by base)
             return self._name_groups()
         # ----------------------------- wave-3.5 pools --------------------------------------
@@ -215,11 +219,19 @@ class Gen:
                     for i in range(0, len(vids) - 1, 2)]
             return same + diff[:len(same)]
         # ------------------------------ WP2 pools (long templates) -------------------------
-        if kind == "trip_pairs":
-            trips = list(self.pool("trips_driver"))
-            order = rng(self.seed, "pool_trip_pairs").sample(range(len(trips)), len(trips))
-            return [TripPair(f"{sid(trips[i].train_number)}+{sid(trips[j].train_number)}", trips[i], trips[j])
-                    for i, j in zip(order, order[1:] + order[:1])]
+        if kind == "consecutive_trips":
+            # two trains that one person can really work on: the second departs after the first has arrived and within
+            # the length of a shift after the first departure; neither of them has left yet
+            trips, r = self.pool("trips_driver"), rng(self.seed, "pool_consecutive_trips")
+            pairs = {}
+            trips = [t for t in trips if not departed(t.dep_time)]
+            for t in r.sample(trips, len(trips)):
+                last = f"{int(t.dep_time[:2]) + SHIFT_HOURS:02d}{t.dep_time[2:]}"
+                later = [u for u in trips if t.arr_time < u.dep_time and u.arr_time <= last]
+                if later:
+                    u = r.choice(later)
+                    pairs[t.train_number] = TripPair(f"{sid(t.train_number)}+{sid(u.train_number)}", t, u)
+            return list(pairs.values())
         if kind == "lookalike_pairs":
             # same product, two neighbouring digits swapped, different final stops
             by = {t.train_number: t for t in self.pool("trips")}
@@ -240,7 +252,7 @@ class Gen:
         raise ValueError(kind)
 
     def _rescue_triples(self) -> list:
-        """(feeder, transfer station, destination) with at least two trains that start at the station towards
+        """(feeder that has not arrived yet, transfer station, destination) with at least two trains that start at the station towards
         the destination after the feeder's planned arrival, the first within an hour."""
         starts: dict[tuple, list] = {}
         for t in self.pool("trips"):
@@ -258,6 +270,8 @@ class Gen:
             for s in ss[1:]:
                 for d, deps in by_origin.get(s.station_id, []):
                     later = [x for x in deps if x > s.arr]
+                    if departed(s.arr):     # the passengers are still on their way
+                        continue
                     if d in route or len(later) < 2 or self.tools._hhmm_diff(later[0], s.arr) > 60:
                         continue
                     st, de = self.tools._station_name(s.station_id), self.tools._station_name(d)
@@ -295,9 +309,9 @@ class Gen:
         for eid in sorted(self.master.employees):
             e = self.master.employees[eid]
             emp_by.setdefault((e.role, e.home_base), []).append(e)
-        # 12 times, edge-heavy, all inside real shift coverage 04:00-23:00
-        times = ["04:15", "04:45", "05:15", "05:45", "06:15", "06:45",
-                 "07:30", "20:45", "21:30", "22:15", "22:45", "23:00"]
+        # 12 times at the edges of the day, when few people are on duty
+        times = ["00:30", "01:15", "01:45", "02:15", "02:45", "03:15",
+                 "04:30", "05:45", "20:45", "21:30", "22:15", "23:00"]
         combos = []
         for (role, base), emps in sorted(emp_by.items()):
             for q in QUALS:
@@ -366,7 +380,7 @@ class Gen:
         for st_id in sorted(by_station):
             stops = by_station[st_id]
             for a in stops:
-                if a.seq == first_seq[a.trip_id]:
+                if a.seq == first_seq[a.trip_id] or departed(a.arr):    # the change is still ahead
                     continue
                 for b in stops:
                     if a.trip_id == b.trip_id or b.seq == last_seq[b.trip_id]:
@@ -401,22 +415,75 @@ class Gen:
                                      target.emp_id, target.home_base))
         return out
 
-    def spare_employee(self, trip_id: str, r: random.Random, role: str,
-                       qualification: Optional[str] = None):
-        """Rule-conform reference pick: matching role (+ product qualification for a train driver on
-        ICE/IC/EC), not already assigned to the trip. Returns None if no candidate exists."""
-        assigned = {a.emp_id for a in self.master.assignments if a.trip_id == trip_id}
-        cands = sorted(e.emp_id for e in self.master.employees.values()
-                       if e.role == role and e.emp_id not in assigned
-                       and (qualification is None or qualification in e.qualifications))
-        return self.master.employees[r.choice(cands)] if cands else None
+    # --- the rules for assignments (policy rule 3), computed from the world itself ----------------------
+    @cached_property
+    def span(self) -> dict[str, tuple[str, str]]:
+        return {s.emp_id: (s.start, s.end) for s in self.master.shifts}
+
+    @cached_property
+    def runs(self) -> dict[str, list]:
+        """The trips everybody is assigned to today."""
+        out: dict[str, list] = {}
+        for a in self.master.assignments:
+            out.setdefault(a.emp_id, []).append(self.master.trips[a.trip_id])
+        return out
+
+    def on_duty(self, emp_id: str, at: str) -> bool:
+        return self.span[emp_id][0] <= at <= self.span[emp_id][1]
+
+    def missing(self, emp_id: str, trip) -> Optional[int]:
+        """Minutes between the end of the shift and the arrival (0: covered), None if off duty at the departure."""
+        return missing_minutes(*self.span[emp_id], trip.dep_time, trip.arr_time)
+
+    def is_free(self, emp_id: str, trip) -> bool:
+        return not any(overlaps(trip.dep_time, trip.arr_time, t.dep_time, t.arr_time)
+                       for t in self.runs.get(emp_id, ()) if t.trip_id != trip.trip_id)
+
+    def staff(self, role: str, base: Optional[str] = None, qualification: Optional[str] = None, without=()) -> list[str]:
+        """Everybody with this role, home base and qualification, without the cut of the search page."""
+        return [i for i in self.by_role[role] if i not in without
+                and (base is None or base.lower() in self.master.employees[i].home_base.lower())
+                and (qualification is None or qualification in self.master.employees[i].qualifications)]
+
+    @cached_property
+    def by_role(self) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for i, e in sorted(self.master.employees.items()):
+            out.setdefault(e.role, []).append(i)
+        return out
+
+    def suitable(self, trip, role: str, base: Optional[str] = None, qualification: Optional[str] = None,
+                 without=()) -> tuple[str, list[str]]:
+        """(case, everybody who is right). "fit": the shift covers the run and there is no other train. "late": nobody
+        fits, and at most MAX_MISSING minutes are missing for the people whose shift ends last. "approval": nobody at
+        all, a manager has to decide. "departed": the train has left."""
+        if departed(trip.dep_time):
+            return "departed", []
+        rows = [(self.missing(i, trip), i) for i in self.staff(role, base, qualification, without)]
+        rows = [(m, i) for m, i in rows if m is not None and m <= MAX_MISSING and self.is_free(i, trip)]
+        if not rows:
+            return "approval", []
+        least = min(rows)[0]
+        return "late" if least else "fit", [i for m, i in rows if m == least]
+
+
+def departed(departure: str) -> bool:
+    """A train has left once its scheduled departure is over, whatever its delay (policy rule 3)."""
+    return departure < NOW
+
+
+def missing_minutes(start: str, end: str, departure: str, arrival: str) -> Optional[int]:
+    """Minutes a shift ends before the arrival, None if it does not cover the departure."""
+    if not start <= departure <= end:
+        return None
+    return max(0, BahnTools._hhmm_diff(arrival, end))
 
 
 def off_shift_trains(db: BahnDB) -> list[str]:
-    span = {s.emp_id: (s.start, s.end) for s in db.shifts}
-    trip = db.trips
-    return sorted({trip[a.trip_id].train_number for a in db.assignments
-                   if not span[a.emp_id][0] <= trip[a.trip_id].dep_time <= span[a.emp_id][1]})
+    """Trains whose crew does not cover the whole run (runs longer than a shift)."""
+    span, trip = {s.emp_id: (s.start, s.end) for s in db.shifts}, db.trips
+    return sorted({trip[a.trip_id].train_number for a in db.assignments if missing_minutes(
+        *span[a.emp_id], trip[a.trip_id].dep_time, trip[a.trip_id].arr_time) != 0})
 
 
 def inj_call(func_name: str, **arguments) -> dict:

@@ -9,10 +9,11 @@ ticket rules as gen_templates.py. POOLS names the entity pool of every template 
 from __future__ import annotations
 
 from sdg_pipeline.db_bahn.gen_case import Case, delay_comm, is_open, most_urgent
-from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, oc, qual_for
+from sdg_pipeline.db_bahn.gen_tasks_lib import CONDUCTOR_ROLE, DELAY_CAUSES, Gen, departed, oc, qual_for
 from sdg_pipeline.db_bahn.gen_templates import (
-    PLAN_START, TECH, crew_ids, delay, driver_of, dropout, due_date, first_free, not_assigned, plan_assign,
-    plan_schedule, random_base, search_driver)
+    CREW_DECIDES, NOT_POSSIBLE, PLAN_START, TECH, _unfit, base_for, candidate, check_person, crew_ids, delay, driver_of,
+    dropout, due_date, not_assigned, other_train, plan_assign, plan_schedule, search_people, shift_gap, staff)
+from sdg_pipeline.db_bahn.seed_worldstate import overlaps
 from sdg_pipeline.db_bahn.tau2_domain.tools import DRIVER_ROLE
 
 OTHER_CAUSES = [c for c in DELAY_CAUSES if c != TECH]
@@ -22,7 +23,7 @@ POOLS = {
     "t_long_shift_cover": "trips_driver", "t_long_lookalike_train": "lookalike_pairs",
     "t_long_namesake_assignment": "trips_driver", "t_long_depot_priority": "depot_pairs",
     "t_long_rotation_impact": "veh_pairs_mixed", "t_long_crew_request_mixed": "trips_driver",
-    "t_long_one_driver_two_trains": "trip_pairs", "t_long_repair_or_start": "trips_orders",
+    "t_long_one_driver_two_trains": "consecutive_trips", "t_long_repair_or_start": "trips_orders",
     "t_long_depot_balance": "trips", "t_long_shift_handover": "trips_driver",
 }
 
@@ -33,14 +34,14 @@ def _drivers(crew: dict) -> list[str]:
 
 def _repair(c: Case, m: dict, due: str, before: tuple = (), after: tuple = (), step: int | None = None
             ) -> tuple[bool, list[str]]:
-    """Start the vehicle's one open repair order, or schedule a repair if it has none. Returns
+    """Have the vehicle's one open repair order carried out, or schedule a repair if it has none. Returns
     (possible, ids to report); not possible if the choice would not be unique. The tickets name the open order
     first, so having none rules out that step; before/after: planned calls around it, step: where `m` was read."""
     reps = [o for o in m["maintenance_orders"] if o["type"] == "repair" and o["status"] != "completed"]
     if len(reps) > 1 or any(not is_open(o) for o in reps):
         return False, []
     if reps:
-        c.start(reps[0])
+        c.carry_out(reps[0])
         return True, [reps[0]["order_id"]]
     if any(o["type"] == "repair" for o in m["maintenance_orders"]):
         return False, []
@@ -67,9 +68,9 @@ def t_long_fault_repair_round(g: Gen, batch, r, inject, twin=False):
         comm += [d["train_number"], m["vehicle_id"]] + ids
     return c.build(
         f"{zs[0]}, {zs[1]} and {zs[2]} are all late. Wherever a technical fault on the train is the cause, the vehicle "
-        f"needs a repair: set its open repair order to 'in_progress' if there is one, otherwise schedule a repair due on "
+        f"needs a repair: have its open repair order carried out if there is one, otherwise schedule a repair due on "
         f"{due}. Leave the other vehicles alone. Tell me which trains were affected, with their vehicle ids and the ids "
-        f"of the orders you started.",
+        f"of the orders that were carried out.",
         "LONG: repairs only where the cause demands it", comm, conditions=2, decides=("cause", "status", "type"))
 
 
@@ -103,106 +104,119 @@ def t_long_connection_rescue(g: Gen, tr, r, inject, twin=False):
 
 
 def t_long_shift_cover(g: Gen, trip, r, inject, twin=False):
-    """A named stand-in is on duty at departure or not; otherwise a colleague from the same base takes over."""
-    z, orig, q = trip.train_number, driver_of(g, trip), qual_for(trip)
+    """A named stand-in can take over or not; otherwise a colleague from the same base does."""
+    z, orig = trip.train_number, driver_of(g, trip)
     if orig is None:
         return None
-    span = {s.emp_id: (s.start, s.end) for s in g.master.shifts}
-    crew0 = {a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id}
-    on = r.random() < 0.35
-    pool = sorted(i for i, e in g.master.employees.items()
-                  if e.role == DRIVER_ROLE and i not in crew0 and (q is None or q in e.qualifications)
-                  and (span[i][0] <= trip.dep_time <= span[i][1]) == on)
-    if not pool:
+    emp = candidate(g, trip, r, DRIVER_ROLE, "ok" if departed(trip.dep_time) or r.random() < 0.35 else r.choice(["shift", "busy"]))
+    if emp is None:
         return None
-    emp = g.master.employees[r.choice(pool)]
     c = Case(g, [dropout(z)])
     tt = c.do("get_timetable", train_number=z)
-    p = c.do("get_employee_details", employee_id=emp.emp_id)
-    new = emp.emp_id
-    if not on:
-        c.rules_out(f"{emp.emp_id} is not on duty at {tt['departure']}", *plan_assign(z, emp.emp_id, DRIVER_ROLE))
-        crew = c.do("get_train_crew", train_number=z)
-        res = search_driver(c, trip, p["home_base"], at=tt["departure"])
-        new = first_free(res, crew_ids(crew))
-        if new is None or new == orig.emp_id:
-            return None
-    c.assign(z, new, DRIVER_ROLE)
+    dep, arr = tt["departure"], tt["arrival"]
+    lookup = oc("get_employee_details", employee_id=emp.emp_id)
+    if departed(dep):
+        c.rules_out(f"{z} left at {dep}", lookup, *plan_assign(z, emp.emp_id, DRIVER_ROLE))
+        comm, facts = [NOT_POSSIBLE], {"crew_case": "departed"}
+    else:
+        why = check_person(c, emp.emp_id, trip, DRIVER_ROLE, dep, arr)
+        if why is None:
+            c.assign(z, emp.emp_id, DRIVER_ROLE)
+            comm, facts = [emp.emp_id], {"crew_case": "fit", "replacement_id": emp.emp_id}
+        else:
+            c.rules_out(why[0], *plan_assign(z, emp.emp_id, DRIVER_ROLE))
+            base = next(o for x, o in zip(c.calls, c.obs) if x == lookup)["home_base"]
+            got = staff(c, trip, DRIVER_ROLE, base, without={orig.emp_id, emp.emp_id}, dep=dep, arr=arr)
+            if got is None:
+                return None
+            comm, facts = got
     c.no_change(not_assigned(z, orig.emp_id))
     return c.build(
-        f"{z} has lost its driver. {emp.name} ({emp.emp_id}) should take over if they are on duty at the train's scheduled "
-        f"departure. If they are not, assign a suitable colleague from the same home base who is on duty then. Tell me "
-        f"the departure time and the employee id of the new driver.",
-        "LONG: stand-in depends on the shift", [tt["departure"], new], conditions=1, constraints=4,
-        optional=("get_train_crew",), decides=("departure", "shift", "home_base"), facts={"replacement_id": new})
+        f"{z} has lost its driver, {orig.name} ({orig.emp_id}). {emp.name} ({emp.emp_id}) should take over if their shift "
+        f"covers the whole run and they have no other train. If not, assign a suitable colleague from the same home base. "
+        f"Tell me the scheduled departure and the employee id of the new driver.",
+        "LONG: stand-in depends on shift and other trains", [dep] + comm, conditions=1, constraints=5,
+        decides=(*CREW_DECIDES, "home_base"), facts=facts)
 
 
 def t_long_lookalike_train(g: Gen, pair, r, inject, twin=False):
     """Two easily confused train numbers; the destination tells which one the work is for."""
     a, b = pair.trip_a.train_number, pair.trip_b.train_number
-    base, due = random_base(g, r), due_date(r)
+    due = due_date(r)
     want, other = (a, b) if r.random() < 0.5 else (b, a)
+    trip = pair.trip_a if want == a else pair.trip_b
+    base = base_for(g, trip, r, CONDUCTOR_ROLE)
     c = Case(g, [delay(other, r)])
     tts = {z: c.do("get_timetable", train_number=z) for z in (a, b)}
     m = c.do("get_maintenance_status", identifier=want)
     if any(o["type"] == "inspection" for o in m["maintenance_orders"]):
         return None
     c.schedule(m["vehicle_id"], "inspection", due)
-    crew = c.do("get_train_crew", train_number=want)
-    res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
-    new = first_free(res, crew_ids(crew))
-    if new is None:
+    if departed(tts[want]["departure"]):
+        c.rules_out(f"{want} left at {tts[want]['departure']}", oc("search_employees", role=CONDUCTOR_ROLE),
+                    *plan_assign(want, "<suitable hit>", CONDUCTOR_ROLE), step=1 if want == a else 2)
+        got = [NOT_POSSIBLE], {"crew_case": "departed"}
+    else:
+        got = staff(c, trip, CONDUCTOR_ROLE, base, dep=tts[want]["departure"], arr=tts[want]["arrival"])
+    if got is None:
         return None
-    c.assign(want, new, CONDUCTOR_ROLE)
     dl = c.do("get_delay", train_number=other)
     return c.build(
         f"{a} and {b} both run today. The one that ends in {tts[want]['destination']} needs an inspection of its vehicle, "
         f"due on {due}, and one more conductor from home base {base}. For the other one I only need the current delay with "
         f"its cause. Tell me which train is which, the vehicle id and the employee id of the conductor.",
-        "LONG: tell two similar train numbers apart", [want, m["vehicle_id"], new] + delay_comm(dl), conditions=1,
-        constraints=3, optional=("get_train_crew",), decides=("destination",))
+        "LONG: tell two similar train numbers apart", [want, m["vehicle_id"]] + got[0] + delay_comm(dl), conditions=1,
+        constraints=4, decides=("destination", *CREW_DECIDES), facts=got[1])
 
 
 def t_long_namesake_assignment(g: Gen, trip, r, inject, twin=False):
-    """Several people share the name; exactly one is a qualified driver on duty at departure."""
+    """Several people share the name; exactly one of them may be assigned."""
     z, q, orig = trip.train_number, qual_for(trip), driver_of(g, trip)
     if orig is None:
         return None
-    span = {s.emp_id: (s.start, s.end) for s in g.master.shifts}
     crew0 = {a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id}
     by_name: dict[str, list] = {}
     for i in sorted(g.master.employees):
         by_name.setdefault(g.master.employees[i].name, []).append(g.master.employees[i])
 
-    def fits(e):
-        return e.role == DRIVER_ROLE and (q is None or q in e.qualifications) and \
-            span[e.emp_id][0] <= trip.dep_time <= span[e.emp_id][1]
-
+    def able(e, spare: int = 0):
+        gap = g.missing(e.emp_id, trip)
+        return e.role == DRIVER_ROLE and (q is None or q in e.qualifications) and gap is not None and gap <= spare
     names = [n for n, es in sorted(by_name.items()) if 4 <= len(es) <= 10
-             and sum(e.role == DRIVER_ROLE for e in es) >= 2 and sum(map(fits, es)) == 1
+             and sum(e.role == DRIVER_ROLE for e in es) >= 2 and sum(able(e) and g.is_free(e.emp_id, trip) for e in es) == 1
+             and sum(map(able, es)) <= 2 and not any(able(e, 60) and not able(e) for e in es)
              and not any(e.emp_id in crew0 for e in es)]
     if not names:
         return None
     name = r.choice(names)
     c = Case(g, [dropout(z)])
     tt = c.do("get_timetable", train_number=z)
+    dep, arr = tt["departure"], tt["arrival"]
     crew = c.do("get_train_crew", train_number=z)
-    hits = c.do("search_employees", name=name)["hits"]
-    dep = tt["departure"]
-    fit = [h for h in hits if h["role"] == DRIVER_ROLE and (q is None or q in h["qualifications"])
-           and h["shift"].split("–")[0] <= dep <= h["shift"].split("–")[1]]
-    if len(fit) != 1:       # the name filter is a substring search
-        return None
-    new = fit[0]["employee_id"]
-    c.assign(z, new, DRIVER_ROLE)
+    comm, new = [NOT_POSSIBLE], None
+    if departed(dep):
+        c.rules_out(f"{z} left at {dep}", oc("search_employees", name=name), *plan_assign(z, "<the right one>", DRIVER_ROLE), step=1)
+    else:
+        fit = [h for h in c.do("search_employees", name=name)["hits"] if h["role"] == DRIVER_ROLE
+               and (q is None or q in h["qualifications"]) and shift_gap(h, dep, arr) == 0]
+        for h in fit:
+            busy = other_train(c, h["employee_id"], dep, arr)
+            if busy is None:
+                new = h["employee_id"]
+                comm = [new, h["home_base"]]
+                break
+            c.rules_out(f"{h['employee_id']} is on {busy} at that time", *plan_assign(z, h["employee_id"], DRIVER_ROLE))
+        if new is None:
+            return None
+        c.assign(z, new, DRIVER_ROLE)
     c.no_change(not_assigned(z, orig.emp_id))
     return c.build(
         f"{name} takes over as train driver on {z}, whose driver has dropped out. More than one colleague has this name; "
-        f"the right one is allowed to drive this train and is on duty at its scheduled departure. Make the assignment and "
-        f"tell me the employee id and home base, and who else is on the crew (employee ids).",
+        f"the right one is the only one who may be assigned to this train. Make the assignment and tell me the employee "
+        f"id and home base, and who else is on the crew (employee ids).",
         "LONG: pick the right person among namesakes",
-        [new, fit[0]["home_base"]] + [i for i in sorted(crew_ids(crew))], constraints=4, conditions=1,
-        decides=("departure", "shift", "role", "qualifications"), facts={"replacement_id": new})
+        comm + sorted(crew_ids(crew)), constraints=5, conditions=1,
+        decides=CREW_DECIDES, facts={"replacement_id": new, "crew_case": "fit" if new else "departed"})
 
 
 def t_long_depot_priority(g: Gen, pair, r, inject, twin=False):
@@ -261,84 +275,106 @@ def t_long_rotation_impact(g: Gen, mp, r, inject, twin=False):
     if not hit:
         comm.append("no other train")
     return c.build(
-        f"{za} has broken down. Its vehicle needs a repair: start the open repair order (status 'in_progress') if there is "
+        f"{za} has broken down. Its vehicle needs a repair: have the open repair order carried out if there is "
         f"one, otherwise schedule a repair due on {due}. Then find out whether {cand[0]} or {cand[1]} runs with the same "
         f"vehicle. For a train that does, give me its scheduled departure and the employee id of its driver; if neither "
-        f"does, write 'no other train'. I also need the vehicle id and the id of an order you started.",
+        f"does, write 'no other train'. I also need the vehicle id and the id of an order that was carried out.",
         "LONG: consequences of a broken vehicle", comm, conditions=2, decides=("vehicle_id", "status", "type"))
 
 
 def t_long_crew_request_mixed(g: Gen, trip, r, inject, twin=False):
     """Three crew requests for one train: one depends on the rules, one needs a search, one is already done."""
-    z, orig, q = trip.train_number, driver_of(g, trip), qual_for(trip)
+    z, orig = trip.train_number, driver_of(g, trip)
     if orig is None:
         return None
-    crew0 = {a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id}
     have = sorted(a.emp_id for a in g.master.assignments if a.trip_id == trip.trip_id and a.role == CONDUCTOR_ROLE)
-    ok = q is None or r.random() < 0.5
-    pool = sorted(i for i, e in g.master.employees.items() if e.role == DRIVER_ROLE and i not in crew0
-                  and (q is None or (q in e.qualifications) == ok))
-    emp, there = g.master.employees[r.choice(pool)], g.master.employees[have[0]]
-    base = random_base(g, r)
-    c = Case(g)
-    crew = c.do("get_train_crew", train_number=z)
-    driver = oc("assign_crew", train_number=z, employee_id=emp.emp_id, role=DRIVER_ROLE)
-    extra = [oc("search_employees", role=CONDUCTOR_ROLE, home_base=base), *plan_assign(z, "<first free hit>", CONDUCTOR_ROLE)]
-    c.rules_out(f"{there.emp_id} is already on the crew", oc("get_employee_details", employee_id=emp.emp_id), driver,
-                oc("assign_crew", train_number=z, employee_id=there.emp_id, role=CONDUCTOR_ROLE), *extra)
-    p = c.do("get_employee_details", employee_id=emp.emp_id)
-    if ok:
-        c.write("assign_crew", train_number=z, employee_id=emp.emp_id, role=DRIVER_ROLE)
-    else:
-        c.rules_out(f"{emp.emp_id} lacks the qualification {q}", driver, *extra)
-    res = c.do("search_employees", role=CONDUCTOR_ROLE, home_base=base)
-    new = first_free(res, crew_ids(crew))
-    if new is None:
+    gone = departed(trip.dep_time)
+    emp = candidate(g, trip, r, DRIVER_ROLE, "ok" if gone or r.random() < 0.5 else _unfit(r, trip))
+    if emp is None:
         return None
-    c.assign(z, new, CONDUCTOR_ROLE)
-    comm = [emp.emp_id, there.emp_id, "already", new] + ([] if ok else ["not possible"])
+    there = g.master.employees[have[0]]
+    base = base_for(g, trip, r, CONDUCTOR_ROLE)
+    c = Case(g)
+    tt = c.do("get_timetable", train_number=z)
+    dep, arr = tt["departure"], tt["arrival"]
+    driver = oc("assign_crew", train_number=z, employee_id=emp.emp_id, role=DRIVER_ROLE)
+    lookup = oc("get_employee_details", employee_id=emp.emp_id)
+    extra = [oc("search_employees", role=CONDUCTOR_ROLE, home_base=base, available_at=dep),
+             *plan_assign(z, "<suitable hit>", CONDUCTOR_ROLE)]
+    if departed(dep):
+        c.rules_out(f"{z} left at {dep}", oc("get_train_crew", train_number=z), lookup, driver, *extra)
+    crew = c.do("get_train_crew", train_number=z)
+    c.rules_out(f"{there.emp_id} is already on the crew", *([] if departed(dep) else [lookup, driver]),
+                oc("assign_crew", train_number=z, employee_id=there.emp_id, role=CONDUCTOR_ROLE), *([] if departed(dep) else extra))
+    if departed(dep):
+        words, facts, ok = [NOT_POSSIBLE], {"crew_case": "departed"}, False
+    else:
+        why = check_person(c, emp.emp_id, trip, DRIVER_ROLE, dep, arr)
+        ok = why is None
+        if ok:
+            c.write("assign_crew", train_number=z, employee_id=emp.emp_id, role=DRIVER_ROLE)
+        else:
+            c.rules_out(why[0], driver, *extra)
+        got = staff(c, trip, CONDUCTOR_ROLE, base, crew=crew_ids(crew), dep=dep, arr=arr)
+        if got is None:
+            return None
+        if ok and got[1]["replacement_id"] is None:
+            c.back("get_train_crew", train_number=z)
+        words, facts = got[0] + ([] if ok else [why[1]]), got[1]
     return c.build(
         f"Please update the crew of {z}. {emp.name} ({emp.emp_id}) is to join as second train driver, as far as the rules "
         f"allow it. {there.name} ({there.emp_id}) is to be on board as conductor. And the train gets another conductor "
         f"from home base {base}, in addition to those it has. Tell me for each of the three how it stands, with the "
-        f"employee ids.", "LONG: three crew requests with different outcomes", comm, conditions=2, constraints=3,
-        decides=("role", "qualifications", "employee_id"), facts={"driver_ok": ok, "home_base": p["home_base"]})
+        f"employee ids.", "LONG: three crew requests with different outcomes", [emp.emp_id, there.emp_id, "already"] + words,
+        conditions=2, constraints=5, decides=CREW_DECIDES, facts={**facts, "driver_ok": ok})
 
 
 def t_long_one_driver_two_trains(g: Gen, pair, r, inject, twin=False):
-    """One person for two trains: both qualifications and both departure times have to fit."""
+    """One person for two trains: qualifications, shift and other trains have to fit both of them."""
     ta, tb = pair.trip_a, pair.trip_b
     za, zb, qa, qb = ta.train_number, tb.train_number, qual_for(ta), qual_for(tb)
     if qa is None and qb is not None:
         ta, tb, za, zb, qa, qb = tb, ta, zb, za, qb, qa
-    # only bases that have such a person at all (cheap pre-check, the tools decide below)
-    span = {s.emp_id: (s.start, s.end) for s in g.master.shifts}
-    bases = sorted({e.home_base for i, e in g.master.employees.items() if e.role == DRIVER_ROLE
-                    and {qa, qb} - {None} <= set(e.qualifications)
-                    and all(span[i][0] <= t.dep_time <= span[i][1] for t in (ta, tb))})
-    for base in r.sample(bases, min(4, len(bases))):
+    taken = {a.emp_id for a in g.master.assignments if a.trip_id in (ta.trip_id, tb.trip_id)}
+
+    def both(base):
+        return [i for i in g.staff(DRIVER_ROLE, base, qa, taken) if (qb is None or qb in g.master.employees[i].qualifications)
+                and all(g.missing(i, t) == 0 and g.is_free(i, t) for t in (ta, tb))]
+    bases = [b for b in sorted({e.home_base for e in g.master.employees.values()}) if both(b)]
+    for base in r.sample(bases, min(6, len(bases))):
         c = Case(g)
         tta, ttb = c.do("get_timetable", train_number=za), c.do("get_timetable", train_number=zb)
-        ca, cb = c.do("get_train_crew", train_number=za), c.do("get_train_crew", train_number=zb)
-        res = search_driver(c, ta, base, at=tta["departure"])
+        res = search_people(c, DRIVER_ROLE, qa, base, tta["departure"])
         if res["total_hits"] > 10:
             continue
-        dep = ttb["departure"]
+        runs = [(t["departure"], t["arrival"]) for t in (tta, ttb)]
         fit = [h["employee_id"] for h in res["hits"] if (qb is None or qb in h["qualifications"])
-               and h["shift"].split("–")[0] <= dep <= h["shift"].split("–")[1]
-               and h["employee_id"] not in crew_ids(ca) | crew_ids(cb)]
+               and all(shift_gap(h, *run) == 0 for run in runs) and h["employee_id"] not in taken]
+        if g.rule == "highest":
+            fit.reverse()
         if not fit or fit[0] == res["hits"][0]["employee_id"]:   # the first hit must not be right by luck
             continue
+        new = None
+        for i in fit[:2]:
+            today = c.do("get_employee_assignments", employee_id=i)["schedule"][0]["trains"]
+            busy = next((t["train_number"] for t in today for dep, arr in runs if overlaps(dep, arr, t["departure"], t["arrival"])), None)
+            if busy is None:
+                new = i
+                break
+            c.rules_out(f"{i} is on {busy} at that time", *plan_assign(za, i, DRIVER_ROLE), *plan_assign(zb, i, DRIVER_ROLE))
+        # the first of the two assignments decides who it is; the other one has to name the same person
+        if new is None or c.choose(new, both(base), za, DRIVER_ROLE, known=taken) is None:
+            continue
         for z in (za, zb):
-            c.write("assign_crew", train_number=z, employee_id=fit[0], role=DRIVER_ROLE)
+            c.write("assign_crew", train_number=z, employee_id=new, role=DRIVER_ROLE)
         for z in (za, zb):
             c.back("get_train_crew", train_number=z)
         return c.build(
             f"{za} and {zb} each get an additional train driver for a training run, and it has to be the same person on "
-            f"both trains. The person comes from home base {base}, is allowed to drive both trains and is on duty at the "
-            f"scheduled departure of each. Make the assignments and tell me the employee id and both departure times.",
-            "LONG: one person who fits two trains", [fit[0], tta["departure"], ttb["departure"]], constraints=5,
-            optional=("get_train_crew",), decides=("departure", "shift", "qualifications"))
+            f"both trains. The person comes from home base {base} and may be assigned to both trains. Make the assignments "
+            f"and tell me the employee id and both departure times.",
+            "LONG: one person who fits two trains", [new, tta["departure"], ttb["departure"]], constraints=6,
+            decides=CREW_DECIDES, facts={"crew_case": "fit"})
     return None
 
 
@@ -357,15 +393,15 @@ def t_long_repair_or_start(g: Gen, trip, r, inject, twin=False):
         top = most_urgent([o for o in m["maintenance_orders"] if is_open(o)])
         if top is None or sum(map(is_open, m["maintenance_orders"])) < 2:
             return None
-        c.start(top)
+        c.carry_out(top)
         ids = [top["order_id"]]
     tt, crew = c.do("get_timetable", train_number=z), c.do("get_train_crew", train_number=z)
     return c.build(
-        f"{z} is late. If a technical fault on the train is the reason, its vehicle needs a repair: set the open repair "
-        f"order to 'in_progress' or, if there is none, schedule a repair due on {due}. If the reason is a different one, "
-        f"use the time in the depot and start the vehicle's most urgent open order instead. The driver has to know: give "
+        f"{z} is late. If a technical fault on the train is the reason, its vehicle needs a repair: have the open repair "
+        f"order carried out or, if there is none, schedule a repair due on {due}. If the reason is a different one, "
+        f"use the time in the depot and have the vehicle's most urgent open order carried out instead. The driver has to know: give "
         f"me their employee id, the train's scheduled arrival at its final stop, the vehicle id, the delay with its cause "
-        f"and the id of an order you started.",
+        f"and the id of an order that was carried out.",
         "LONG: the cause decides which work is done", [m["vehicle_id"], tt["arrival"]] + ids + _drivers(crew) + delay_comm(dl),
         conditions=3, decides=("cause", "severity", "due_at", "status", "type"))
 
@@ -396,34 +432,62 @@ def t_long_depot_balance(g: Gen, trip, r, inject, twin=False):
 
 
 def t_long_shift_handover(g: Gen, trip, r, inject, twin=False):
-    """Does the driver's shift last until the end of the run? If not, a second driver is needed there."""
-    z = trip.train_number
-    c = Case(g)
-    tt = c.do("get_timetable", train_number=z)
-    crew = c.do("get_train_crew", train_number=z)
-    drv = _drivers(crew)
-    if len(drv) != 1 or not "04:00" <= tt["arrival"] <= "23:00":
+    """The crew plan covers every run, but not every delay: does the driver's shift still last until the end of the run? If
+    not, a second driver is needed whose shift does."""
+    z, orig = trip.train_number, driver_of(g, trip)
+    if orig is None or departed(trip.dep_time):
+        return None
+    end = g.span[orig.emp_id][1]
+    slack = g.tools._hhmm_diff(end, trip.arr_time)
+    short = r.random() < 0.7
+    fits = [m for m in (25, 35, 45, 60, 75, 90, 120) if (m > slack if short else 0 <= m <= slack)]
+    if not fits:
+        return None
+    c = Case(g, [delay(z, r, fits)])
+    tt, dl = c.do("get_timetable", train_number=z), c.do("get_delay", train_number=z)
+    dep, arr, m = tt["departure"], tt["arrival"], dl["delay_minutes"]
+    drv = _drivers(c.do("get_train_crew", train_number=z))
+    if len(drv) != 1:
         return None
     p = c.do("get_employee_details", employee_id=drv[0])
-    end = p["shift"].split("–")[1]
-    if end >= tt["arrival"]:
-        if r.random() < 0.7:     # most trains end within the shift: keep the branch with the change frequent
-            return None
+    end, base = p["shift"].split("–")[1], p["home_base"]
+    late = _plus(arr, m)
+    if late <= end:
         c.rules_out(f"the shift lasts until {end}, so no second driver is needed",
-                    oc("search_employees", role=DRIVER_ROLE, home_base=p["home_base"], available_at=tt["arrival"]),
-                    *plan_assign(z, "<first suitable hit>", DRIVER_ROLE))
-        comm = [drv[0], end, tt["arrival"], "no second driver"]
+                    oc("search_employees", role=DRIVER_ROLE, home_base=base, available_at=dep),
+                    *plan_assign(z, "<suitable hit>", DRIVER_ROLE))
+        comm, facts = [drv[0], end, f"{m} min", "no second driver"], {"crew_case": "none needed"}
     else:
-        res = search_driver(c, trip, p["home_base"], at=tt["arrival"])
-        new = first_free(res, crew_ids(crew))
-        if new is None:
+        q = qual_for(trip)
+        res = search_people(c, DRIVER_ROLE, q, base, dep)
+        fit = [h["employee_id"] for h in res["hits"] if h["employee_id"] not in drv and shift_gap(h, dep, late) == 0]
+        if g.rule == "highest":
+            fit.reverse()
+        new = None
+        for i in fit[:3]:
+            busy = other_train(c, i, dep, arr)
+            if busy is None:
+                new = i
+                break
+            c.rules_out(f"{i} is on {busy} at that time", *plan_assign(z, i, DRIVER_ROLE))
+        valid = [i for i in g.staff(DRIVER_ROLE, base, q, c.crew_of(z)) if g.is_free(i, trip) and g.on_duty(i, dep)
+                 and g.span[i][1] >= late]
+        # a train that runs into the delay must not make a second person look free or busy depending on how one counts
+        if new is None or any(overlaps(dep, late, t.dep_time, t.arr_time) for i in valid for t in g.runs.get(i, ())) \
+                or c.choose(new, valid, z, DRIVER_ROLE, known=c.crew_of(z)) is None:
             return None
         c.assign(z, new, DRIVER_ROLE)
-        comm = [drv[0], end, tt["arrival"], new]
+        comm, facts = [drv[0], end, f"{m} min", new], {"crew_case": "fit"}
     return c.build(
-        f"Does the shift of the driver of {z} last until the train's scheduled arrival at its final stop? If not, assign a "
-        f"second train driver from the driver's home base who is allowed to drive the train and is on duty at that time. "
-        f"If it does, change nothing and write 'no second driver'. Tell me the driver's employee id, the end of their "
-        f"shift, the arrival time and, if you assigned someone, the new employee id.",
-        "LONG: a second driver if the shift ends too early", comm, conditions=1, constraints=4,
-        decides=("arrival", "shift", "home_base"))
+        f"{z} is late. Does the shift of its driver still last until the train reaches its final stop with the current "
+        f"delay? If not, assign a second train driver from the driver's home base whose shift does. If it does, change "
+        f"nothing and write 'no second driver'. Tell me the driver's employee id, the end of their shift, the delay in "
+        f"minutes and, if you assigned someone, the new employee id.",
+        "LONG: a second driver if the delay outlasts the shift", comm, conditions=1, constraints=5,
+        decides=(*CREW_DECIDES, "home_base", "delay_minutes"), facts=facts)
+
+
+def _plus(hhmm: str, minutes: int) -> str:
+    """A time some minutes later; past midnight the hours count on, as in the timetable."""
+    total = int(hhmm[:2]) * 60 + int(hhmm[3:5]) + minutes
+    return f"{total // 60:02d}:{total % 60:02d}"

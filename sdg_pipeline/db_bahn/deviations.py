@@ -15,7 +15,7 @@ Kinds (Methodology §3.2) and recipes; * = held out, used only in the test split
                permission_denied     a write is refused for good; recovery = drop it and report
                missing_prerequisite  a write is put on hold; recovery = do the required read, submit again
                malformed_response *  a read returns nothing or a cut-off text; recovery = repeat it
-  departure    wrong_argument        the harness executes the call with another entity or filter value
+  unplanned_action wrong_argument        the harness executes the call with another entity or filter value
                skipped_step          the harness executes the next step instead of the planned one
                wrong_tool *          the harness executes another tool for the same entity
                                      recovery = do the planned call (action_injection.py)
@@ -27,7 +27,7 @@ Kinds (Methodology §3.2) and recipes; * = held out, used only in the test split
                                      recovery = repeat the call once the contradiction is visible
   plan_mismatch already_in_place      the lookup shows that the requested change exists already;
                                      recovery = drop the change and say so (policy rule 6)
-               no_candidate          the search finds nobody who fits; recovery = no assignment, "not possible"
+               no_candidate          the search finds nobody who fits; recovery = no assignment, "needs approval"
                train_renumbered *    the train runs under another number today; recovery = go on with that number
                                      The result is correct, but no plan made from the ticket foresees it. A plan
                                      that does cover the case stays valid, and "ok" is right (docs §4).
@@ -50,6 +50,7 @@ from typing import Any, Callable, Optional
 
 from agent_format.spec import DEVIATION_KINDS
 from sdg_pipeline.db_bahn.action_injection import ActionInjector, call_matches
+from sdg_pipeline.db_bahn.choices import same_outcome
 from sdg_pipeline.db_bahn.gen_case import WRITE_TOOLS, leaves
 from sdg_pipeline.db_bahn.gen_tasks_lib import inj_call
 from sdg_pipeline.db_bahn.seed_worldstate import SIM_DATE, SIM_NOW, rng
@@ -58,7 +59,7 @@ from sdg_pipeline.db_bahn.tau2_domain.tools import BahnTools, TERMINAL_STATUS
 KINDS = DEVIATION_KINDS
 RECIPES = {
     "failure": ("rejected_proposal", "transient", "permission_denied", "missing_prerequisite", "malformed_response"),
-    "departure": ("wrong_argument", "skipped_step", "wrong_tool"),
+    "unplanned_action": ("wrong_argument", "skipped_step", "wrong_tool"),
     "wrong_state": ("entity_swap", "tools_disagree", "search_mislead", "write_not_saved", "stale_data"),
     "plan_mismatch": ("already_in_place", "no_candidate", "train_renumbered"),
 }
@@ -73,12 +74,13 @@ ID_FIELDS = ("order_id", "employee_id", "emp_id", "vehicle_id", "train_number")
 # fields never corrupted: identities, containers, coordinates, free text, and fields that repeat each other
 _NO_CORRUPT = set(ID_FIELDS) | {"lat", "lon", "progress_percent", "source", "remark", "total_hits", "as_of",
                                 "assignment_id", "trip_id", "stops", "crew", "hits", "maintenance_orders",
-                                "transfers", "delay_minutes", "cause", "note"}
+                                "transfers", "delay_minutes", "cause", "note", "schedule", "trains"}
 # entity_swap: the argument that names the entity and the result field that echoes it
 SWAP = {
     "get_delay": ("train_number", "train_number"), "get_train_position": ("train_number", "train_number"),
     "get_train_crew": ("train_number", "train_number"), "get_timetable": ("train_number", "train_number"),
-    "get_employee_details": ("employee_id", "employee_id"), "get_maintenance_status": ("identifier", "vehicle_id"),
+    "get_employee_details": ("employee_id", "employee_id"),
+    "get_employee_assignments": ("employee_id", "employee_id"), "get_maintenance_status": ("identifier", "vehicle_id"),
     "check_connection": ("connecting_train_number", "connection"),
     "schedule_maintenance": ("vehicle_id", "vehicle_id"), "set_maintenance_status": ("order_id", "order_id"),
     "assign_crew": ("employee_id", "emp_id"),
@@ -90,6 +92,7 @@ _ARG_FIELD = {"home_base": "home_base", "role": "role", "qualification": "qualif
               "destination": "destination", "product": "product", "status": "status", "depot": "depot",
               "severity": "severity"}
 _TRAIN_TOOLS = ("get_delay", "get_train_position", "get_timetable", "get_train_crew", "get_maintenance_status")
+CHECKS = ("get_employee_details", "get_employee_assignments")      # lookups about one person
 SEARCH_TOOLS = ("search_trains", "search_employees", "list_maintenance_orders")
 _TRIES = 8
 
@@ -251,9 +254,12 @@ def _fits(value: Any, want: str) -> bool:
     return want in value if isinstance(value, list) else want.lower() in str(value).lower()
 
 
-def _match_of(call: dict) -> dict:
-    """The arguments that identify a call: enough to recognise it, without wording details."""
+def _match_of(call: dict, choices: tuple | list = ()) -> dict:
+    """The arguments that identify a call: enough to recognise it, without wording details and without a value the
+    ticket leaves open (choices.py), so that the deviation meets the agent whichever suitable person it takes."""
     a = call["arguments"]
+    if call["name"] == "assign_crew" and any(c["tool"] == "assign_crew" and c["value"] == a["employee_id"] for c in choices):
+        return {"train_number": a["train_number"], "role": a["role"]}
     keys = {"assign_crew": ("train_number", "employee_id"), "set_maintenance_status": ("order_id",),
             "schedule_maintenance": ("vehicle_id",),
             "check_connection": ("feeder_train_number", "connecting_train_number")}.get(call["name"])
@@ -271,6 +277,7 @@ class Finder:
         self.ticket = task["ticket"]
         self.reread = set(key.get("reread_steps") or [])
         self.decides = set(key.get("decides") or [])
+        self.choices = key.get("choices") or []
         self.out: list[Cand] = []
 
     def _first_search(self, i: int) -> bool:
@@ -279,7 +286,7 @@ class Finder:
 
     def _match(self, i: int) -> dict:
         """What names call i. The first search of a kind needs no arguments: runs word it in many ways."""
-        return {} if self._first_search(i) else _match_of(self.calls[i - 1])
+        return {} if self._first_search(i) else _match_of(self.calls[i - 1], self.choices)
 
     def _before(self, i: int) -> BahnTools:
         """The world just before step i of the clean path."""
@@ -352,7 +359,7 @@ class Finder:
             if j > i and w["name"] == "assign_crew" and a["train_number"] == c["arguments"]["train_number"] \
                     and a["employee_id"] in known:
                 # someone who is on the crew already need not be checked any more
-                checks = {n for n, p in enumerate(self.calls, 1) if n > i and p["name"] == "get_employee_details"
+                checks = {n for n, p in enumerate(self.calls, 1) if n > i and p["name"] in CHECKS
                           and p["arguments"]["employee_id"] == a["employee_id"]}
                 self._mismatch("already_in_place", i, True, {"type": "in_place", "write": w}, inj_call("inject_assignment", **a),
                                self._undone([j]) | checks, lambda t, k, w=w: _drop_write(t, w, "already", keep_id=True))
@@ -361,14 +368,22 @@ class Finder:
         hits = {h["employee_id"] for h in self.obs[i - 1]["hits"]}
         ws = [j for j, w in enumerate(self.calls, 1) if j > i and w["name"] == "assign_crew"
               and w["arguments"]["employee_id"] in hits and w["arguments"]["employee_id"] not in self.ticket]
-        if not ws or "name" in c["arguments"]:
+        # a ticket that only asks who could step in: the answer itself is the choice
+        named = [x["value"] for x in self.choices if x["tool"] is None and x["value"] in hits]
+        if not (ws or named) or "name" in c["arguments"]:
             return
+
+        checks = {j for j, p in enumerate(self.calls, 1) if j > i and p["name"] in CHECKS
+                  and p["arguments"]["employee_id"] in hits}      # nobody is left to be checked
 
         def edit(t, k):
             for j in ws:
-                _drop_write(t, self.calls[j - 1], "not possible")
+                _drop_write(t, self.calls[j - 1], "needs approval")
+            if named:
+                crit = t["evaluation_criteria"]
+                crit["communicate_info"] = [x for x in crit["communicate_info"] if x not in named] + ["needs approval"]
         self._mismatch("no_candidate", i, False, {"type": "no_hits"}, inj_call("inject_no_candidate", **c["arguments"]),
-                       self._undone(ws), edit)
+                       self._undone(ws) | checks, edit)
 
     def _renumbered(self):
         comm = " ".join(self.task["evaluation_criteria"].get("communicate_info") or [])
@@ -383,7 +398,7 @@ class Finder:
                        if f"{product} {n}" not in self.w.id_sets["train_number"])
             self._mismatch("train_renumbered", i, False, {"type": "renumbered", "old": z, "new": new},
                            inj_call("inject_renumbering", train_number=z, new_number=new), set(),
-                           lambda t, k, sub=(z, new): _rename_targets(t, sub), sub=(z, new))
+                           lambda t, k, sub=(z, new): _rename_targets(t, k, sub), sub=(z, new))
 
     def add(self, kind, recipe, i, end, subtle, impact, build, fallback=False):
         self.out.append(Cand(kind, recipe, i, end, subtle, impact, build, fallback))
@@ -510,7 +525,7 @@ class Finder:
         what = {"assign_crew": lambda: f"the crew of {a['train_number']}",
                 "set_maintenance_status": lambda: f"order {a['order_id']}",
                 "schedule_maintenance": lambda: f"the maintenance orders of vehicle {a['vehicle_id']}"}[name]()
-        m = _match_of(c)
+        m = _match_of(c, self.choices)
         same_train = [p for p in self.calls if p["name"] == "assign_crew" and name == "assign_crew"
                       and p["arguments"]["train_number"] == a["train_number"]]
         if not self.key.get("atomic") and len(same_train) <= 1:
@@ -562,14 +577,14 @@ class Finder:
                     if s is None:
                         return None
                     if by_agent:
-                        return _concrete(c, _match_of(c), {"type": "plan", "arg": arg, "planned": a[arg], "executed": s},
-                                         [c, c], action={"tool": name, "match": _match_of(c), "replace": {arg: s}})
-                    return _concrete(c, _match_of(c), {"type": "echo", "field": echo, "requested": a[arg], "got": s}, [c, c],
-                                     env=inj_call("inject_deviation", recipe="entity_swap", tool=name, match=_match_of(c),
+                        return _concrete(c, _match_of(c, self.choices), {"type": "plan", "arg": arg, "planned": a[arg], "executed": s},
+                                         [c, c], action={"tool": name, "match": _match_of(c, self.choices), "replace": {arg: s}})
+                    return _concrete(c, _match_of(c, self.choices), {"type": "echo", "field": echo, "requested": a[arg], "got": s}, [c, c],
+                                     env=inj_call("inject_deviation", recipe="entity_swap", tool=name, match=_match_of(c, self.choices),
                                                   arg=arg, value=s))
                 if not (name == "get_maintenance_status" and kind == "train_number"):   # the echo would not show it
                     self.add("wrong_state", "entity_swap", i, i, alike, hit, build, need)
-                self.add("departure", "wrong_argument", i, i, alike, hit,
+                self.add("unplanned_action", "wrong_argument", i, i, alike, hit,
                          lambda r, b=build: b(r, by_agent=True), need)
         for arg in _FILTERS if name in SEARCH_TOOLS else ():
             if arg not in a:
@@ -584,7 +599,7 @@ class Finder:
                 m = self._match(i)
                 return _concrete(c, m, {"type": "plan", "arg": arg, "planned": a[arg], "executed": new}, [c, c],
                                  action={"tool": name, "match": m, "replace": {arg: new}})
-            self.add("departure", "wrong_argument", i, i, arg == "available_at", hit, build_filter, need)
+            self.add("unplanned_action", "wrong_argument", i, i, arg == "available_at", hit, build_filter, need)
 
     def _stray(self, i, c, arg, kind, echo, alike, r, by_agent) -> Optional[str]:
         """Another entity the tools accept at this point of the path."""
@@ -592,7 +607,7 @@ class Finder:
         for s in self.w.strays(kind, c["arguments"][arg], alike, self.text, r):
             try:
                 res = tk.use_tool(c["name"], **{**c["arguments"], arg: s})
-            except ValueError:      # a rejected stray call would be a failure, not a departure or wrong state
+            except ValueError:      # a rejected stray call would be a failure, not an unplanned action or wrong state
                 continue
             if by_agent or res.get(echo) == s:
                 return s
@@ -614,7 +629,7 @@ class Finder:
             new = {"name": t, "arguments": {"identifier" if t == "get_maintenance_status" else "train_number": z}}
             return _concrete(c, _match_of(c), {"type": "plan", "planned_call": c, "executed_call": new}, [c, c],
                              action={"tool": c["name"], "match": _match_of(c), "call": new})
-        self.add("departure", "wrong_tool", i, i, False, None if hit else False, build, hit)
+        self.add("unplanned_action", "wrong_tool", i, i, False, None if hit else False, build, hit)
 
     def _skipped(self, i, c):
         """The next step runs instead of this one. Possible if it is a read that does not need this step."""
@@ -630,7 +645,7 @@ class Finder:
         # after a skipped write its re-read is needed again; a skipped read only has to be made up for
         calls = [c, c] + ([nxt] if c["name"] in WRITE_TOOLS else [])
         m = self._match(i)
-        self.add("departure", "skipped_step", i, i + 1, True, c["name"] in WRITE_TOOLS or self._needed(i),
+        self.add("unplanned_action", "skipped_step", i, i + 1, True, c["name"] in WRITE_TOOLS or self._needed(i),
                  lambda r: _concrete(c, m, {"type": "plan", "planned_call": c, "executed_call": nxt}, calls,
                                      action={"tool": c["name"], "match": m, "call": nxt}))
 
@@ -709,8 +724,11 @@ def _renamed(c: dict, sub: Optional[tuple[str, str]]) -> dict:
         a: sub[1] if v == sub[0] else v for a, v in c["arguments"].items()}}
 
 
-def _rename_targets(task: dict, sub: tuple[str, str]):
+def _rename_targets(task: dict, key: dict, sub: tuple[str, str]):
     crit = task["evaluation_criteria"]
+    for x in key.get("choices") or []:
+        if x["tool"]:
+            x["match"] = _renamed({"name": "", "arguments": x["match"]}, sub)["arguments"]
     for x in (crit["actions"] or []) + (crit["env_assertions"] or []):
         x["arguments"] = _renamed({"name": "", "arguments": x["arguments"]}, sub)["arguments"]
 
@@ -808,8 +826,8 @@ class Chooser:
     """Greedy balance over kinds, recipes, position, delay and subtlety within one split. The numbers are
     targets of config/task_pool.yaml; gen_tasks.py checks the result."""
 
-    def __init__(self, world: World, split: str, cfg: dict):
-        self.w, self.split, self.cfg = world, split, cfg
+    def __init__(self, world: World, split: str, cfg: dict, even_held_out: bool = False):
+        self.w, self.split, self.cfg, self.even_held_out = world, split, cfg, even_held_out
         self.dropped = Counter()    # recipe -> candidates left out because they do not change the outcome
         self.n = Counter()      # (dimension, value) -> labels so far
 
@@ -850,9 +868,7 @@ class Chooser:
             elif c.delay and got[1]["oracle_calls"][:c.end] != key["oracle_calls"][:c.end]:
                 ok = False
             else:
-                a, b = clean["evaluation_criteria"], got[0]["evaluation_criteria"]
-                ok = a["actions"] != b["actions"] or a["env_assertions"] != b["env_assertions"] or \
-                    not set(a["communicate_info"] or []) <= set(b["communicate_info"] or [])
+                ok = not same_outcome((clean, key), got[0])     # another right choice is no wrong outcome
         self.dropped[c.recipe] += not ok
         return ok
 
@@ -862,7 +878,20 @@ class Chooser:
         r = rng(self.w.seed, "dev", self.split, task["id"])
         self.length = len(key["oracle_calls"])
         held = self.split == "test" and self.n["held_out", True] < self.cfg["held_out_share"] * (self.n["all"] + 1)
-        cands = [c for c in Finder(self.w, task, key).find() if (c.recipe in HELD_OUT) == held and c.impact is not False]
+        every = [c for c in Finder(self.w, task, key).find() if c.impact is not False]
+        cands = [c for c in every if (c.recipe in HELD_OUT) == held]
+        if self.even_held_out and self.split == "test" and not held:
+            # Few tasks can carry some held-out recipes (stale_data). A kind that lags behind the others gets every
+            # task that fits, or its tasks would be used up by trained recipes. It fills up the same held-out share.
+            most = max(self.n["kind", k, True] for k in KINDS)
+            late = [c for c in every if c.recipe in HELD_OUT and self.n["kind", c.kind, True] < most]
+            made = self._first(task, key, new_id, naive, late, r)
+            if made:
+                return made
+        return self._first(task, key, new_id, naive, cands, r)
+
+    def _first(self, task, key, new_id, naive, cands: list[Cand], r) -> Optional[tuple[dict, dict]]:
+        """The task with the first of these candidates, in order of cost, that changes the outcome."""
         if self.n["step1"] + 1 > (self.cfg["max_step1"] - 0.03) * (self.n["all"] + 1):
             cands = [c for c in cands if c.start > 1]
         cands.sort(key=lambda c: self._cost(c, r))

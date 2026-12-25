@@ -1,0 +1,17 @@
+{
+ "sha256": "2afb3ba24d5f6a0c6ae0c8217935f75ac91b75d730189c9145ad689ca0cb9be1",
+ "files": [
+  "db.json",
+  "tasks.json",
+  "answer_keys.json",
+  "split_tasks.json"
+ ],
+ "sizes": {
+  "test": 1178,
+  "dev": 935,
+  "rl_train": 1218,
+  "sft_train": 7961,
+  "rl_extra_clean": 609,
+  "sft_extra_clean": 3979
+ }
+}

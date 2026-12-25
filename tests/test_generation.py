@@ -1,6 +1,7 @@
 """Training-data mode of the rollouts (sdg_pipeline/db_bahn/generation.py) with scripted teachers."""
 import json
 import os
+import re
 import subprocess
 import sys
 from argparse import Namespace
@@ -9,12 +10,14 @@ import pytest
 
 pytest.importorskip("tau2")
 
+from agent_format.harness import FINAL_CHECK, NOTE  # noqa: E402
 from agent_format.parser import parse_trace  # noqa: E402
 from evaluation.label_check import usable  # noqa: E402
 from sdg_pipeline.db_bahn.generation import solve_generation  # noqa: E402
-from sdg_pipeline.db_bahn.rollout import make_oracle  # noqa: E402
+from sdg_pipeline.db_bahn.rollout import make_oracle, run_rollout  # noqa: E402
 
-ARGS = Namespace(turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120, native_tools=False)
+ARGS = Namespace(free_runs=0, clean_tries=0, turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120,
+                 native_tools=False)
 
 
 @pytest.fixture(scope="module")
@@ -65,8 +68,8 @@ def _last(keys, tid):
 def test_a_good_run_is_kept_as_it_is(tasks, keys, pair):
     for tid in pair:
         t, res = _solve(tasks, keys, tid, lambda turn, n, text: text)
-        assert res["generation"] == {"segments": 1, "continued": 0, "restarts": 0, "turns_rejected": {},
-                                     "usable": True, "why_not": []}
+        assert res["generation"] == {"free": 0, "segments": 1, "continued": 0, "restarts": 0, "clean": 0,
+                                     "best": 0, "turns_rejected": {}, "usable": True, "why_not": []}
         assert res["recovery_mode"] == "direct"
 
 
@@ -126,7 +129,8 @@ def test_the_limit_holds_and_the_failure_is_named(tasks, keys, pair):
     assert "not_solved" in g["why_not"]
 
 
-def test_every_oracle_trace_passes_the_gate(tasks, keys):
+@pytest.mark.parametrize("aids", [(), ("plan_first",), ("plan_status", "final_check")])
+def test_every_oracle_trace_passes_the_gate(tasks, keys, aids):
     """The gate must never reject what the reference agent does: one task per template and one per recipe."""
     seen = set()
     for tid, k in sorted(keys.items()):
@@ -134,9 +138,166 @@ def test_every_oracle_trace_passes_the_gate(tasks, keys):
         if kinds <= seen:
             continue
         seen |= kinds
-        t, res = _solve(tasks, keys, tid, lambda turn, n, text: text)
+        t, res = _solve(tasks, keys, tid, lambda turn, n, text: text, harness_aids=aids)
         assert res["generation"]["usable"] and not res["generation"]["turns_rejected"], (tid, res["generation"])
         assert parse_trace(res["messages"]).format_valid and not usable(res, k)
+
+
+# --- every rollout is kept, and a mistake of the teacher is replaced --------------------------------------
+class Clumsy(Teacher):
+    """Garbles its call at turn 1 the first time, which the domain answers with an error; afterwards it reports the
+    error, revises the plan and goes on. `broken`: that many samples of the turn after the mistake have no readable check."""
+
+    def __init__(self, task, key, broken=0, react=True):
+        super().__init__(task, key, None)
+        self.broken, self.react = broken, react
+
+    def make_call(self, temp_bump=0.0):
+        self.segments += 1
+
+        def call(messages, tools):
+            done = [m for m in messages if m["role"] == "assistant"]
+            turn = len(done)
+            slipped = turn > 1 and "bogus" in json.dumps(done[1])
+            oracle, texts = make_oracle(self.task, self.key), []
+            for _ in range(turn + 1):
+                texts.append(oracle(messages, tools)[0])
+            at = ("slipped" if slipped else "", turn)
+            self.seen[at] = n = self.seen.get(at, 0) + 1
+            if turn == 1 and n == 1:
+                head, body = texts[1].split("<tool_call>")
+                c = json.loads(body.split("</tool_call>")[0])
+                c["arguments"] = {k: "bogus" for k in c["arguments"]}
+                return f"{head}<tool_call>\n{json.dumps(c)}\n</tool_call>", [], "stop"
+            if slipped and turn == 2:
+                steps = texts[0].split("</plan>")[0].splitlines()[2:]
+                moved = "\n".join(f"{int(x.split('.')[0]) + 1}.{x.split('.', 1)[1]}" for x in steps)
+                verdict = "deviation: failure - the call was refused" if self.react else "ok"
+                text = f'<check step="2">{verdict}</check>\n<revise from="3">\n{moved}\n</revise>\n' \
+                       + texts[1][texts[1].index("<tool_call>"):]
+                return text.replace("<check", "<chk") if n <= self.broken else text, [], "stop"
+            if slipped:
+                return texts[turn - 1].replace(f'step="{turn - 1}"', f'step="{turn}"'), [], "stop"
+            return texts[turn], [], "stop"
+        return call
+
+
+def _clumsy(tasks, keys, tid, **kw):
+    over = {k: kw.pop(k) for k in list(kw) if k in vars(ARGS)}
+    t = Clumsy(tasks[tid], keys[tid], **kw)
+    return t, solve_generation(tasks[tid], keys[tid], t.make_call,
+                               Namespace(**{**vars(ARGS), "free_runs": 2, "clean_tries": 2, **over}), {})
+
+
+def _types(a):
+    return [s["type"] for s in a["self_caused"]]
+
+
+def test_a_repaired_mistake_is_replaced(tasks, keys, pair):
+    t, res = _clumsy(tasks, keys, pair[1])
+    kinds = [(a["kind"], _types(a), a["why_not"]) for a in res["attempts"]]
+    assert kinds == [("free", ["own_error"], []), ("clean", [], [])]
+    assert res["attempts"][0]["self_caused"] == [{"turn": 1, "type": "own_error", "reported": True, "revised": True}]
+    assert res["attempts"][1]["parent"] == 0 and res["generation"]["best"] == 1 and res["generation"]["usable"]
+    # the branch shares everything before the mistake, and no system prompt is stored twice
+    cut = res["attempts"][1]["resumed_at"]
+    assert res["attempts"][1]["messages"][:cut - 1] == res["attempts"][0]["messages"][:cut - 1]
+    assert res["messages"][1:] == res["attempts"][1]["messages"] and "bogus" not in json.dumps(res["messages"])
+
+
+def test_a_mistake_that_is_never_replaced_gives_no_demonstration(tasks, keys, pair):
+    t, res = _clumsy(tasks, keys, pair[1], clean_tries=0)
+    assert not res["attempts"][0]["why_not"]
+    assert not res["generation"]["usable"] and res["generation"]["why_not"] == ["mistake_not_replaced"]
+
+
+def test_a_mistake_the_search_went_around_never_comes_back(tasks, keys, pair):
+    # no sample after the mistake is readable, so the search goes back before it and never sees it again
+    t, res = _clumsy(tasks, keys, pair[1], free_runs=0, broken=1 + ARGS.turn_resamples)
+    assert [a["kind"] for a in res["attempts"]] == ["gated", "gated"]
+    failed, main = res["attempts"]
+    assert failed["why_not"] and len(failed["rejected"]) == 1 + ARGS.turn_resamples
+    assert "<chk" in failed["rejected"][0]["content"] and failed["rejected"][0]["turn"] == 2
+    assert not main["why_not"] and not main["self_caused"] and res["generation"]["best"] == 1
+    assert "bogus" in json.dumps(failed["messages"]) and "bogus" not in json.dumps(res["messages"])
+
+
+def test_a_mistake_nobody_reports_is_kept_but_not_usable(tasks, keys, pair):
+    t, res = _clumsy(tasks, keys, pair[1], react=False, gen_segments=1, clean_tries=0, free_runs=1)
+    free = res["attempts"][0]
+    assert free["solved"] and "error_marked_ok" in free["why_not"]       # what a filter by outcome alone would take
+    assert free["self_caused"][0]["reported"] is False
+
+
+def test_free_runs_stop_at_the_first_solved_one(tasks, keys, pair):
+    end = _last(keys, pair[1])
+    t, res = _solve(tasks, keys, pair[1], lambda turn, n, text:
+                    "MA-99999 did it." if turn == end and n == 1 else text, free_runs=3)
+    assert [(a["kind"], a["solved"]) for a in res["attempts"]] == [("free", False), ("free", True)]
+    assert res["generation"]["segments"] == 0 and res["generation"]["usable"]
+
+
+def test_the_training_data_mode_samples_a_bare_revision_again(tasks, keys, pair):
+    tid = pair[0]
+    at = keys[tid]["deviations"][0]["detect_oracle_step"]
+    t, res = _solve(tasks, keys, tid, lambda turn, n, text:
+                    text.split("<tool_call>")[0] if turn == at and n == 1 else text)
+    assert res["generation"]["usable"] and res["generation"]["turns_rejected"] == {"revision_without_call": 1}
+    assert "continued_after_revision" not in res
+
+
+def test_a_run_goes_on_once_after_a_message_with_only_a_revision(tasks, keys, pair):
+    from agent_format.spec import CONTINUE_MESSAGE
+    from sdg_pipeline.db_bahn.rollout import run_rollout
+    tid = pair[0]
+    at = keys[tid]["deviations"][0]["detect_oracle_step"]
+
+    def teacher(times):
+        def call(messages, tools):
+            bare = sum(m["role"] == "user" for m in messages) - 1
+            n = sum(m["role"] == "assistant" for m in messages) - bare
+            oracle = make_oracle(tasks[tid], keys[tid])
+            for _ in range(n):
+                oracle(messages, tools)
+            text, calls, fr = oracle(messages, tools)
+            if n == at and bare < times:
+                return text.split("<tool_call>")[0], calls, fr
+            return text[text.index("<tool_call>"):] if n == at else text, calls, fr
+        return call
+    res = run_rollout(tasks[tid], keys[tid], teacher(1), 20, 120)
+    assert res["continued_after_revision"] and "continued_after_plan" not in res
+    assert [m["content"] for m in res["messages"] if m["role"] == "user"][1:] == [CONTINUE_MESSAGE]
+    assert res["score"]["score"] == 1.0
+    assert "revision_without_call" in {e.code for e in parse_trace(res["messages"]).format_errors}
+    assert "format_invalid" in usable(res, keys[tid])
+    res = run_rollout(tasks[tid], keys[tid], teacher(9), 20, 120)      # a second time it ends
+    assert sum(m["role"] == "user" for m in res["messages"]) == 2 and res["score"]["score"] == 0.0
+
+
+def test_a_failing_server_leaves_the_task_open(tasks, keys, pair):
+    from sdg_pipeline.db_bahn.rollout import ServerUnavailable
+
+    def solve(error):
+        def call(messages, tools):
+            raise error
+        return solve_generation(tasks[pair[1]], keys[pair[1]], lambda temp_bump=0.0: call, ARGS, {})
+    with pytest.raises(ServerUnavailable):
+        solve(ConnectionError("refused"))
+    res = solve(RuntimeError("HTTP 400: maximum context length"))      # the run is to blame, not the server
+    assert res["recovery_mode"] == "failed" and res["generation"]["segments"] == ARGS.gen_segments
+
+
+def test_mixed_order_gives_whole_pairs_of_every_template(keys):
+    from collections import Counter
+
+    from sdg_pipeline.db_bahn.rollout import mixed_order
+    order = mixed_order(list(keys), keys)
+    assert sorted(order) == sorted(keys) and order == mixed_order(list(keys)[::-1], keys)
+    first = mixed_order(list(keys), keys, 60)
+    assert 60 <= len(first) <= 61 and first == order[:len(first)]
+    pairs = Counter(keys[t]["pair_id"] for t in first if keys[t].get("pair_id"))
+    assert set(pairs.values()) == {2}
+    assert len({keys[t]["template"] for t in first}) >= 30
 
 
 def test_generation_refuses_the_test_split_and_evaluations(tmp_path):
@@ -149,6 +310,77 @@ def test_generation_refuses_the_test_split_and_evaluations(tmp_path):
     f.write_text(json.dumps({"task_id": "t", "sample_idx": 0, "generation": {}}) + "\n", encoding="utf-8")
     with pytest.raises(SystemExit, match="not an evaluation"):
         eval_report.load(str(f))
+
+
+# --- the aids of the harness -----------------------------------------------------------------------
+AIDS = {"harness_aids": ("plan_status", "final_check")}
+
+
+def _without_notes(messages):
+    return [{k: v for k, v in m.items() if k != NOTE} for m in messages]
+
+
+def test_a_continued_run_sees_the_same_aids_as_an_uninterrupted_one(tasks, keys, pair):
+    # the wrong answer (twice: the first one and the one after the final check) is sampled again from the prefix
+    end = _last(keys, pair[0])
+    t, res = _solve(tasks, keys, pair[0], lambda turn, n, text:
+                    "MA-99999 did it." if turn >= end and n == 1 else text, **AIDS)
+    _, whole = _solve(tasks, keys, pair[0], lambda turn, n, text: text, **AIDS)
+    assert res["generation"]["usable"] and res["generation"]["continued"] >= 1 and not res["attempts"][-1]["self_caused"]
+    assert whole["generation"]["segments"] == 1
+    assert res["messages"] == whole["messages"]
+    assert all(NOTE in m for m in res["messages"] if m["role"] == "tool")
+    assert sum(m["content"] == FINAL_CHECK for m in res["messages"]) == 1
+    _, plain = _solve(tasks, keys, pair[0], lambda turn, n, text: text)
+    assert _without_notes(whole["messages"])[1:len(plain["messages"])] == plain["messages"][1:]
+
+
+def test_a_prefix_with_the_final_check_is_not_asked_again(tasks, keys, pair):
+    # only the answer after the check is unreadable, so the search samples the first answer again
+    end = _last(keys, pair[1])
+    t, res = _solve(tasks, keys, pair[1], lambda turn, n, text:
+                    "<tool_call>broken" if turn == end + 1 and n <= 3 else text, native_tools=False, **AIDS)
+    assert res["generation"]["usable"] and res["attempts"][0]["finish_reason"] == "turn_rejected"
+    assert sum(m["content"] == FINAL_CHECK for m in res["messages"]) == 1
+    prefix = res["messages"][:-1]
+    again = run_rollout(tasks[pair[1]], keys[pair[1]], Teacher(tasks[pair[1]], keys[pair[1]], lambda a, b, x: x).make_call(),
+                        5, 120, resume_messages=prefix, harness=AIDS["harness_aids"])
+    assert again["messages"] == res["messages"] and again["harness_log"]["final_check"]
+
+
+def test_an_answer_that_needed_the_final_check_is_a_mistake(tasks, keys, pair):
+    """The first answer leaves something out, the answer after the check is complete: solved, but no demonstration."""
+    end = _last(keys, pair[1])
+    t, res = _solve(tasks, keys, pair[1], lambda turn, n, text:
+                    text.split("Result:")[0] + "All done." if turn == end and n == 1 else text, free_runs=1, clean_tries=2, **AIDS)
+    free, clean = res["attempts"]
+    assert free["solved"] and [s["type"] for s in free["self_caused"]] == ["early_answer"]
+    assert free["self_caused"][0]["turn"] == end
+    assert clean["kind"] == "clean" and not clean["self_caused"] and res["generation"]["best"] == 1
+
+
+def test_aids_with_a_state_of_their_own_are_refused(tmp_path, tasks, keys, pair):
+    with pytest.raises(ValueError, match="format_fix"):
+        run_rollout(tasks[pair[0]], keys[pair[0]], None, 5, 120, resume_messages=[], harness=("format_fix",))
+    for extra, message in ((["--harness", "format_fix"], "does not support format_fix"), (["--seed", "1"], "the same one")):
+        r = subprocess.run([sys.executable, "sdg_pipeline/db_bahn/rollout.py", "--generation", "--split", "sft_train", "--max-regen",
+                            "0", "--output", str(tmp_path / "x.jsonl"), *extra], capture_output=True, text=True,
+                           env={**os.environ, "PYTHONPATH": "."})
+        assert r.returncode != 0 and message in r.stderr
+
+
+def test_solve_only_stops_at_the_first_solved_run_and_ignores_the_format(tasks, keys, pair):
+    """Demonstrations without plans and checks: a wrong answer is run again, nothing but the outcome selects."""
+    def bare(turn, n, text):
+        text = re.sub(r"<(plan|check|revise)\b.*?</\1>", "", text, flags=re.S).strip()
+        return "MA-99999 did it." if n == 1 and "<tool_call>" not in text else text
+    for tid in pair:
+        _, res = _solve(tasks, keys, tid, bare, free_runs=4, solve_only=True, harness_aids=("react",))
+        assert [(a["kind"], a["accepted"]) for a in res["attempts"]] == [("free", False), ("free", True)]
+        assert res["generation"]["usable"] and res["recovery_mode"] == "generation" and res["score"]["score"] == 1.0
+        assert "<plan>" not in json.dumps(res["messages"])
+    _, res = _solve(tasks, keys, pair[0], lambda *a: "No.", free_runs=2, solve_only=True, harness_aids=("react",))
+    assert len(res["attempts"]) == 2 and res["generation"]["why_not"] == ["not_solved"]
 
 
 # --- a message with only the plan (every rollout, not only the training-data mode) ------------------

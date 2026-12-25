@@ -1,14 +1,14 @@
 """
 sdg_pipeline/db_bahn/action_injection.py
 ========================================
-Departures from the plan at known steps (WP2; Methodology §3.2 "departure", §3.5).
+Unplanned actions at known steps (WP2; Methodology §3.2 "departure", §3.5).
 
-A departure is an action of the agent that differs from its own plan. To know its step for certain, the
+An unplanned action is an action of the agent that differs from its own plan. To know its step for certain, the
 harness causes it: at a labelled step it executes another call than the one the agent wrote, and puts the
 EXECUTED call into the history. The agent then sees an action it did not plan and has to notice that at its
 next check.
 
-Specs live in the answer key (`action_injections`), one per departure label:
+Specs live in the answer key (`action_injections`), one per unplanned_action label:
     {"label": <index in key["deviations"]>, "tool": ..., "match": {...},    the first intended call that matches
      "replace": {arg: value}}                                                executed with one argument changed
   or "call": {"name": ..., "arguments": {...}}}                              another call executed instead
@@ -66,7 +66,7 @@ def _load(arguments: Any) -> Optional[dict]:
 
 
 class ActionInjector:
-    """Alters each specified call once. `messages`: an earlier part of the episode; a departure that is
+    """Alters each specified call once. `messages`: an earlier part of the episode; an unplanned action that is
     already marked there is spent (a resumed rollout must not cause it a second time)."""
 
     def __init__(self, specs: Optional[list[dict]], messages: Optional[list[dict]] = None):

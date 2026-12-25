@@ -39,6 +39,9 @@ Two training stages, both grounded in the same domain:
 
 ## Architecture
 
+> **Since 22 Dec 2026 the SFT data comes from `ops/generate_sft.sh`** ([docs/training-data.md](docs/training-data.md)): one
+> teacher run, one data set per variant, custom domain only. The three-leg path described below is the former one.
+
 Generate tasks whose correct answer is **known by construction**, let a strong teacher solve them
 against the *real* tools with thinking enabled, and keep only trajectories a deterministic verifier
 confirms. Before the student sees them, the verified German trajectories are **capped per template
@@ -49,7 +52,7 @@ and is judged by the same heldout eval.
 
 ```mermaid
 flowchart TD
-    TASKS["db_bahn task pool<br/>45 templates · frozen world · answer keys by construction"]
+    TASKS["db_bahn task pool<br/>57 templates · frozen world · answer keys by construction"]
     TASKS -->|"ops/gen_traces.sh<br/>teacher vs real tools, verifier-gated"| TRACES["accepted teacher traces<br/>(db leg)"]
     TOOLACE["ToolACE leg"]
     AREAL["AReaL τ² leg"]
@@ -84,7 +87,7 @@ flowchart TD
   Search pages at 10 hits, `mitarbeiter_suchen` resolves ambiguous names, `anschluss_pruefen` does
   transfer-time math; injectable faults include data gaps and **transient errors** (retry mandated
   by policy, never hinted in the ticket).
-- **45 task templates** with **by-construction answer keys** — INFO + ACTION + **REFUSAL** (correct
+- **57 task templates** (12 name only the goal) with **by-construction answer keys** — INFO + ACTION + **REFUSAL** (correct
   answer: change nothing, justify), batch/parallel tickets, iteration-over-hits, aggregation,
   cascades, Umlauf ambiguity, >10-hit refinement. Tickets state goals and anchors, **not
   tool-by-tool recipes**. ~43 % carry faults (`state` / `runtime` / `state+runtime` / `transient`).
@@ -380,7 +383,7 @@ What `ops/grpo_run.sh default <run>` launches (`config/grpo_db_bahn.yaml`, profi
 | Step / epoch | **16 prompts × 8 rollouts**; epoch = 128 draws = 8 steps | checkpoint + validation every epoch |
 | Pool | all tasks of every template with ≥1 corridor task (1–7 of 8 successes) | `build_grpo_pool.py`; corridor tasks are the core, their 8/8 siblings hedge the measurement noise |
 | Sampling | ledger-driven weights p̂(1−p̂) with p̂ = 0.7·own rate + 0.3·template rate, low-variance resampling, aging for failed tasks; `static` switch | `CorridorDataset` (`grpo_dataset.py`) reads the ledger `grpo_reward.py` appends to |
-| Rollout | thinking on, temp 1.0 / top_p 0.95 / top_k 20; prompt 6144 + response 8192; 20 assistant + 20 user turns; up to 10 parallel calls | same verifier and tool truncation as SFT/eval |
+| Rollout | thinking on, temp 1.0 / top_p 0.95 / top_k 20; prompt 7168 + response 8192; 20 assistant + 20 user turns; up to 10 parallel calls | same verifier and tool truncation as SFT/eval |
 | Reward | binary `trajectory_reward.py` via `grpo_reward.py` (episode text → messages → replay on a fresh DB) | parser round-trip is a preflight gate |
 | Validation | full heldout, **K=8**, temp 0.6, every epoch + step 0 | exact pass^8 from the dumps (`grpo_metrics.py`) |
 | Stop / select | the run ends at the horizon; advisory stop rule (informative-group share < 20 % · 3 validations without a new heldout best); **divergence alarm** (entropy > 2 × its epoch-0 mean or response clip ratio > 5 %, two steps in a row) → checkpoints from its onset on are excluded → best exact pass^8 (`--select`), or a manual `--pick-step` after the external K=8 eval | `grpo_metrics.py`; nothing selected if step 0 is not beaten; a manual override is protected |
@@ -395,13 +398,15 @@ sdg_pipeline/db_bahn/            grounded synthesis
 ├── gen_tasks.py                 template registry, answer keys, splits
 ├── gen_tasks_lib.py             eligibility pools + ticket building blocks
 ├── gen_case.py                  acts out a reference solution, describes its structure
-├── gen_templates.py             ┐ the 45 templates
-├── gen_templates_long.py        ┘ (long: 5-10 dependent steps)
+├── gen_templates.py             ┐ the 57 templates
+├── gen_templates_long.py        │ (long: 5-10 dependent steps)
+├── gen_templates_goal.py        ┘ (goal-only tickets)
+├── choices.py                   tasks with several right answers
 ├── deviations.py                deviation recipes, labels, twins and their independent check
-├── action_injection.py          departures: the harness alters the agent's call
+├── action_injection.py          unplanned actions: the harness alters the agent's call
 ├── rollout.py                   rollouts vs the real tools
 ├── bakeoff_summary.py           teacher comparison table
-└── tau2_domain/                 13 tools, policy.md, world data model
+└── tau2_domain/                 14 tools, policy.md, world data model
 
 data_pipeline/                   raw data -> training jsonl
 ├── prepare_agentic_data.py      fetch ToolACE + AReaL

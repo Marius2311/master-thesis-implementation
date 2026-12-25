@@ -10,6 +10,8 @@ is asked; a pair with two different tickets counts twice.
     python evaluation/metrics/plan_test.py --data POOL --split dev --model NAME --api-base http://localhost:8000/v1 \\
         --out plans.jsonl [--k 1] [--n-tasks 50]
 
+The rule behind the ticket (aid plan_first) is not sent here: it asks for a tool call in the same message, PLAN_ONLY for none.
+
 Resumes a file that exists. Assess it with evaluation/metrics/report.py --plan-test NAME=plans.jsonl. Runs in the tau2
 venv, because prompt and tools come from the domain.
 """
@@ -65,6 +67,7 @@ def main() -> None:
         ap.error("the test split is used once, in the final evaluation (--final-eval)")
     os.environ["DB_BAHN_DATA"] = str(args.data.resolve())       # before the domain is imported
     from data_pipeline.common import load_config
+    from ops.lib.setup_flags import frozen_aids
     from sdg_pipeline.db_bahn.rollout import (extract_think, make_teacher_call, openai_tools, parse_tool_calls,
                                               resolve_teacher, system_prompt, unparsed_calls)
     from sdg_pipeline.db_bahn.tau2_domain import get_environment
@@ -76,7 +79,7 @@ def main() -> None:
     cfg = {**resolve_teacher(load_config(args.config), args.api_base, args.model), "max_tokens": args.max_tokens,
            "native_tools": True, "tool_parser": "client"}
     env = get_environment(solo_mode=True)
-    prompt, tools = system_prompt(env, native=True), openai_tools(env)
+    prompt, tools = system_prompt(env, native=True, harness=frozen_aids()), openai_tools(env)
 
     done = set()
     if args.out.exists():

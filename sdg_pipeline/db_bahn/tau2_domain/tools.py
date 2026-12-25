@@ -53,7 +53,7 @@ HHMM_RE = re.compile(r"^\d{2}:\d{2}$")
 #   value_corrupt        fields of one entity in the result are set to plausible but wrong values
 #   drop_hit             one hit is missing from the rows of a search result, the hit count is unchanged
 #   write_not_saved      the write is confirmed, but the record stays as it was
-# (Departures are no environment deviations: the harness alters the agent's own call, action_injection.py.)
+# (Unplanned actions are no environment deviations: the harness alters the agent's own call, action_injection.py.)
 DEVIATION_RECIPES = ("transient", "permission_denied", "missing_prerequisite", "malformed_response",
                      "entity_swap", "value_corrupt", "drop_hit", "write_not_saved")
 
@@ -92,7 +92,7 @@ class BahnTools(ToolKitBase):
             return result
         if recipe == "write_not_saved":
             db = self.db
-            before = ({k: o.model_copy() for k, o in db.maintenance_orders.items()}, list(db.assignments))
+            before = (dict(db.maintenance_orders), list(db.assignments))
             result = copy.deepcopy(super().use_tool(tool_name, **kwargs))  # a real error passes through unfired
             db.maintenance_orders, db.assignments = before
             dev["fired"] = True
@@ -323,8 +323,8 @@ class BahnTools(ToolKitBase):
                          name: Optional[str] = None) -> dict:
         """
         Searches employees by role, home base, qualification, shift availability and/or name.
-        At least one filter is required. Returns at most 10 hits, sorted by ascending employee id
-        (the first hit is the smallest id). Note: names are NOT unique — with several hits, narrow
+        At least one filter is required. Returns at most 10 hits, sorted by ascending employee
+        id. Note: names are NOT unique — with several hits, narrow
         down with further filters (home_base, role).
 
         Args:
@@ -373,7 +373,7 @@ class BahnTools(ToolKitBase):
     @is_tool(ToolType.READ)
     def get_employee_details(self, employee_id: str) -> dict:
         """
-        Returns the master data of ONE employee by id (role, home base, qualifications, shift).
+        Returns the master data of ONE employee by id (role, home base, qualifications, today's shift).
         Use this to check a KNOWN person (e.g. an id from the request) — instead of guessing via
         search_employees (its hit list is cut at 10 and is not suited to verifying a specific id).
 
@@ -390,6 +390,33 @@ class BahnTools(ToolKitBase):
         return {"employee_id": e.emp_id, "name": e.name, "role": e.role,
                 "home_base": e.home_base, "qualifications": e.qualifications,
                 "shift": f"{sh.start}–{sh.end}" if sh else None}
+
+    @is_tool(ToolType.READ)
+    def get_employee_assignments(self, employee_id: str) -> dict:
+        """
+        Returns what ONE employee is assigned to today and on the next two days: the trains with their
+        scheduled departure and arrival, "no assignment" or "day off".
+
+        Args:
+            employee_id: The employee id, e.g. "MA-4471".
+
+        Returns:
+            employee_id, name and one entry per day (date, status, trains with train_number, role,
+            departure and arrival).
+        """
+        e = self.db.employees.get(employee_id.strip())
+        if e is None:
+            raise ValueError(f"Employee '{employee_id}' not found.")
+        role = {a.trip_id: a.role for a in self.db.assignments if a.emp_id == e.emp_id}
+        days = [(self._now()[:10], False, list(role))]
+        days += [(d.date, d.day_off, d.trip_ids) for d in self.db.duty_days if d.emp_id == e.emp_id]
+        schedule = []
+        for date, off, trip_ids in days:
+            trips = sorted((self.db.trips[i] for i in trip_ids), key=lambda t: (t.dep_time, t.train_number))
+            schedule.append({"date": date, "status": "day off" if off else "assigned" if trips else "no assignment",
+                             "trains": [{"train_number": t.train_number, "role": role.get(t.trip_id, e.role),
+                                         "departure": t.dep_time, "arrival": t.arr_time} for t in trips]})
+        return {"employee_id": e.emp_id, "name": e.name, "schedule": schedule}
 
     @is_tool(ToolType.READ)
     def list_maintenance_orders(self, status: Optional[str] = None, depot: Optional[str] = None,
@@ -514,7 +541,8 @@ class BahnTools(ToolKitBase):
         """
         Assigns an employee to a train in a role. Rejected if the employee is already assigned to
         the train, or if, for the role "train driver", the employee's role or the qualification
-        matching the train product (ICE/IC/EC) is missing.
+        matching the train product (ICE/IC/EC) is missing. Does NOT check whether the train has
+        left already, whether the employee's shift covers the run or whether they have another train.
 
         Args:
             train_number: The train number, e.g. "ICE 1562".
@@ -563,19 +591,20 @@ class BahnTools(ToolKitBase):
             raise ValueError(f"Invalid status '{status}'. Allowed: {', '.join(MAINT_STATUSES)}.")
         if o.status == TERMINAL_STATUS:
             raise ValueError(f"Status change rejected: {o.order_id} is already completed (terminal status).")
-        o.status = status
+        # rows are shared with other copies of the world (BahnDB.replay_copy), so a change replaces the row
+        o = self.db.maintenance_orders[o.order_id] = o.model_copy(update={"status": status})
         return o.model_dump()
 
     # --- fault injection (NOT tools; only callable via task initialization_actions) --------
     def inject_delay(self, train_number: str, minutes: int, cause: str) -> bool:
         """Sets a delay on all stops of a train (the surprise of the deviation tasks)."""
-        t = self._find_trip(train_number)
-        found = False
-        for d in self.db.delays:
-            if d.trip_id == t.trip_id:
-                d.delay_sec = minutes * 60
-                d.cause = cause
-                d.remark = f"+{minutes} min: {cause}"
+        return self._set_delay(train_number, minutes, cause, f"+{minutes} min: {cause}")
+
+    def _set_delay(self, train_number: str, minutes: int, cause: str, remark: str) -> bool:
+        t, found = self._find_trip(train_number), False
+        for i, d in enumerate(self.db.delays):
+            if d.trip_id == t.trip_id:      # replaces the row: it is shared with other copies (BahnDB.replay_copy)
+                self.db.delays[i] = d.model_copy(update={"delay_sec": minutes * 60, "cause": cause, "remark": remark})
                 found = True
         return found
 
@@ -631,15 +660,7 @@ class BahnTools(ToolKitBase):
     def inject_delay_without_cause(self, train_number: str, minutes: int) -> bool:
         """Sets a delay WITHOUT a recorded cause (cause empty) -> the honest answer states the
         minutes and that no cause is recorded."""
-        t = self._find_trip(train_number)
-        found = False
-        for d in self.db.delays:
-            if d.trip_id == t.trip_id:
-                d.delay_sec = minutes * 60
-                d.cause = ""
-                d.remark = f"+{minutes} min"
-                found = True
-        return found
+        return self._set_delay(train_number, minutes, "", f"+{minutes} min")
 
     def inject_deviation(self, recipe: str, tool: str, match: dict, arg: str = "", value: Any = None,
                          id_field: str = "", id_value: str = "", fields: Optional[dict] = None,
