@@ -64,7 +64,7 @@ def main():
     base_model = AutoModelForCausalLM.from_pretrained(
         base_model_id,
         trust_remote_code=True,
-    ).to(torch.bfloat16).cuda()
+    ).to(torch.bfloat16).to("cuda" if torch.cuda.is_available() else "cpu")
 
     # Probe-Gewicht VOR dem Merge sichern (ein LoRA-Ziel-Modul) -> Grundlage beider Asserts unten.
     probe_key = next((n for n, _ in base_model.named_parameters()

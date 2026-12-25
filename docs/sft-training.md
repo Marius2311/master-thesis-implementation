@@ -1,0 +1,45 @@
+# SFT training (WP6, first part)
+
+LoRA training of the primary student (Qwen3-4B) on the demonstrations of `docs/training-data.md`. Code: `training_pipeline/train_traj.py`; the one command for the H100: `ops/sft_run.sh`. RL is not covered here.
+
+## 1. Commands on the H100
+
+| Step | Command | GPU |
+|---|---|---|
+| install and test the environment, check the data of the trial | `bash ops/sft_run.sh prep` | no |
+| short test of the whole chain | `tmux new -d -s sfttest "bash ops/sft_run.sh test > /data/msc/sft_test.log 2>&1"` | yes |
+| real training and all epochs on dev | `tmux new -d -s sft "SEED=42 bash ops/sft_run.sh train > /data/msc/sft_train.log 2>&1"` | yes |
+
+- `test` and `train` take the lock `/data/msc/gpu.lock`, which `ops/fill_gaps.sh` respects too, wait for the end of `ops/night_run.sh`, and wait while another program uses the card.
+- `train` refuses to start until `test` has passed with the same commit. It works on its own copy of the data.
+- The same command continues after a stop (`tmux kill-session -t sft`) or a crash, at most 50 steps back.
+- Results: `/data/msc/sft/summary_*.txt`; adapters of all epochs: `/data/msc/sft/full_s42/run/ep{1,2,3}`.
+
+## 2. Settings
+
+| Setting | Value | Where |
+|---|---|---|
+| LoRA rank / scaling / dropout | 32 / 64 / 0.05, all attention and MLP matrices | `config/pipeline_config.yaml` |
+| Learning rate | 2e-4, 3% warm-up, cosine decay | same, `train_traj.py` |
+| Batch | 16 examples per step, computed one after the other | `ops/sft_run.sh` |
+| Noise on the embeddings (NEFTune) | alpha 5 | `ops/sft_run.sh` |
+| Epochs | 3, an adapter after each | `EPOCHS` |
+| Length | no limit; at 32,768 tokens, the context of the data generation, the start is refused | `--max-seq-len` |
+| Seed | LoRA start values, order, dropout | `SEED` |
+
+These are the starting values of the thesis table; only the length limit differs (12,288 would have dropped examples and broken their pairs). They are the same for every condition.
+
+**One example per micro-batch.** Without padding, PyTorch's own attention uses its flash kernel, so flash-attn is not needed. Logits are computed only where a token is trained, so Liger is not needed. Every token of a step has the same weight, whatever the split (tested).
+
+## 3. Choice of the checkpoint
+
+On dev, never on test. After the training every epoch runs once on all dev tasks with the frozen setup, without retries. Proposed rule, **not yet confirmed by Marius**: the epoch with the highest task success, the same rule for every condition. The script prints task success, format validity, check score and reward of all epochs and chooses nothing itself.
+
+## 4. What was tested where
+
+| Part | Tested |
+|---|---|
+| Prompt rendering of the training = prompt of vLLM 0.33 | token counts of 288 runs of the 4B on the H100 (22 Dec 2026), with the older prompt; the GPU test compares ids with the present one |
+| Loss, split into micro-batches, restart, refusal of long examples, merge | CPU, tiny random model (`tests/test_train_traj.py`) |
+| `ops/sft_run.sh test` and `train` | CPU rehearsal with a simulated server |
+| Memory, speed, vLLM with the merged model, learning at all | **not yet**; this is what `test` is for (learning: only the real run shows it) |
