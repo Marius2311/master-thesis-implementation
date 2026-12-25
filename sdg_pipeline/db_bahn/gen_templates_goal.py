@@ -355,7 +355,7 @@ def t_goal_workshop(g: Gen, trip, r, inject, twin=False):
     c.carry_out(top)
     return c.build(say(w, [
         f"The workshop has time for one job on the vehicle of {z}. Please make use of it.",
-        f"There is a free slot in the workshop for the vehicle of {z}, enough for one job. Please get the right one going.",
+        f"There is a free slot in the workshop for the vehicle of {z}, enough for one job. Please have the right one carried out.",
     ]), "GOAL: use workshop time", [top["order_id"]], conditions=1, constraints=2, decides=("severity", "due_at", "status"))
 
 

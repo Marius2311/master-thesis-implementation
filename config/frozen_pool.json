@@ -1,5 +1,5 @@
 {
- "sha256": "2afb3ba24d5f6a0c6ae0c8217935f75ac91b75d730189c9145ad689ca0cb9be1",
+ "sha256": "6917616b5ce87802dad1ee21e73a3fcac62c8e80e1d426e6dcf39e385efcfbbf",
  "files": [
   "db.json",
   "tasks.json",
@@ -13,5 +13,10 @@
   "sft_train": 7961,
   "rl_extra_clean": 609,
   "sft_extra_clean": 3979
+ },
+ "sft_generation": {
+  "sha256": "2afb3ba24d5f6a0c6ae0c8217935f75ac91b75d730189c9145ad689ca0cb9be1",
+  "commit": "3ea0ac7fcfda0abedcc213a0a09879d82f866fe7",
+  "difference": "only the wording of t_goal_workshop and t_info_data_gap tickets (docs/training-data.md, section 8); same tickets, splits and answer keys"
  }
 }

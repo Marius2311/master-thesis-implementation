@@ -15,7 +15,7 @@ import json
 
 import pytest
 
-from evaluation.trajectory_reward import missing_facts, score_trajectory
+from evaluation.trajectory_reward import _grounding_corpus, _grounding_pass, missing_facts, score_trajectory
 from tests.db_bahn_helpers import Scenes, copy, env_for, mk_call, oracle_trace
 
 
@@ -175,6 +175,21 @@ def test_04_hallucinated_info_fails_grounding(info_crew):
     r = score_trajectory(task, msgs, key)
     assert r["score"] == 0.0 and not r["components"]["grounding"], f"hallucination must fail: {r}"
     assert not r["components"]["actions_pass"], "expected-tools check must fail without tool calls"
+
+
+def test_04b_the_current_time_of_the_policy_is_not_invented(info_crew):
+    # 25 Dec 2026: every attempt on a train that had left (IC 2369) failed here; the answers name the current time
+    task, key, _zug, _zn, msgs = info_crew
+    for text, ok in (("It is 12:00 now (2026-06-29).", True), ("It is 12:01 now.", False), ("Today is 2026-06-28.", False)):
+        said = copy(msgs)
+        said[-1]["content"] += " " + text
+        assert score_trajectory(task, said, key)["components"]["grounding"] == ok, text
+
+
+def test_04c_a_time_after_midnight_may_be_written_both_ways():
+    corpus = _grounding_corpus([{"role": "tool", "content": '{"arrival": "25:30"}'}], "")
+    assert _grounding_pass("Arrival 25:30, that is 01:30 on the next day.", corpus) == (True, [])
+    assert _grounding_pass("Arrival 01:31.", corpus) == (False, ["01:31"])
 
 
 def test_05_injected_action_passes(dom, scenes):
