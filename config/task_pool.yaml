@@ -21,7 +21,7 @@ departed_share: 0.20       # share of the tickets of a crew template that concer
 # tasks that cannot stay in as normal tickets without a twin (3 of 7,965).
 profiles:
   small:                   # while coding, for the tests and for CI: about 20 tasks per template, goal-only ones twice as many
-    groups_per_template: {test: 4, dev: 4, rl_train: 2, sft_train: 4}
+    groups_per_template: {test: 4, dev: 4, rl_train: 3, sft_train: 5}
     pair_share: {test: 0.7, dev: 0.6, rl_train: 1.0, sft_train: 1.0}
     max_per_template: 40   # eligible tasks generated per template to choose from
     enforce: false         # targets below are only reported
