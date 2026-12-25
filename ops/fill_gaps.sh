@@ -50,8 +50,8 @@ status() { echo "$(date '+%d %b %H:%M') $*" >"$OUT/status.txt"; }
 say() { echo "== $(date '+%d %b %H:%M') $*"; status "$*"; }
 note() { echo "$*" | tee -a "$OUT/summary.txt"; }
 stop_here() { say "STOPPED: $*"; note "STOPPED: $*"; exit 1; }
-RUN=
-trap 'say "stopped from outside; the same command continues"; [ -z "$RUN" ] || { kill -TERM -- "-$RUN" 2>/dev/null; wait "$RUN" 2>/dev/null; }; exit 143' TERM HUP INT
+RUN= WATCH=
+trap '[ -z "$WATCH" ] || kill "$WATCH" 2>/dev/null; say "stopped from outside; the same command continues"; [ -z "$RUN" ] || { kill -TERM -- "-$RUN" 2>/dev/null; wait "$RUN" 2>/dev/null; }; exit 143' TERM HUP INT
 pause() { sleep "$POLL" 8>&- & wait $!; }        # unlike a plain sleep, a stop ends it at once
 py() { nice "$TAU2PY" "$@" 8>&-; }
 [ -x "$TAU2PY" ] || stop_here "no python in $TAU2PY"
@@ -117,7 +117,7 @@ fi
 
 # --- 3. and 4. the teacher ------------------------------------------------------------------------
 generate() {     # generate NAME FOLDER POOL IDS
-  local name=$1 dir=$2 pool=$3 ids=$4 used watch rc
+  local name=$1 dir=$2 pool=$3 ids=$4 used rc
   [ -f "$dir/traces_sft.jsonl.done" ] || [ -f "$dir/ended_early" ] && return 0
   mkdir -p "$dir"; free_port
   if command -v nvidia-smi >/dev/null; then
@@ -126,7 +126,7 @@ generate() {     # generate NAME FOLDER POOL IDS
     done
   fi
   say "$name: $(wc -l <"$ids") tickets (details: $dir/generate.log)"
-  ( while sleep "$POLL"; do status "$name: $(cat "$dir/traces_sft.jsonl" 2>/dev/null | wc -l) of $(wc -l <"$ids") tickets done"; done ) 8>&- & watch=$!
+  ( while sleep "$POLL"; do status "$name: $(cat "$dir/traces_sft.jsonl" 2>/dev/null | wc -l) of $(wc -l <"$ids") tickets done"; done ) 8>&- & WATCH=$!
   # STOP_BELOW=0: these are the tickets the teacher failed before, a low share is expected and no sign of a fault
   env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 setsid bash ops/smoke/wp5_h100.sh 8>&- & RUN=$!
   while kill -0 "$RUN" 2>/dev/null; do
@@ -137,7 +137,7 @@ generate() {     # generate NAME FOLDER POOL IDS
     pause
   done
   wait "$RUN"; rc=$?; RUN=
-  kill "$watch" 2>/dev/null; wait "$watch" 2>/dev/null
+  kill "$WATCH" 2>/dev/null; wait "$WATCH" 2>/dev/null; WATCH=
   if [ -f "$dir/ended_early" ]; then
     rm -f "$OUT/enough"
     note "$name was ended early: $(cat "$dir/traces_sft.jsonl" 2>/dev/null | wc -l) of $(wc -l <"$ids") tickets done"; touch "$dir/traces_sft.jsonl"; return 0
