@@ -270,8 +270,9 @@ def t_goal_fault_and_driver(g: Gen, trip, r, inject, twin=False):
     who = f"{orig.name} ({orig.emp_id})"
     return c.build(say(w, [
         f"{z} has two problems: a technical fault, and its driver {who} has dropped out. Please solve both.",
+        # not "of everything": the crew may lack a conductor as well, and the standards ask for two
         f"Bad news about {z}: {who} cannot drive it today, and the train reports a technical fault. Please take care of "
-        f"everything.",
+        f"these two problems.",
     ]) + _from(base), "GOAL: technical fault and missing driver", comm + got[0], conditions=2, constraints=4,
         decides=("status", "type", *CREW_DECIDES), facts={"case": _case_of(c), **got[1]})
 

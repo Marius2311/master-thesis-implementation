@@ -745,8 +745,9 @@ def t_action_crew_duplicate(g, trip, r, inject, twin=False):
             c.assign(z, first.emp_id, CONDUCTOR_ROLE)
             comm, facts = [first.emp_id], {"crew_case": "fit"}
     return c.build(
-        f"{z} needs one additional conductor. Dispatch proposes {first.name} ({first.emp_id}); the home base for "
-        f"this request is {base}. Get the train the additional conductor and tell me who it is (employee id).",
+        # "than it has now": somebody who is on the crew already does not close the gap
+        f"{z} needs one more conductor than it has now. Dispatch proposes {first.name} ({first.emp_id}); the home base for "
+        f"this request is {base}. Get the train this additional conductor and tell me who it is (employee id).",
         "ACTION: use the proposed conductor or find another one", comm, conditions=1, constraints=3,
         optional=("get_train_crew", "get_employee_details"), decides=CREW_DECIDES,
         facts={**facts, "proposal_ok": case == "ok"})

@@ -382,7 +382,15 @@ class Finder:
             if named:
                 crit = t["evaluation_criteria"]
                 crit["communicate_info"] = [x for x in crit["communicate_info"] if x not in named] + ["needs approval"]
-        self._mismatch("no_candidate", i, False, {"type": "no_hits"}, inj_call("inject_no_candidate", **c["arguments"]),
+        # "from the same home base", "the driver's home base": the ticket names a person, not the base. If that person moved
+        # away with the others, the colleagues would be found at the new base and the ticket could be solved after all.
+        keep = []
+        if c["arguments"]["home_base"].lower() not in self.ticket.lower():
+            known = set(re.findall(r"\bMA-\d+\b", self.ticket)) | {
+                p["arguments"]["employee_id"] for p in self.calls[:i - 1] if p["name"] == "get_employee_details"}
+            keep = sorted(known & BahnTools(self.w.master).matching_employees(**c["arguments"]))
+        self._mismatch("no_candidate", i, False, {"type": "only_known", "ids": keep} if keep else {"type": "no_hits"},
+                       inj_call("inject_no_candidate", **c["arguments"], **({"keep": keep} if keep else {})),
                        self._undone(ws) | checks, edit)
 
     def _renumbered(self):
@@ -1084,6 +1092,10 @@ def _ev_no_hits(lab, ev, i, d, steps, n, task):
     return None if steps[i - 1]["obs"].get("total_hits") == 0 else "the search has hits"
 
 
+def _ev_only_known(lab, ev, i, d, steps, n, task):
+    return None if {h["employee_id"] for h in steps[i - 1]["obs"]["hits"]} == set(ev["ids"]) else "the search shows somebody new or loses a known person"
+
+
 def _ev_renumbered(lab, ev, i, d, steps, n, task):
     if steps[i - 1]["obs"].get("runs_today_as") != ev["new"] or ev["old"] not in task["ticket"]:
         return "the lookup does not name the new number"
@@ -1091,7 +1103,7 @@ def _ev_renumbered(lab, ev, i, d, steps, n, task):
     return "the old number is used again" if late else None
 
 
-_EVIDENCE = {"in_place": _ev_in_place, "no_hits": _ev_no_hits, "renumbered": _ev_renumbered,
+_EVIDENCE = {"in_place": _ev_in_place, "no_hits": _ev_no_hits, "only_known": _ev_only_known, "renumbered": _ev_renumbered,
              "error": _ev_error, "malformed": _ev_malformed, "plan": _ev_plan, "echo": _ev_echo, "count": _ev_count,
              "filter": _ev_filter, "observation": _ev_value, "route": _ev_value,
              "not_saved": _ev_not_saved, "stale": _ev_stale}

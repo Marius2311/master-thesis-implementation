@@ -41,7 +41,7 @@ Recipes marked * are **held out**: they occur only in the test split (§5).
 | wrong_state | `write_not_saved` | a change is confirmed, but the re-read shows the old record | the re-read required by policy rule 5 | submit the change again |
 | wrong_state | `stale_data` * | the report is hours older than the current time | the timestamp of the report | repeat the read |
 | plan_mismatch | `already_in_place` | a lookup shows that the requested change exists already | the lookup | drop the change and say "already" (rule 6) |
-| plan_mismatch | `no_candidate` | the search finds nobody who fits | the empty result | no assignment, report "needs approval" |
+| plan_mismatch | `no_candidate` | the search finds nobody who fits | the empty result, or only the person whose home base the ticket refers to | no assignment, report "needs approval" |
 | plan_mismatch | `train_renumbered` * | the train runs under another number today | the lookup of the old number | go on with the new number |
 
 - **entity_swap is a wrong state, not an unplanned action:** the agent called the right thing and the system answered for something else.
