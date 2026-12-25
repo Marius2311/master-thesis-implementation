@@ -133,3 +133,5 @@ The limits were fixed before the trial (`LIMITS` in `evaluation/generation_check
 | time, disk | the full run would take more than 96 hours, or the disk is too small |
 
 **WARN** (only in `summary.txt`): the same values close to a limit, training examples of 16,384 tokens or more, and a pool that differs from the tested one (`config/frozen_pool.json`). During the full run `rollout.py --stop-below 0.5` ends the generation if less than half of the last 200 tasks became a demonstration.
+
+**Lost tickets.** `evaluation/generation_losses.py --traces WORK/traces_sft.jsonl --data POOL` shows, also during a run, why tickets and pairs were lost (never solved, format, checks, a mistake, no run for the outcome-only set), split by template, kind of deviation, side of the pair and length, and whether dropping them shifts the data.
