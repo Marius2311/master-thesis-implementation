@@ -52,7 +52,7 @@ note() { echo "$*" | tee -a "$OUT/summary.txt"; }
 stop_here() { say "STOPPED: $*"; note "STOPPED: $*"; exit 1; }
 RUN= WATCH=
 trap '[ -z "$WATCH" ] || kill "$WATCH" 2>/dev/null; say "stopped from outside; the same command continues"; [ -z "$RUN" ] || { kill -TERM -- "-$RUN" 2>/dev/null; wait "$RUN" 2>/dev/null; }; exit 143' TERM HUP INT
-pause() { sleep "$POLL" 8>&- & wait $!; }        # unlike a plain sleep, a stop ends it at once
+pause() { sleep "$POLL" 7>&- 8>&- & wait $!; }        # unlike a plain sleep, a stop ends it at once
 py() { nice "$TAU2PY" "$@" 8>&-; }
 [ -x "$TAU2PY" ] || stop_here "no python in $TAU2PY"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || stop_here "this clone holds uncommitted changes, so its version could not be named"
@@ -119,16 +119,20 @@ fi
 generate() {     # generate NAME FOLDER POOL IDS
   local name=$1 dir=$2 pool=$3 ids=$4 used rc
   [ -f "$dir/traces_sft.jsonl.done" ] || [ -f "$dir/ended_early" ] && return 0
-  mkdir -p "$dir"; free_port
+  mkdir -p "$dir"
+  # $B/gpu.lock is held from the first to the last GPU step of a script: the short training test frees the memory in between
+  exec 7>"$B/gpu.lock"
+  until flock -n 7; do status "WAITING for the GPU, another script holds $B/gpu.lock"; pause; done
+  free_port
   if command -v nvidia-smi >/dev/null; then
     while used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1); [ "${used:-0}" -ge 8000 ]; do
       status "WAITING for the GPU, another program uses $used MiB"; pause
     done
   fi
   say "$name: $(wc -l <"$ids") tickets (details: $dir/generate.log)"
-  ( while sleep "$POLL"; do status "$name: $(cat "$dir/traces_sft.jsonl" 2>/dev/null | wc -l) of $(wc -l <"$ids") tickets done"; done ) 8>&- & WATCH=$!
+  ( while sleep "$POLL"; do status "$name: $(cat "$dir/traces_sft.jsonl" 2>/dev/null | wc -l) of $(wc -l <"$ids") tickets done"; done ) 7>&- 8>&- & WATCH=$!
   # STOP_BELOW=0: these are the tickets the teacher failed before, a low share is expected and no sign of a fault
-  env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 setsid bash ops/smoke/wp5_h100.sh 8>&- & RUN=$!
+  env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 setsid bash ops/smoke/wp5_h100.sh 7>&- 8>&- & RUN=$!
   while kill -0 "$RUN" 2>/dev/null; do
     if [ -f "$OUT/enough" ]; then
       say "$name: ended early, going on with what is there"
@@ -137,6 +141,7 @@ generate() {     # generate NAME FOLDER POOL IDS
     pause
   done
   wait "$RUN"; rc=$?; RUN=
+  exec 7>&-
   kill "$WATCH" 2>/dev/null; wait "$WATCH" 2>/dev/null; WATCH=
   if [ -f "$dir/ended_early" ]; then
     rm -f "$OUT/enough"

@@ -175,12 +175,14 @@ Asked for by Marius on 25 Dec 2026: no kind of ticket that is tested may be miss
 
 1. **Count.** `evaluation/coverage.py` compares the complete pairs with the plan, per template, per recipe and per combination of both. The target is always the plan and never the test: the columns about the test only show how much of it a gap concerns.
 2. **Second try.** The teacher gets the same budget once more (§1) for every side without a demonstration. The good side of the pair is kept. If the wording of a ticket was corrected (§8), both sides run again, because a pair must show the same ticket. The attempts carry `"round": 2`.
-3. **Replacements.** For pairs still missing, `sdg_pipeline/db_bahn/gen_spare.py` makes new pairs of the same template with the same recipes, up to the plan, in at most three rounds (`SPARE_ROUNDS`, 0 = none). They come from tickets that no split uses, then from `sft_extra_clean`, whose ticket then moves. Ids and texts differ from every ticket of dev, test and RL (tested). They stand in the split `sft_spare` of a copy of the pool; all splits that are measured stay the same.
+3. **Replacements.** For pairs still missing, `sdg_pipeline/db_bahn/gen_spare.py` makes new pairs of the same template with the same recipes, up to the plan, in at most three rounds. Only on request (`SPARE_ROUNDS=3`): by default the script stops after the second try with complete training sets in `final/sft`, because Marius wants to see the gap report first (25 Dec 2026). The sets with replacements go to `final_replaced/sft`. They come from tickets that no split uses, then from `sft_extra_clean`, whose ticket then moves. Ids and texts differ from every ticket of dev, test and RL (tested). They stand in the split `sft_spare` of a copy of the pool; all splits that are measured stay the same.
 
 In a simulation that lost 611 of the 3,979 pairs, 576 could be replaced. `t_goal_station_gap` and `t_info_iteration_conditional` have no ticket left, so only the second try can help there.
 
 **Why in this order.** A second try keeps the planned tickets, also the hard ones. A replacement keeps the number per template and recipe, but within this group it prefers tickets the teacher can solve. So it comes second.
 
 **To state in the thesis:** a ticket had up to two full searches; how many examples come from the second try and from replacements (`manifest.json`, `summary.txt`); demonstrations are selected by success, so the hardest tickets of a kind are under-represented even where the numbers are complete; evaluation never repeats or replaces a run.
+
+**When the GPU is needed earlier:** `touch $OUT/enough` ends the running part and builds the sets with what is there; the tickets come in rounds over the templates, so every template has had its share. Such a set is a preliminary one: which pairs it lacks then also depends on time. `STOP_DEV_RUNS=1` ends the measurements on dev that follow the main generation. Every script that uses the GPU holds `$B/gpu.lock` from its first to its last GPU step.
 
 `PREVIEW=1 bash ops/fill_gaps.sh` counts the gaps on the CPU, also during the main run.
