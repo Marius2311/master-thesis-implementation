@@ -121,14 +121,33 @@ def _flat(s: str) -> str:
 # --- required facts: the same fact in an equivalent form -----------------------------------------------------------------
 # 23.12.2026: right answers failed because they said "a 75-minute delay" for "75 min" or "a technical fault" for the cause
 # "technical fault on the train". Accepted are only forms that state the same fact; the fixed phrases of policy rule 7
-# stay literal, because every model is told them and they separate outcomes that exclude each other.
+# stay literal, because every model is told them and they separate outcomes that exclude each other. Two exceptions (25.12.2026):
+# "need approval" is the plural of the phrase, and a change the system refused is "not changed" as well as "not possible" by the
+# wording of the rule, so any clear statement of it counts (Marius, 25.12.2026). Whether the change was tried and nothing was
+# changed is checked on the calls and the final state.
 _MINUTES = r"[\s-]*min(?:ute)?s?(?![a-z])"
 _DURATION = re.compile(rf"(?<!\d)(?<!\d[.,:])(?:(\d+)[\s-]*(?:hours?|hrs?|h)(?![a-z])(?:[\s-]*(?:and\s+)?(\d+){_MINUTES})?|(\d+){_MINUTES})")
 _FAULT = "technical fault on the train"      # the only cause of the domain that names a technical fault
 
 
+_APPROVAL = r"(?<!not )(?<!n't )\bneeds? (?:a manager's |manager )?approval"
+_REFUSED = re.compile(r"\bdenied|\bdenial|\brefused|\brejected|(?:\bnot |\bun)authori[sz]ed")
+_NO_CHANGE = re.compile(r"\bunchanged|\bno changes?\b")
+_UNDONE = re.compile(r"not possible|\b(?:could|can) ?not be\b|\b(?:couldn't|can't) be\b|\bunable to\b|"
+                     r"\b(?:was|were|has been|have been) not (?:\w+ly )?(?:made|saved|\w+ed)\b|\bnot been \w+ed\b")
+
+
+def _refused_change(text: str) -> bool:
+    """A refused change in other words: the refusal, and that the change did not happen. One of them alone is not enough:
+    "denied at first, now completed" claims a change that nobody made."""
+    refused, unchanged = _REFUSED.search(text), _NO_CHANGE.search(text)
+    return bool(refused and (unchanged or _UNDONE.search(text)) or unchanged and "not possible" in text)
+
+
 def _fact_pattern(fact: str) -> str:
     """Regular expression of one required fact (already _flat). Numbers must be whole, so "ICE 157" is not in "ICE 1576"."""
+    if fact == "needs approval":
+        return _APPROVAL
     if fact == _FAULT:
         return r"(?<!no )(?<!not a )(?<!not )(?<!not due to a )technical fault"
     if fact in ("suitable", "reached"):      # their opposite contains them
@@ -146,7 +165,8 @@ def missing_facts(facts: list[str], text: str) -> list[str]:
     for fact in facts:
         f = _flat(fact or "")
         length = re.fullmatch(r"(\d+) min", f)
-        if not (int(length[1]) in minutes if length else re.search(_fact_pattern(f), text)):
+        if not (int(length[1]) in minutes if length else re.search(_fact_pattern(f), text)
+                or f == "not changed" and _refused_change(text)):
             out.append(fact)
     return out
 
@@ -185,16 +205,18 @@ def _final_answer(messages: list[dict]) -> str:
     return ""
 
 
-def _status_right(final: str, expected: list[str]) -> bool:
+def _status_right(final: str, expected: list[str], facts: list[str] | None = None) -> bool:
     """"not possible" and "needs approval" exclude each other (policy rule 7), so the final answer must not give the
     wrong one, nor both to be safe. `communicate` checks that the right one was given at all; an expected approval also has to stand
     in the final answer. "Needs approval" is wrong
     wherever the key does not expect it, because then somebody suitable exists or no manager could help. "Not possible"
-    is only checked where approval is the answer: elsewhere it may rightly describe a person who was passed over."""
-    text = _flat(answer_text(final))
+    is only checked where approval is the answer: elsewhere it may rightly describe a person who was passed over, and
+    next to a change the system refused (`facts`) it belongs to that change."""
+    text = re.sub(r"[*`]", "", _flat(answer_text(final)))
+    says = re.search(_APPROVAL, text) is not None
     if "needs approval" not in expected:
-        return "needs approval" not in text
-    return "needs approval" in text and ("not possible" in expected or "not possible" not in text)
+        return not says
+    return says and ("not possible" in expected or "not changed" in (facts or []) or "not possible" not in text)
 
 
 def _completed(messages: list[dict]) -> bool:
@@ -220,7 +242,8 @@ def _grounding_corpus(messages: list[dict], ticket: str) -> str:
     # is legitimate reasoning, not hallucination (e.g. planned 18:30 + 45 min -> 19:15). Augment the corpus
     # with all such derivations. Times only — ids/dates stay strict.
     times = {(int(h), int(mi)) for h, mi in re.findall(r"\b(\d{1,2}):(\d{2})\b", raw)}
-    delays = {int(d) for d in re.findall(r'"delay_minutes"\s*:\s*(\d+)', raw)}
+    # also feeder_delay_minutes and connection_delay_minutes of check_connection
+    delays = {int(d) for d in re.findall(r'"(?:\w+_)?delay_minutes"\s*:\s*(\d+)', raw)}
     delays |= {int(d) for d in re.findall(r"\+(\d+)\s*min", raw)}  # remarks "+N min: cause" (tools.py)
     derived = []
     for h, mi in times:
@@ -232,6 +255,10 @@ def _grounding_corpus(messages: list[dict], ticket: str) -> str:
             # after midnight the hours count on (policy): 28:13 + 105 min is 29:58
             if (total := h * 60 + mi + d) >= 1440:
                 derived.append(f"{total // 60:02d}:{total % 60:02d}")
+    # policy rule 3: a shift may end up to 60 minutes before the arrival, so an answer may name that limit
+    for h, mi in re.findall(r'"arrival"\s*:\s*"(\d{1,2}):(\d{2})"', raw):
+        limit = int(h) * 60 + int(mi) - 60
+        derived += [f"{limit // 60:02d}:{limit % 60:02d}"] if limit >= 0 else []
     # The policy itself states the current time and that times after midnight count on ("25:30 is 01:30 on the next day").
     # An answer that repeats either ("it left at 06:34, it is 12:00 now") invents nothing.
     derived += [f"{h - 24:02d}:{mi:02d}" for h, mi in times if h >= 24] + [SIM_DATE, SIM_NOW[:5]]
@@ -393,7 +420,7 @@ def score_trajectory(task, messages: list[dict], answer_key: dict | None = None,
         comp["communicate"] = not missing_facts(crit.get("communicate_info") or [], _answer_text(messages))
 
         if "status" in key:
-            comp["status_right"] = _status_right(_final_answer(messages), key["status"])
+            comp["status_right"] = _status_right(_final_answer(messages), key["status"], crit.get("communicate_info"))
 
         if key.get("choices"):
             comp["choice_valid"] = choices_valid(messages, key)

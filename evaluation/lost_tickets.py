@@ -6,14 +6,17 @@ the teacher did instead. To judge whether the teacher, the ticket or the answer 
 
     PYTHONPATH=. python evaluation/lost_tickets.py --traces WORK/traces_sft.jsonl --data POOL_DIR [--templates a,b] [--per-template 3]
 
-Tickets that only lack the run for the outcome-only set are left out: nothing went wrong in them.
+At the end one line per template: why its finished attempts were not accepted (failed parts of the grading, missing words, checks, format,
+own mistakes); one attempt can have several reasons. Tickets that only lack the run for the outcome-only set are left out: nothing went
+wrong in them.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from collections import Counter
+import re
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from agent_format.parser import parse_trace
@@ -61,6 +64,17 @@ def _failed(attempt: dict) -> str:
     return ", ".join(k for k, v in comp.items() if v is False) or "-"
 
 
+def reasons(attempt: dict, facts: list[str]) -> set[str]:
+    """Why one attempt is no demonstration, in short words."""
+    if attempt["finish_reason"] != "final_answer":
+        return {attempt["finish_reason"].split(":")[0]}
+    out = {k for k, v in (attempt["score"].get("components") or {}).items() if v is False}
+    if "communicate" in out:
+        lost = missing_facts(facts, _final_answer(attempt["messages"]))
+        out = out - {"communicate"} | {"without " + re.sub(r"\b[\w-]*\d[\w:-]*", "<value>", x) for x in lost}
+    return out | {w for w in attempt["why_not"] if w != "not_solved"} | {f"own mistake: {m['type']}" for m in mistakes(attempt)}
+
+
 def show(record: dict, key: dict, task: dict) -> list[str]:
     system, attempts = record["messages"][0], record["attempts"]
     facts = [str(x) for x in (task.get("evaluation_criteria") or {}).get("communicate_info") or []]
@@ -101,18 +115,29 @@ def main():
     keys = json.loads((pool / "answer_keys.json").read_text(encoding="utf-8"))
     tasks = {t["id"]: t for t in json.loads((pool / "tasks.json").read_text(encoding="utf-8"))}
     shown: Counter = Counter()
+    seen: Counter = Counter()
+    why: dict[str, Counter] = defaultdict(Counter)
     with open(args.traces, encoding="utf-8") as f:
         for line in f:
             if not line.endswith("\n"):        # a running generation may be in the middle of a line
                 continue
             r = json.loads(line)
             template = r["template"]
-            if only and template not in only or not r.get("attempts") or outcome(r) == "ok":
+            if only and template not in only or not r.get("attempts"):
+                continue
+            seen[template] += 1
+            if outcome(r) == "ok":
                 continue
             shown[template] += 1
+            facts = [str(x) for x in tasks[r["task_id"]]["evaluation_criteria"].get("communicate_info") or []]
+            for a in r["attempts"]:
+                why[template].update(reasons(a, facts) or {"nothing"})
+                why[template]["attempts"] += 1
             if shown[template] <= args.per_template:
                 print("\n".join(show(r, keys[r["task_id"]], tasks[r["task_id"]])))
-    print("\nlost tickets per template: " + ", ".join(f"{t} {n}" for t, n in shown.most_common()))
+    print("\nlost tickets per template, and what was wrong in their attempts:")
+    for t, n in shown.most_common():
+        print(f"  {t}: {n} of {seen[t]} tickets, {why[t].pop('attempts')} attempts: " + ", ".join(f"{w} {k}" for w, k in why[t].most_common(9)))
 
 
 if __name__ == "__main__":

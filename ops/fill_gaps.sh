@@ -17,7 +17,8 @@
 #   cat /data/msc/fill/summary.txt          this is what to send back
 # The same command continues after a stop or a crash. Stop: tmux kill-session -t fill
 #   PREVIEW=1 bash ops/fill_gaps.sh         only step 2, in its own folder, without the GPU and also during the night run: how large are the
-#                                           gaps so far, how long would the retry take
+#                                           gaps so far, how long would the retry take, what went wrong per template
+#                                           (SHOW=template,template prints lost tickets of these in detail)
 # Exit code 0 = the training data in $OUT/final/sft are complete.
 # =============================================================================
 set -uo pipefail
@@ -55,7 +56,7 @@ fi
 # --- 2. new pool, stored attempts graded again, gaps ----------------------------------------------
 POOL=$OUT/pool_0
 if [ ! -d "$POOL" ]; then
-  say "building the ticket pool with the corrected wording (CPU, a few minutes)"
+  say "building the corrected ticket pool (CPU, a few minutes)"
   rm -rf "$POOL.part"; mkdir -p "$POOL.part"
   py sdg_pipeline/db_bahn/seed_worldstate.py --gtfs-dir data/raw/db_sandbox/gtfs_de_fv --out "$POOL.part/db.json" --seed 42 >"$OUT/pool.log" 2>&1 \
     && DB_BAHN_DATA="$POOL.part" py sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile "${POOL_PROFILE:-full}" --out-dir "$POOL.part" >>"$OUT/pool.log" 2>&1 \
@@ -68,7 +69,7 @@ regrade() {      # regrade OUTPUT
   local need free
   need=$(( $(stat -c %s "$MAIN/traces_sft.jsonl") * 4 / 1024 )); free=$(df --output=avail "$OUT" | tail -1)
   [ "$free" -gt "$need" ] || stop_here "too little disk space in $OUT: $((free / 1048576)) GB free, $((need / 1048576)) GB needed"
-  DB_BAHN_DATA="$OLD" py evaluation/regrade.py --data "$OLD" --input "$MAIN/traces_sft.jsonl" --workers "${WORKERS:-8}" --out "$1.part" >"$OUT/regrade.txt" 2>&1 \
+  DB_BAHN_DATA="$OLD" py evaluation/regrade.py --data "$OLD" --new "$POOL" --input "$MAIN/traces_sft.jsonl" --workers "${WORKERS:-8}" --out "$1.part" >"$OUT/regrade.txt" 2>&1 \
     || { tail -5 "$OUT/regrade.txt"; stop_here "grading again failed (see $OUT/regrade.txt)"; }
   mv "$1.part" "$1"
 }
@@ -84,7 +85,12 @@ note "graded again with the corrected checks:"; tee -a "$OUT/summary.txt" <"$OUT
 coverage "after the main run" "$GRADED" "$POOL"
 fill() { py data_pipeline/fill_gaps.py "$@" --main "$GRADED" --old "$OLD" --new "$POOL" 2>>"$OUT/errors.log" || stop_here "fill_gaps.py $1 failed (see $OUT/errors.log)"; }
 if [ "${PREVIEW:-0}" = 1 ]; then
-  fill retry --out "$OUT/preview_ids.txt" | tee -a "$OUT/summary.txt"; rm -f "$GRADED"
+  fill retry --out "$OUT/preview_ids.txt" | tee -a "$OUT/summary.txt"
+  note ""; note "--- what was wrong ---"
+  lost() { py evaluation/lost_tickets.py --traces "$GRADED" --data "$OLD" "$@" 2>>"$OUT/errors.log" | tee -a "$OUT/summary.txt"; }
+  lost --per-template 0
+  [ -z "${SHOW:-}" ] || lost --templates "$SHOW" --per-template "${SHOW_N:-3}"
+  rm -f "$GRADED"
   say "PREVIEW DONE, nothing was generated"; exit 0
 fi
 

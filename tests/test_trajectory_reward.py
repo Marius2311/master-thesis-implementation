@@ -15,7 +15,7 @@ import json
 
 import pytest
 
-from evaluation.trajectory_reward import _grounding_corpus, _grounding_pass, missing_facts, score_trajectory
+from evaluation.trajectory_reward import _grounding_corpus, _grounding_pass, _status_right, missing_facts, score_trajectory
 from tests.db_bahn_helpers import Scenes, copy, env_for, mk_call, oracle_trace
 
 
@@ -686,3 +686,49 @@ def test_23c_the_verifier_uses_the_equivalent_forms(t2_double_fault):
     wrong = copy(msgs)
     wrong[-1]["content"] = wrong[-1]["content"].replace(minutes, f"a {n + 5}-minute delay")
     assert not score_trajectory(task, wrong, key)["components"]["communicate"]
+
+
+# --- 25.12.2026: a refused change. Policy rule 7 names "not changed" for it, but also "not possible" for what the rules or tools
+# do not allow, and "permission denied" is both. 154 of 237 teacher answers used the second phrase, none of them a third one.
+@pytest.mark.parametrize("text, ok", [
+    ("Starting WO-2026-1 is not possible: the system denied the change.", True),
+    ("The assignment was **not possible** (permission denied, not authorised for IC 2001).", True),
+    ("Scheduling was refused, so it is not possible.", True), ("Not possible, WO-2026-1 is unchanged.", True),
+    ("WO-2026-1 was not changed.", True),
+    ("Permission was denied, so the driver could not be assigned.", True),
+    ("The system refused the change and WO-2026-1 was not updated.", True),
+    ("The first try was denied, WO-2026-1 is completed now.", False),      # claims a change that nobody made
+    ("The change was made, no changes to the crew.", False),
+    ("It is not possible to say when the train arrives.", False),   # says nothing about a refused change
+    ("WO-2026-1 is completed.", False), ("Done, permission granted.", False),
+])
+def test_24_a_refused_change_in_clear_other_words(text, ok):
+    assert (missing_facts(["not changed"], text) == []) == ok
+    assert missing_facts(["needs approval"], text) == ["needs approval"]     # no other phrase becomes looser
+
+
+@pytest.mark.parametrize("text, ok", [
+    ("ICE 1: needs approval", True), ("No assignment was made, both parts need approval.", True),
+    ("This needs a manager's approval.", True),
+    ("This does not need approval.", False), ("There is no need for approval.", False), ("A manager has to agree.", False),
+])
+def test_24b_the_plural_of_needs_approval_counts_on_both_sides(text, ok):
+    assert (missing_facts(["needs approval"], text) == []) == ok
+    assert _status_right(text, ["needs approval"]) == ok
+    assert _status_right(text, []) == (not ok)                 # where nobody has to decide it is wrong in the plural too
+
+
+def test_24c_a_refused_change_next_to_a_missing_person():
+    text = "IC 1 needs approval. The order is not possible, the change was denied."
+    assert not _status_right(text, ["needs approval"])
+    assert _status_right(text, ["needs approval"], ["needs approval", "not changed"])
+
+
+def test_24d_times_that_follow_from_the_rules():
+    obs = [{"role": "tool", "content": '{"train_number": "IC 1", "departure": "19:37", "arrival": "20:13"}'},
+           {"role": "tool", "content": '{"stop": "X", "arrival_effective": "18:10", "feeder_delay_minutes": 0, "connection_delay_minutes": 16}'}]
+    corpus = _grounding_corpus(obs, "")
+    assert _grounding_pass("The shift may end at 19:13 at the earliest.", corpus) == (True, [])      # rule 3: 60 minutes
+    assert _grounding_pass("It arrives at about 18:26.", corpus) == (True, [])                       # 18:10 + 16
+    assert _grounding_pass("It may leave at 18:37.", corpus)[0] is False                             # the rule is about arrivals
+    assert _grounding_pass("The shift may end at 18:13.", corpus)[0] is False                        # two hours are no rule

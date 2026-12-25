@@ -149,8 +149,25 @@ The teacher failed some tickets in the same way every time. `evaluation/lost_tic
 
 - **Pool:** same tickets, splits, answer keys and deviations; only the two texts changed. `config/frozen_pool.json` holds the new hash and that of the running generation. Dev, test and RL use the new pool. The SFT traces keep the ticket the teacher read.
 - **Stored runs** are graded again with `evaluation/regrade.py`, with the pool they were made with and without a GPU. Only tickets whose wording changed need new runs.
-- **Not changed:** the fixed phrases of rule 7 ("not changed", "needs approval") stay literal, because every model is told them. Wrong argument names, a malformed "for each" step and missing checks are real errors of the teacher.
+- **Not changed:** wrong argument names, a malformed "for each" step and missing checks are real errors of the teacher.
 - **Search for further cases:** `evaluation/repeated_failures.py` lists tickets whose finished attempts are nearly all rejected with the same result, and counts over all attempts which values were refused as invented and which required words were missing. The list holds suspects, not errors: each one has to be read.
+
+### Second round, after 893 tickets (25 Dec 2026, evening)
+
+`evaluation/failed_answers.py` showed what the refused answers really said. The world, the wording and the checks were corrected where the mistake was ours; Marius agreed to other clear words for a refused change.
+
+| Cause | Correction | Tickets: test / dev / RL / SFT |
+|---|---|---|
+| `no_candidate` moves everybody who fits to another home base. `t_long_shift_cover` and `t_long_shift_handover` name the base only through a person ("from the driver's home base"), and that person moved too. So the ticket meant the new base, where all the suitable colleagues were: **the answer key was wrong, the teacher was right** | the person who defines the base stays (`keep`); the search then shows nobody but them. `tests/test_crew_rules.py` checks from the raw tables that nobody suitable is left in any ticket with this recipe | 1 / 6 / 6 / 49 |
+| `t_action_crew_duplicate`: "needs one additional conductor", and the proposed one is on the train already. Rule 6 lets this pass as already done | "needs one more conductor than it has now" for the whole template, so the wording gives nothing away | 17 / 15 / 18 / 120 |
+| a change the system refused had to be called "not changed" literally. Rule 7 also gives "not possible" for what is not allowed; 154 of 237 answers used it | the refusal together with a statement that nothing was changed counts, in any clear words. "Denied at first, completed now" does not | 32 / 38 / 46 / 325 |
+| "both parts **need** approval" | counts like "needs approval", also where it is wrong to say so | any ticket with this verdict |
+| `t_goal_stand_in`: an answer failed if it explained why somebody else was passed over | people named with a reason against them are not offered; anybody else unsuitable still fails | 35 / 28 / 36 / 238 |
+| the limit of the 60-minute rule and a delay from `check_connection` counted as invented times | arrival minus 60 minutes and times with these delays count as derived | any ticket |
+
+- "Needs approval" and "not possible" stay two outcomes that exclude each other.
+- **Stored attempts** at the 49 tickets with the wrong key do not count (`evaluation/regrade.py --new`), also where the teacher had given the expected, wrong answer. These tickets run again in the second try (§9).
+- **Real errors of the teacher, not corrected:** a change that was silently not saved is noticed but not repeated (`t_long_depot_priority`, `t_long_rotation_impact`); "not possible" for a shift that a manager could allow; a stand-in refused because the driver is available.
 
 ## 9. Second try and replacements for lost pairs
 

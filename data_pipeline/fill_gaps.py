@@ -6,7 +6,8 @@ ops/fill_gaps.sh; no quality rule changes, only the number of attempts:
 
   retry   writes the tickets to try again. The good side of a pair is kept, only the side without a demonstration runs again.
           Exception: if the wording of the ticket was corrected after the main run, both sides run again, because the two sides
-          of a pair must show the same ticket.
+          of a pair must show the same ticket. If only the world or the answer key of one side was corrected, that side has no
+          attempts any more (regrade.py --new) and runs again like every other lost side.
   merge   puts everything into one file with one record per ticket, as rollout.py --generation writes it. The attempts of the
           second try follow those of the first ("round": 2), so the selection of build_sft_variants.py works as before.
           A reworded pair is taken from the second try as a whole, or it stays as it was. Records of replacement
@@ -15,7 +16,7 @@ ops/fill_gaps.sh; no quality rule changes, only the number of attempts:
     PYTHONPATH=. python data_pipeline/fill_gaps.py retry --main MAIN.jsonl --old OLD_POOL --new NEW_POOL --out ids.txt
     PYTHONPATH=. python data_pipeline/fill_gaps.py merge --main MAIN.jsonl --old OLD_POOL --new NEW_POOL --retry RETRY.jsonl \
         [--spare SPARE1.jsonl ...] --out ALL.jsonl
-MAIN.jsonl must have been graded with the current checks (evaluation/regrade.py).
+MAIN.jsonl must have been graded with the current checks (evaluation/regrade.py --new NEW_POOL).
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from pathlib import Path
 
 from data_pipeline.build_sft_variants import select
 from evaluation.coverage import from_pool, pairs_of, read
+from evaluation.regrade import corrected_worlds
 
 
 def _tickets(data: str) -> dict[str, str]:
@@ -105,8 +107,11 @@ def main():
         raise SystemExit("--out must not be one of the inputs")
     (keys, splits), (old_keys, old_splits) = from_pool(args.new), from_pool(args.old)
     ids = splits["sft_train"]
-    if ids != old_splits["sft_train"] or any(keys[t] != old_keys[t] for t in ids):
-        raise SystemExit("the two pools differ in more than the wording of the tickets")
+    void = corrected_worlds(args.old, args.new) & set(ids)
+    if ids != old_splits["sft_train"] or any((keys[t]["template"], keys[t].get("pair_id")) != (old_keys[t]["template"], old_keys[t].get("pair_id")) for t in ids):
+        raise SystemExit("the two pools do not hold the same tickets")
+    if wrong := [r["task_id"] for r in read(args.main) if r["task_id"] in void and r.get("attempts")]:
+        raise SystemExit(f"{len(wrong)} tickets with a corrected world still hold old attempts; grade with regrade.py --new first")
     changed = reworded(_tickets(args.old), _tickets(args.new), ids)
     if args.what == "retry":
         demo, minutes = {}, {}

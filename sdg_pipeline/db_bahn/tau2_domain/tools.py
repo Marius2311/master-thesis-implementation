@@ -628,17 +628,23 @@ class BahnTools(ToolKitBase):
         self.assign_crew(train_number, employee_id, role)
         return True
 
-    def inject_no_candidate(self, **filters) -> bool:
-        """Nobody matches these search filters any more: everyone who did belongs to another home base now."""
+    def matching_employees(self, role: str, home_base: str, qualification: Optional[str] = None,
+                           available_at: Optional[str] = None) -> set[str]:
+        """Everybody these search filters find, without the limit on the length of the list (not a tool)."""
         shift = {s.emp_id: s for s in self.db.shifts}
-        want, at = filters["home_base"].lower(), filters.get("available_at")
+        return {i for i, e in self.db.employees.items()
+                if e.role == role and home_base.lower() in e.home_base.lower()
+                and qualification in (None, *e.qualifications)
+                and (available_at is None or shift[i].start <= available_at <= shift[i].end)}
+
+    def inject_no_candidate(self, keep: Optional[list] = None, **filters) -> bool:
+        """Nobody matches these search filters any more: everyone who did belongs to another home base now. keep: people whose
+        record tells the agent which home base is meant. They stay, or the ticket would mean the base the others moved to."""
+        want = filters["home_base"].lower()
         other = next(b for b in sorted({e.home_base for e in self.db.employees.values()}) if want not in b.lower())
         staff = dict(self.db.employees)
-        for i, e in staff.items():
-            if e.role == filters["role"] and want in e.home_base.lower() \
-                    and filters.get("qualification", None) in (None, *e.qualifications) \
-                    and (at is None or shift[i].start <= at <= shift[i].end):
-                staff[i] = e.model_copy(update={"home_base": other})
+        for i in self.matching_employees(**filters) - set(keep or ()):
+            staff[i] = staff[i].model_copy(update={"home_base": other})
         self.db.employees = staff
         return True
 

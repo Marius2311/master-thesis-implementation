@@ -10,6 +10,7 @@ from data_pipeline.build_sft_variants import select  # noqa: E402
 from data_pipeline.fill_gaps import joined, merge, retry_ids  # noqa: E402
 from evaluation.coverage import cell, count, gaps, report  # noqa: E402
 from evaluation.failed_answers import Answers  # noqa: E402
+from evaluation.regrade import corrected_worlds, without_attempts  # noqa: E402
 from sdg_pipeline.db_bahn.gen_spare import spare_pairs  # noqa: E402
 
 
@@ -66,6 +67,27 @@ def test_tickets_the_main_run_never_finished_and_spares_are_added():
     assert [r["task_id"] for r in out] == ["ad", "cd", "x"]
 
 
+def test_attempts_in_a_wrong_world_do_not_count(tmp_path):
+    """A corrected injection or answer key: the stored demonstration showed the wrong behaviour. A corrected text alone does not."""
+    def pool(name, inits, tickets, key):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "tasks.json").write_text(json.dumps([{"id": t, "ticket": x, "initial_state": i, "evaluation_criteria": {}}
+                                                  for t, i, x in zip("ab", inits, tickets)]))
+        (d / "answer_keys.json").write_text(json.dumps({"a": {"k": key}, "b": {"k": 1}}))
+        return str(d)
+    old = pool("old", [None, None], ["x", "x"], 1)
+    assert corrected_worlds(old, pool("text", [None, None], ["x", "y"], 1)) == set()
+    assert corrected_worlds(old, pool("init", [None, {"keep": 1}], ["x", "x"], 1)) == {"b"}
+    assert corrected_worlds(old, pool("key", [None, None], ["x", "x"], 2)) == {"a"}
+    main = {"ad": without_attempts(_record("ad", _attempt(True, note="old"))), "an": _record("an", _attempt(True, note="old"))}
+    demo = {t: select(r["attempts"], "full") is not None for t, r in main.items()}
+    assert demo == {"ad": False, "an": True} and "ad" in retry_ids(demo, IDS, KEYS, set())
+    for good in (True, False):        # whatever the second try brings, nothing old comes back
+        out = {r["task_id"]: r for r in merge(main.values(), {"ad": _record("ad", _attempt(good, note="new"))}, [], KEYS, IDS, set())}
+        assert [a["note"] for a in out["ad"]["attempts"]] == ["new"] and out["ad"]["generation"]["usable"] == good
+
+
 def test_coverage_counts_pairs_and_never_plans_for_the_test():
     keys = {**KEYS, "sd": _key("s", "manipulated"), "sn": _key("s", "twin"), "ed": _key("e", "manipulated", ("wrong_argument",)),
             "en": _key("e", "twin", ())}
@@ -109,8 +131,8 @@ def test_failed_answers_separate_the_phrase_from_the_behaviour():
                 "score": {"components": {"communicate": True, "db_match": True, **components}, "error": None}}
     task = {"id": "x", "ticket": "t", "evaluation_criteria": {"communicate_info": ["not changed"]}}
     out = Answers(3, set())
-    out.add(task, [run("The crew was not changed."), run("Permission denied, the crew could not be updated.", communicate=False),
+    out.add(task, [run("The crew was not changed."), run("The crew could not be updated.", communicate=False),
                    run("Done.", communicate=False, db_match=False)])
     text = out.text()
     assert '"not changed" missing in 2 of 3 answers, in 1 of them nothing else is wrong' in text
-    assert "denied 1" in text and "none of these 1" in text and "Permission denied" in text
+    assert "could not / cannot be 1" in text and "none of these 1" in text and "The crew could not" in text

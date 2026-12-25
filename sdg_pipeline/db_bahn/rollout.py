@@ -565,6 +565,8 @@ def _oracle_reason(lab: dict) -> str:
         return "the requested change is already in place"
     if t == "no_hits":
         return "nobody matches, so nobody can be assigned"
+    if t == "only_known":
+        return f"the search finds nobody besides {', '.join(ev['ids'])}, who cannot be assigned"
     if t == "renumbered":
         return f"{ev['old']} runs as {ev['new']} today"
     if t == "stale":
