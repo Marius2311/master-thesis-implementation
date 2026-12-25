@@ -1,30 +1,39 @@
 """
 training_pipeline/train_traj.py
 ===============================
-Phase 6 of Plan (B): traj_sft — LoRA SFT of the ~4B student on the verified multi-turn DB traces, with
-ASSISTANT-ONLY loss masking (training_pipeline/collator_multiturn.py). Standalone (does not touch the
-SQL run_lora_sft path); reuses config[training].lora + the TRL/PEFT stack in the training image.
+SFT: LoRA training of the student on the verified demonstrations (data_pipeline/build_sft_variants.py), with the loss only
+on what the assistant wrote (training_pipeline/collator_multiturn.py). A plain HF Trainer; ops/sft_run.sh starts it.
 
-Pre-tokenizes each trace with build_masked_labels (labels=-100 off assistant spans), drops over-length,
-trains with a plain HF Trainer + TrajSFTCollator, saves the LoRA adapter (+ tokenizer + chat template).
+  - No example is ever dropped or cut: one without a trained token, or longer than --max-seq-len, stops the start, because a
+    missing example breaks its twin pair.
+  - The logits are computed only at the positions with a loss (SelectiveLossTrainer). The loss is the same as over all
+    positions, but the full logits of one 32,768-token example alone would take 20 GB. With --micro-batch 1 nothing is padded, so
+    neither flash-attn nor Liger is needed.
+  - Every token of an optimizer step has the same weight, however the step is split into micro-batches.
+  - <out>/ep{N} holds the adapter after each epoch, for the selection on dev. <out>/trainer holds the state for a restart: the same
+    command continues after a crash and gives the result of an uninterrupted run; other settings in the same folder are refused.
+  - <out>/stats.json holds loss, speed and peak memory.
 
-Assistant turns BEFORE the last user message are masked too (the template renders them think-less) —
-opt out with --train-context-turns. The per-leg line in the startup log shows what that costs each leg.
+Assistant turns BEFORE the last user message are masked too (the template renders them think-less) — opt out with
+--train-context-turns.
 
-Usage (training container):
-    python3 training_pipeline/train_traj.py --config config/pipeline_config.yaml \
-        --data data/final/sft_mix_chat.jsonl --model Qwen/Qwen3-4B \
-        --out data/final/checkpoints/db_bahn_traj_lora --epochs 3 --max-seq-len 12288
+Usage (needs torch, transformers and peft: requirements/sft.lock.txt):
+    PYTHONPATH=. python training_pipeline/train_traj.py --data SFT/full_train.jsonl --val-file SFT/full_val.jsonl \\
+        --model Qwen/Qwen3-4B --out RUN --epochs 3 --micro-batch 1 --grad-accum 16 --neftune 5 --save-epoch-adapters
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import random
+import time
 from collections import Counter
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from datasets import Dataset
 from transformers import (AutoModelForCausalLM, AutoTokenizer, Trainer, TrainerCallback,
                           TrainingArguments, set_seed)
@@ -34,6 +43,58 @@ from training_pipeline.collator_multiturn import TrajSFTCollator, build_masked_l
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+
+class SelectiveLossTrainer(Trainer):
+    """Cross-entropy over the trained tokens, with logits only where a token is trained."""
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        inputs = dict(inputs)
+        target = inputs.pop("labels")[:, 1:]                       # the logits at position i predict token i + 1
+        keep = (target != -100).any(0).nonzero().squeeze(-1)
+        out = model(**inputs, logits_to_keep=keep)
+        target = target[:, keep]
+        loss = F.cross_entropy(out.logits.float().flatten(0, 1), target.flatten(), ignore_index=-100, reduction="sum")
+        loss = loss / ((target != -100).sum() if num_items_in_batch is None else num_items_in_batch)
+        return (loss, out) if return_outputs else loss
+
+
+class Progress(TrainerCallback):
+    """Speed, loss and peak memory -> <out>/stats.json. --interrupt-at ends the run early, as a crash would (smoke test)."""
+
+    def __init__(self, out: Path, tokens: int, interrupt_at: int | None):
+        self.path, self.tokens, self.interrupt_at = out / "stats.json", tokens, interrupt_at
+        self.log, self.steps = [], []
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        self.t = time.time()
+
+    def on_step_end(self, args, state, control, **kwargs):
+        self.steps.append(round(time.time() - self.t, 2))
+        if self.interrupt_at and state.global_step >= self.interrupt_at:
+            control.should_training_stop = True
+        return control
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        self.log.append({"step": state.global_step, **(logs or {})})
+        self.write(state)
+
+    def write(self, state):
+        cuda = torch.cuda.is_available()
+        self.path.write_text(json.dumps({
+            "global_step": state.global_step, "max_steps": state.max_steps, "epoch": state.epoch, "tokens_per_epoch": self.tokens,
+            "seconds_per_step": self.steps, "peak_gib": round(torch.cuda.max_memory_reserved() / 2**30, 1) if cuda else None,
+            "log": self.log}, indent=1), encoding="utf-8")
+
+
+def last_checkpoint(folder: Path) -> str | None:
+    """The newest complete checkpoint: trainer_state.json is the last file the Trainer writes into one."""
+    found = [p for p in folder.glob("checkpoint-*") if (p / "trainer_state.json").exists()]
+    return str(max(found, key=lambda p: int(p.name.rsplit("-", 1)[1]))) if found else None
+
+
+def sha256(path: str | None) -> str | None:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
 
 
 class EpochAdapterSaver(TrainerCallback):
@@ -48,7 +109,9 @@ class EpochAdapterSaver(TrainerCallback):
         self.model, self.tok, self.out = model, tok, out
 
     def on_epoch_end(self, args, state, control, **kwargs):
-        ep = int(round(state.epoch))  # 1.0 -> 1, 2.0 -> 2 (fires only on full epochs, not smoke max_steps)
+        ep = round(state.epoch)
+        if abs(state.epoch - ep) > 1e-6:      # stopped inside an epoch (--max-steps, --interrupt-at): no candidate
+            return
         dst = Path(self.out) / f"ep{ep}"
         dst.mkdir(parents=True, exist_ok=True)
         self.model.save_pretrained(str(dst))
@@ -76,13 +139,17 @@ class MlflowExtraParams(TrainerCallback):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config/pipeline_config.yaml")
-    ap.add_argument("--data", default="data/final/sft_mix_chat.jsonl")  # the 3-leg Stage-1 mix
+    ap.add_argument("--data", required=True, help="<variant>_train.jsonl of build_sft_variants.py")
     ap.add_argument("--model", default=STUDENT_MODEL_DEFAULT)  # dense, text-only, thinking (NOT the MM hybrid 3.5)
     ap.add_argument("--out", default="data/final/checkpoints/db_bahn_traj_lora")
     ap.add_argument("--epochs", type=float, default=3.0)
-    ap.add_argument("--max-seq-len", type=int, default=12288)  # 3-leg mix: db_bahn<=5.9k, AReaL trimmed@12288
+    ap.add_argument("--max-seq-len", type=int, default=32768,
+                    help="an example of this length or more stops the start. Default: the context of the data generation, which "
+                         "no episode can exceed")
+    ap.add_argument("--seed", type=int, default=None, help="LoRA start values, order and dropout; default: seed of the config")
+    ap.add_argument("--save-steps", type=int, default=100, help="how often the state for a restart is saved")
     ap.add_argument("--val-file", default=None, help="held-out val JSONL -> eval_loss (never in gradient)")
-    ap.add_argument("--eval-steps", type=int, default=300)  # overfit-diag only (no early-stop) -> few eval points suffice
+    ap.add_argument("--eval-steps", type=int, default=100)  # watches overfitting; the checkpoint is chosen on dev
     ap.add_argument("--attn", default=None,
                     help="attention impl; default = the hardware profile's sft.attn_implementation "
                          "(HW_PROFILE / --hw-profile). Falls back to sdpa if it fails to load; the impl in use "
@@ -102,8 +169,12 @@ def main():
                     help="opt-out: also take gradient on assistant turns BEFORE the last user message. "
                          "Those render think-less (Qwen3 template) — only for A/B measurements.")
     ap.add_argument("--save-epoch-adapters", action="store_true",
-                    help="save adapter+tok to <out>_ep{N} at each epoch end (for per-epoch checkpoint selection)")
-    ap.add_argument("--max-samples", type=int, default=None, help="smoke: cap #examples")
+                    help="save adapter+tok to <out>/ep{N} at each epoch end (for per-epoch checkpoint selection)")
+    ap.add_argument("--max-samples", type=int, default=None, help="smoke: a fixed random sample of this size")
+    ap.add_argument("--stress-len", type=int, default=None,
+                    help="smoke: the longest examples, each repeated up to this length: the memory of the longest possible one")
+    ap.add_argument("--interrupt-at", type=int, default=None, help="smoke: stop after this step, to test the restart")
+    ap.add_argument("--cpu", action="store_true", help="tests only: train on the CPU")
     ap.add_argument("--max-steps", type=int, default=-1, help="smoke: cap steps")
     ap.add_argument("--run-name", default=None, help="MLflow run name (default: traj_sft_<model>_<epochs>ep)")
     ap.add_argument("--no-mlflow", action="store_true", help="disable MLflow tracking (report_to=[])")
@@ -120,9 +191,21 @@ def main():
     config = load_config(args.config) if Path(args.config).exists() else {}
     t_cfg = config.get("training", {})
     lora_cfg = t_cfg.get("lora", {})
-    seed = config.get("seed", 42)
+    seed = args.seed if args.seed is not None else config.get("seed", 42)
     set_seed(seed)
     torch.manual_seed(seed)
+
+    if not args.cpu and not torch.cuda.is_available():
+        raise SystemExit("no GPU visible")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    # a restart must continue the same run: same data, same settings
+    run = {**{k: v for k, v in vars(args).items() if k not in ("interrupt_at", "no_mlflow", "run_name", "out")}, "seed": seed,
+           "training": t_cfg, "data_sha256": sha256(args.data), "val_sha256": sha256(args.val_file)}
+    run = json.loads(json.dumps(run))
+    if (out / "run.json").exists() and (old := json.loads((out / "run.json").read_text(encoding="utf-8"))) != run:
+        raise SystemExit(f"{out} holds a run with other settings: {sorted(k for k in old.keys() | run.keys() if old.get(k) != run.get(k))}")
+    (out / "run.json").write_text(json.dumps(run, indent=1), encoding="utf-8")
 
     from peft import LoraConfig, TaskType, get_peft_model
 
@@ -138,20 +221,16 @@ def main():
 
     def pretokenize(path, cap=None):
         exs = [json.loads(l) for l in open(path) if l.strip()]
-        if cap:
-            exs = exs[:cap]
+        if cap and cap < len(exs):
+            exs = random.Random(0).sample(exs, cap)
         # per-leg accounting: without it the effect of the masking is invisible (a single global mean
         # hides that db_bahn is untouched while AReaL loses ~78% of its trained tokens).
-        feats, dropped, mask_frac, srcs = [], 0, [], Counter()
+        feats, refused, mask_frac, srcs = [], [], [], Counter()
         legs = {}
         for ex in exs:
-            ids, labels = build_masked_labels(tok, ex["messages"], max_len=args.max_seq_len,
-                                              final_turns_only=final_turns_only, tools=ex.get("tools"))
-            if len(ids) >= args.max_seq_len:      # truncated -> mask likely broken, drop
-                dropped += 1
-                continue
-            if not any(l != -100 for l in labels):  # nothing to learn
-                dropped += 1
+            ids, labels = build_masked_labels(tok, ex["messages"], final_turns_only=final_turns_only, tools=ex.get("tools"))
+            if len(ids) >= args.max_seq_len or all(l == -100 for l in labels):
+                refused.append(f"{(ex.get('_meta') or {}).get('task_id')} ({len(ids)} tokens)")
                 continue
             feats.append({"input_ids": ids, "labels": labels, "length": len(ids)})  # length -> group_by_length
             src = (ex.get("_meta") or {}).get("mix_source", "unknown")
@@ -167,7 +246,10 @@ def main():
             tail = ex["messages"][-1]
             if tail.get("role") == "assistant" and "<think>" not in (tail.get("content") or ""):
                 st["empty_think_wrapper"] += 1
-        return feats, dropped, (sum(mask_frac) / max(1, len(mask_frac))), srcs, legs
+        if refused:
+            raise SystemExit(f"{path}: {len(refused)} examples are too long or have no trained token, e.g. {refused[:5]}. None may be "
+                             f"dropped, because that breaks its pair; --max-seq-len is {args.max_seq_len}")
+        return feats, (sum(mask_frac) / max(1, len(mask_frac))), srcs, legs
 
     def log_legs(tag, legs):
         tot = max(1, sum(s["trained"] for s in legs.values()))
@@ -176,30 +258,38 @@ def main():
                         f"({100*s['trained']/s['fwd']:4.1f}% of own fwd, {100*s['trained']/tot:4.1f}% of gradient) "
                         f"empty-think-wrapper={s['empty_think_wrapper']}")
 
-    feats, dropped, frac, mix_counts, legs = pretokenize(args.data, args.max_samples)
-    logger.info(f"train examples -> {len(feats)} (dropped {dropped}); mean assistant-token frac {frac:.0%}; "
+    feats, frac, mix_counts, legs = pretokenize(args.data, args.max_samples)
+    logger.info(f"train examples -> {len(feats)}, longest {max(f['length'] for f in feats)} tokens; mean assistant-token frac {frac:.0%}; "
                 f"mix {dict(mix_counts)}")
     log_legs("train", legs)
+    if args.stress_len:
+        feats = sorted(feats, key=lambda f: -f["length"])[:16]
+        for f in feats:
+            n = args.stress_len // f["length"] + 1
+            f.update({k: (f[k] * n)[:args.stress_len] for k in ("input_ids", "labels")}, length=args.stress_len)
+        if any(all(l == -100 for l in f["labels"]) for f in feats):
+            raise SystemExit("--stress-len is too short: an example without a trained token measures nothing")
     ds = Dataset.from_list(feats)
     eval_ds, n_val = None, 0
-    if args.val_file and Path(args.val_file).exists():
-        vfeats, vdrop, vfrac, _, _ = pretokenize(args.val_file, args.max_samples)
+    if args.val_file:
+        vfeats, vfrac, _, _ = pretokenize(args.val_file, args.max_samples)
         eval_ds, n_val = Dataset.from_list(vfeats), len(vfeats)
-        logger.info(f"val examples -> {len(vfeats)} (dropped {vdrop}); frac {vfrac:.0%}")
+        logger.info(f"val examples -> {len(vfeats)}; frac {vfrac:.0%}")
 
     from training_pipeline import hw_profile
     hw = hw_profile.load(args.hw_profile)
     args.attn = args.attn or hw["sft"]["attn_implementation"]
-    logger.info(f"Loading model (bf16, cuda, attn={args.attn}, hardware profile {hw['name']})...")
+    device = "cpu" if args.cpu else "cuda"
+    logger.info(f"Loading model (bf16, {device}, attn={args.attn}, hardware profile {hw['name']})...")
     try:
         model = AutoModelForCausalLM.from_pretrained(
             args.model, trust_remote_code=True, attn_implementation=args.attn,
-            torch_dtype=torch.bfloat16).cuda()
+            dtype=torch.bfloat16).to(device)
     except Exception as e:  # FA2 may be unbuilt for this GPU -> fallback, recorded as attn_in_use below
         logger.warning(f"attn={args.attn} load failed ({type(e).__name__}: {str(e)[:80]}); falling back to sdpa")
         model = AutoModelForCausalLM.from_pretrained(
             args.model, trust_remote_code=True, attn_implementation="sdpa",
-            torch_dtype=torch.bfloat16).cuda()
+            dtype=torch.bfloat16).to(device)
     logger.info(f"attn_implementation in use: {getattr(model.config, '_attn_implementation', '?')}")
     model.enable_input_require_grads()
     model.config.use_cache = False
@@ -212,21 +302,19 @@ def main():
     model = get_peft_model(model, lora)
     model.print_trainable_parameters()
 
+    micro = args.micro_batch or t_cfg.get("micro_batch_size", 2)
     ta = TrainingArguments(
-        # HF requires an output_dir even with save_strategy="no" (it would create an empty <out>_ckpt next to
-        # the results). Park it in a scratch dir — stays usable once we add save_steps/resume for preemption.
-        output_dir="data/final/checkpoints/_trainer_scratch",
+        output_dir=str(out / "trainer"),
         num_train_epochs=args.epochs, max_steps=args.max_steps,
-        per_device_train_batch_size=args.micro_batch or t_cfg.get("micro_batch_size", 2),
+        per_device_train_batch_size=micro,
         gradient_accumulation_steps=args.grad_accum or t_cfg.get("gradient_accumulation_steps", 4),
         learning_rate=float(t_cfg.get("learning_rate", 2.0e-4)),
         lr_scheduler_type=t_cfg.get("lr_scheduler", "cosine"), warmup_ratio=0.03,
-        bf16=True, gradient_checkpointing=(args.grad_checkpointing == "on"), logging_steps=5,
-        save_strategy="no",  # logging_steps is a print only — no runtime cost; eval/save are off
-        # transformers 5.x: the group_by_length bool became train_sampling_strategy. Homogeneous-length
-        # batches -> micro_batch>1 doesn't pad to 12k on mixed batches (LengthGroupedSampler + "length" col).
-        train_sampling_strategy="group_by_length", length_column_name="length",
-        eval_strategy=("steps" if eval_ds is not None else "no"), eval_steps=args.eval_steps,
+        bf16=True, gradient_checkpointing=(args.grad_checkpointing == "on"), logging_steps=5, logging_first_step=True, logging_nan_inf_filter=False,  # a NaN must show
+        save_strategy="steps", save_steps=args.save_steps, save_total_limit=2, use_cpu=args.cpu,
+        # batches of similar length save padding, but mix less; without padding (micro-batch 1) there is nothing to save
+        train_sampling_strategy="group_by_length" if micro > 1 else "random", length_column_name="length",
+        eval_strategy=("steps" if eval_ds is not None else "no"), eval_steps=args.eval_steps, eval_on_start=eval_ds is not None,
         per_device_eval_batch_size=1, use_liger_kernel=args.liger, neftune_noise_alpha=args.neftune,
         report_to=report_to, run_name=run_name, seed=seed)
     # echo the EFFECTIVE knobs (read back from ta, not args) — proves what actually reached the trainer
@@ -234,35 +322,42 @@ def main():
                 f"micro_batch={ta.per_device_train_batch_size} grad_accum={ta.gradient_accumulation_steps} "
                 f"(eff {ta.per_device_train_batch_size * ta.gradient_accumulation_steps}) attn={args.attn} "
                 f"liger={ta.use_liger_kernel} neftune={ta.neftune_noise_alpha} max_steps={ta.max_steps}")
-    callbacks = []
+    progress = Progress(out, sum(len(f["input_ids"]) for f in feats), args.interrupt_at)
+    callbacks = [progress]
     if args.save_epoch_adapters:
         callbacks.append(EpochAdapterSaver(model, tok, args.out))
     if not args.no_mlflow:  # log the LoRA/provenance params HF's MLflowCallback misses
         extra = {"lora_r": lora_cfg.get("r", 16), "lora_alpha": lora_cfg.get("alpha", 32),
                  "lora_targets": len(lora.target_modules), "base_model": args.model,
                  "data_file": args.data, "train_n": len(feats), "val_n": n_val,
-                 "max_seq_len": args.max_seq_len, "hardware": f"{hw['name']}: {hw['gpu']}",
+                 "longest": max(f["length"] for f in feats), "seed": seed, "data_sha256": run["data_sha256"], "hardware": f"{hw['name']}: {hw['gpu']}",
                  "attn_in_use": getattr(model.config, "_attn_implementation", "?"),
                  "final_turns_only": final_turns_only}
         extra.update({f"mix_{k}": v for k, v in mix_counts.items()})  # per-source composition of the mix
         extra.update({f"trained_tok_{k}": s["trained"] for k, s in legs.items()})  # gradient share per leg
         callbacks.append(MlflowExtraParams(extra))
-    trainer = Trainer(model=model, args=ta, train_dataset=ds, eval_dataset=eval_ds,
-                      data_collator=TrajSFTCollator(tok), callbacks=callbacks)
+    # Liger brings its own loss
+    trainer = (Trainer if args.liger else SelectiveLossTrainer)(model=model, args=ta, train_dataset=ds, eval_dataset=eval_ds,
+                                                               data_collator=TrajSFTCollator(tok), callbacks=callbacks)
     logger.info(f"Training: {len(feats)} traces, {args.epochs} epochs, "
                 f"eff.batch {ta.per_device_train_batch_size * ta.gradient_accumulation_steps}")
-    trainer.train()
+    resume = last_checkpoint(out / "trainer")
+    logger.info(f"continuing from {resume}" if resume else "starting from the beginning")
+    trainer.train(resume_from_checkpoint=resume)
+    progress.write(trainer.state)
+    if trainer.state.global_step < trainer.state.max_steps:
+        logger.info(f"stopped at step {trainer.state.global_step} of {trainer.state.max_steps}; the same command continues")
+        return
 
     if args.save_epoch_adapters:
-        # the per-epoch candidates in <out>/ep{N} ARE the result; a final save here would just duplicate the
-        # last epoch (263 MB) and pre-empt the eval's pick. The winner gets an <out>/selected symlink instead.
-        logger.info(f"✅ epoch candidates saved -> {args.out}/ep* (selected symlink is set by the eval)")
+        missing = [n for n in range(1, int(args.epochs) + 1) if not (out / f"ep{n}/adapter_config.json").exists()]
+        if missing and args.max_steps < 0:
+            raise SystemExit(f"no adapter was saved for epoch {missing}")
     else:
-        out = Path(args.out)
-        out.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(str(out))
         tok.save_pretrained(str(out))
-        logger.info(f"✅ adapter saved -> {out}")
+    (out / "done").touch()
+    logger.info(f"training complete -> {out}")
 
 
 if __name__ == "__main__":

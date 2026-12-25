@@ -60,9 +60,8 @@ data:
         rl_domains:  {airline: 1148,  retail: 563,   telecom: 271}
 
 # -----------------------------------------------------------------------------
-# TRAINING (traj_sft — Stage 1). train_traj.py reads training.lora.* plus the four
-# hyperparameters below as CLI fallbacks. The ACTUAL run recipe (epochs 3, micro 8,
-# --max-seq-len 12288, FA2 + Liger + NEFTune) is launched by ops/traj_sft_pipeline.sh.
+# TRAINING (SFT). train_traj.py reads training.lora.* and the four hyperparameters below; ops/sft_run.sh (H100) sets the split of
+# the 16 examples per step (micro-batch 1), NEFTune and the epochs. Spec: docs/sft-training.md.
 # -----------------------------------------------------------------------------
 training:
   # LoRA hyperparameters
