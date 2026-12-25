@@ -11,6 +11,7 @@
 #                      WP4 metrics with the judge on them (ops/smoke/wp4_metrics.sh). They measure the models; the
 #                      generated data does not.
 #   TASK_IDS_FILE=FILE only the training tickets named there, one id per line (ops/fill_gaps.sh)
+#   GEN_FLAGS="..."    further flags of rollout.py for the search, e.g. "--turn-resamples 11" (ops/fill_gaps.sh)
 #   GENERATE_ONLY=1    stops after the rollouts: no training sets, no report (ops/fill_gaps.sh builds them from all parts)
 #
 # Continues after any interruption: start it again with the same WORK. Finished tasks are kept; a crashed server is
@@ -100,7 +101,7 @@ fi
 SETUP_FLAGS=$("$TAU2PY" ops/lib/setup_flags.py "$SETUP" 2>>"$LOG") || { say "the setup $SETUP cannot be used: $(tail -1 "$LOG")"; exit 1; }
 read -ra SETUP_FLAGS <<<"$SETUP_FLAGS"
 # one data set = one code version, one pool, one teacher, one setup
-STAMP="$(git rev-parse HEAD) $(cat "$DB_BAHN_DATA"/{db,tasks,answer_keys,split_tasks}.json | sha256sum | cut -c1-16) $TEACHER ${SETUP_FLAGS[*]}"
+STAMP="$(git rev-parse HEAD) $(cat "$DB_BAHN_DATA"/{db,tasks,answer_keys,split_tasks}.json | sha256sum | cut -c1-16) $TEACHER ${SETUP_FLAGS[*]}${GEN_FLAGS:+ $GEN_FLAGS}"
 if [ -f "$WORK/version.txt" ] && [ "$(cat "$WORK/version.txt")" != "$STAMP" ]; then
   say "WORK belongs to another version, use a new folder. There: $(cat "$WORK/version.txt") — now: $STAMP"; exit 1
 fi
@@ -164,6 +165,7 @@ raw() {    # raw MODEL NAME OUTPUT: one run on every dev task, nothing selected;
 GEN="$WORK/traces_sft.jsonl"
 GEN_LIMIT=(); [ -n "$N_TASKS" ] && GEN_LIMIT=(--n-tasks "$N_TASKS")
 [ -n "${TASK_IDS_FILE:-}" ] && GEN_LIMIT+=(--task-ids-file "$TASK_IDS_FILE")
+read -ra MORE <<<"${GEN_FLAGS:-}"; GEN_LIMIT+=("${MORE[@]}")
 starts=0 before=-50
 until [ -f "$GEN.done" ]; do
   have=$(cat "$GEN" 2>/dev/null | wc -l)
