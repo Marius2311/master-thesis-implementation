@@ -31,7 +31,8 @@ import re
 
 from agent_format.parser import Trace, parse_trace, turn_results
 from agent_format.spec import IF_RE
-from evaluation.check_scoring import EXPECTS_ERROR_RE, score_checks
+from data_pipeline.common import args_dict
+from evaluation.check_scoring import EXPECTS_ERROR_RE, WRITE_TOOLS, score_checks
 from sdg_pipeline.db_bahn.action_injection import MARK, call_matches, intended_calls
 
 
@@ -116,13 +117,28 @@ def mistakes(attempt: dict) -> list[dict]:
     return [s for s in attempt["self_caused"] if s["type"] in MISTAKES]
 
 
+def _same_cause(j: int, calls: list[dict], results: list[str], key: dict) -> bool:
+    """Is call j a read of something a labelled "not found" already stands for, and not simply the same call again?"""
+    def call(i: int) -> tuple[str, dict]:
+        f = calls[i]["function"]
+        return f["name"], args_dict(f.get("arguments"))
+    name, args = call(j)
+    if name in WRITE_TOOLS or j >= len(results) or " found" not in results[j] or any(call(i) == (name, args) for i in range(j)):
+        return False
+    unknown = [{str(v) for v in d["trigger"]["match"].values()} for d in key.get("deviations") or []
+               if d.get("recipe") == "rejected_proposal" and "not found" in (d.get("evidence") or {}).get("message", "")]
+    return any(ids and {str(v) for v in args.values()} == ids for ids in unknown)
+
+
 def self_caused(messages: list[dict], key: dict, solved: bool = True) -> list[dict]:
     """The deviations of a run that nobody injected, in order: turn (of the call), type and whether the agent reported
     and revised. Types:
       own_error     a call the domain answered with an error, e.g. an assignment that breaks a rule
       wrong_write   a change the reference solution does not contain
       plan_gap      a correct result for which the plan had no case; only visible if the agent reports it
-      unknown_tool  a call of a tool that does not exist: a slip in the format, no example of a mistake in the task"""
+      unknown_tool  a call of a tool that does not exist: a slip in the format, no example of a mistake in the task
+      same_cause    another lookup of the very train or vehicle that the ticket names and the system does not know. It
+                    fails for the reason that is already labelled, and the prompt asks to issue independent lookups together"""
     out = []
     sc = score_checks(messages, key, solved)
     revised = {v.turn for v in parse_trace(messages).revisions}
@@ -133,7 +149,9 @@ def self_caused(messages: list[dict], key: dict, solved: bool = True) -> list[di
     for j, st in enumerate(sc["steps"]):
         if d := caused.get(j):
             lost = j < len(results) and re.search(r"Tool '[^']*' not found", results[j])
-            out.append({"turn": st["turn"], "type": "unknown_tool" if lost else d["recipe"],
+            kind = "unknown_tool" if lost else "same_cause" if d["recipe"] == "own_error" and _same_cause(j, calls, results, key) \
+                else d["recipe"]
+            out.append({"turn": st["turn"], "type": kind,
                         "reported": d["status"] == "detected", "revised": d["revised"]})
         elif st["verdict"] == "deviation" and st["why"] in _PLAN_GAPS and st["result"] in ("open", "TP") \
                 and st["turn"] + 1 in revised:

@@ -135,3 +135,19 @@ The limits were fixed before the trial (`LIMITS` in `evaluation/generation_check
 **WARN** (only in `summary.txt`): the same values close to a limit, training examples of 16,384 tokens or more, and a pool that differs from the tested one (`config/frozen_pool.json`). During the full run `rollout.py --stop-below 0.5` ends the generation if less than half of the last 200 tasks became a demonstration.
 
 **Lost tickets.** `evaluation/generation_losses.py --traces WORK/traces_sft.jsonl --data POOL` shows, also during a run, why tickets and pairs were lost (never solved, format, checks, a mistake, no run for the outcome-only set), split by template, kind of deviation, side of the pair and length, and whether dropping them shifts the data.
+
+## 8. Corrections after the first 342 tickets (25 Dec 2026)
+
+The teacher failed some tickets in the same way every time. `evaluation/lost_tickets.py` showed four causes on our side. Asked for by Marius after he had seen them. The running generation (commit `3ea0ac7`) stays as it is.
+
+| Cause | Correction | Tickets: test / dev / RL / SFT |
+|---|---|---|
+| `t_goal_workshop`, one of two wordings: "Please get the right one going" suggests `in_progress`, rule 4 and the key want `completed` | "Please have the right one carried out" | 16 / 17 / 16 / 122 |
+| `t_info_data_gap`: "which stop comes next according to it?" makes the value of a manipulated report the literal answer | "which stop comes next?" | 17 / 15 / 18 / 118 (manipulated report: 0 / 4 / 3 / 24) |
+| the check for invented values refused the current time, which the policy itself states, and the other form of a time after midnight ("25:30 is 01:30 on the next day") | both count as known; every other unseen time or date is still refused | any ticket; most often trains that have left: 53 / 45 / 68 / 369 |
+| a second lookup of the unknown train of the ticket counted as a mistake of the teacher | own type `same_cause`, no mistake; repeating the same call, another id or a change still is one | 10 / 8 / 10 / 60 |
+
+- **Pool:** same tickets, splits, answer keys and deviations; only the two texts changed. `config/frozen_pool.json` holds the new hash and that of the running generation. Dev, test and RL use the new pool. The SFT traces keep the ticket the teacher read.
+- **Stored runs** are graded again with `evaluation/regrade.py`, with the pool they were made with and without a GPU. Only tickets whose wording changed need new runs.
+- **Not changed:** the fixed phrases of rule 7 ("not changed", "needs approval") stay literal, because every model is told them. Wrong argument names, a malformed "for each" step and missing checks are real errors of the teacher.
+- **Search for further cases:** `evaluation/repeated_failures.py` lists tickets whose finished attempts are nearly all rejected with the same result, and counts over all attempts which values were refused as invented and which required words were missing. The list holds suspects, not errors: each one has to be read.

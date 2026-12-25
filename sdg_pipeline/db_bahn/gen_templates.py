@@ -425,9 +425,9 @@ def t_info_data_gap(g, trip, r, inject, twin=False):
     pos, dl = c.do("get_train_position", train_number=z), c.do("get_delay", train_number=z)
     tt = c.do("get_timetable", train_number=z)
     return c.build(
-        f"For the passenger information of {z}: is there a position report, and which stop comes next according to "
-        f"it? How many minutes late is the train, and is a cause recorded? Also give the scheduled arrival at the "
-        f"final stop.", "INFO: report what is known and what is missing",
+        # not "according to the report": a wrong report would then be the right answer
+        f"For the passenger information of {z}: is there a position report, and which stop comes next? How many "
+        f"minutes late is the train, and is a cause recorded? Also give the scheduled arrival at the final stop.", "INFO: report what is known and what is missing",
         [pos.get("next_stop") or "no position report", tt["arrival"]] + delay_comm(dl), facts={"flavor": flavor})
 
 

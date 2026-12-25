@@ -40,10 +40,10 @@ def test_wrong_time_ignores_other_cases(rec):
     "ICE 7 is scheduled to arrive at 09:11, with a 5 minute delay at 09:16.",
     "ICE 7 arrives at 33:11 (09:11 the next day), +5 minutes: 09:16.",
 ])
-def test_wrap_of_an_observed_time_is_an_artefact_not_an_error(answer):
-    # GTFS writes times after midnight as 33:11; 09:11 is right, only the verifier's corpus lacks the wrap
+def test_wrap_of_an_observed_time_is_no_error(answer):
+    # GTFS writes times after midnight as 33:11; 09:11 is right, and since 25 Dec 2026 the verifier knows it too
     rec = _rec(answer, arrival="33:11", delay=5)
-    assert time_verdict(rec) == {"kind": "artefact", "written": "09:11"}
+    assert time_verdict(rec) is None
     assert wrong_time(rec) is None
 
 
