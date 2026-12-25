@@ -44,7 +44,7 @@ def test_pairs_are_counted_like_in_the_training_sets():
     rows = pair("a", "ok", "ok") + pair("b", "ok", "never_solved") + pair("c", "no_free_run", "ok") + pair("d", "bad_format", "bad_checks")
     rows += pair("e", "ok", "ok")[:1]                 # its partner is still running
     text = losses(rows, window=4)
-    assert "pairs: 1 of 4 complete" in text
+    assert "pairs: 2 of 4 complete in the main training set, 1 of them also" in text
     assert "1  lost: only the side with deviation failed" in text
     assert "1  lost: only the run for the outcome-only set is missing" in text
     assert "1  lost: both sides failed" in text

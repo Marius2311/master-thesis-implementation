@@ -59,17 +59,23 @@ def test_only_an_altered_call_is_masked():
     assert not any("mask" in x for x in to_messages(SYS, _attempt(self_caused=[(0, "own_error")])))
 
 
-def test_same_tasks_in_every_variant_and_only_whole_pairs():
+def test_only_whole_pairs_and_the_main_set_does_not_depend_on_the_ablation():
     good = _attempt()
     recs = [_record("s", good), _record("a", good), _record("b", good)]
     out, man = build(recs, KEYS, [], 0.0)
     assert {v: [r["_meta"]["task_id"] for r in p["train"]] for v, p in out.items()} == dict.fromkeys(out, ["a", "b", "s"])
     assert man["pairs_kept"] == 1 and man["not_in_a_pair"] == 1 and man["variants"]["full"]["traces"] == 3
-    # one variant has no trace of one twin: the pair leaves every variant
+    assert man["outcome_only_missing"] == []
+    # no free run solved one twin: the main set keeps the pair, only the outcome-only set waits for further runs
+    recs[2] = _record("b", _attempt(why_not=["not_solved"], accepted=False), _attempt("gated"))
+    out, man = build(recs, KEYS, [], 0.0)
+    assert {v: [r["_meta"]["task_id"] for r in p["train"]] for v, p in out.items()} == {"full": ["a", "b", "s"], "outcome_only": ["s"]}
+    assert man["pairs_kept"] == 1 and man["outcome_only_missing"] == ["b"]
+    # one twin has no demonstration: the pair leaves both
     recs[2] = _record("b", _attempt(self_caused=[(0, "own_error")]))
     out, man = build(recs, KEYS, [], 0.0)
     assert all([r["_meta"]["task_id"] for r in p["train"]] == ["s"] for p in out.values())
-    assert man["dropped_no_trace"] == {"full": 1} and man["dropped_partner_missing"] == 1
+    assert man["dropped_no_trace"] == 1 and man["dropped_partner_missing"] == 1
     # a pair of which only one twin was generated yet
     assert build(recs[:2], KEYS, [], 0.0)[1]["tasks_kept"] == 1
 

@@ -75,8 +75,10 @@ def test_the_demonstrations_are_graded_again(trial):
     msg["content"] = msg["content"].replace("<check", "<chk")
     levels, out = _levels(trial, records=records)
     assert levels["demonstrations"] == "STOP" and "format_invalid" in str(list(out))
-    # the two training sets must hold the same tasks
+    # the outcome-only set may lack tasks of the main set, but never hold others
     fewer = {**trial["rows"], "outcome_only": [r for r in trial["rows"]["outcome_only"] if r["_meta"]["task_id"] != chosen["task_id"]]}
+    assert _levels(trial, rows=fewer)[0]["demonstrations"] == "ok"
+    fewer = {**trial["rows"], "full": [r for r in trial["rows"]["full"] if r["_meta"]["task_id"] != chosen["task_id"]]}
     assert _levels(trial, rows=fewer)[0]["demonstrations"] == "STOP"
     assert _levels(trial, rows={"full": [], "outcome_only": []})[0]["demonstrations"] == "STOP"
 

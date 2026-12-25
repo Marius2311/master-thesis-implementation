@@ -8,9 +8,11 @@ Turns ONE run of the training-data mode (rollout.py --generation) into the SFT d
                  (SFT, SFT→RL, and the ablation without self-caused deviations, which differs only in its RL reward)
   outcome_only   the first free run that solved the task, whatever its checks and its format look like (ablation A1)
 
-Both variants get exactly one trace of exactly the same tasks, so they differ in the traces and not in the tasks or the
-amount of data. A task is dropped from both if one has no trace for it; a twin whose partner is dropped goes too,
-because the pairs only teach the difference between a deviation and none when both sides are there.
+`full` is the main training set and does not depend on the ablation: it holds every pair whose two sides have a
+demonstration (decided by Marius, 25 Dec 2026). A twin without its partner is dropped, because the pairs only teach the
+difference between a deviation and none when both sides are there. `outcome_only` holds one trace for each of the same
+tasks; a pair without a solved free run on both sides is missing there ("outcome_only_missing" in the manifest) until
+further free runs supply it. A comparison of the two needs the same tasks on both sides.
 
 A call the harness altered (unplanned action) gives no loss, while the model still sees it (message key "mask",
 training_pipeline/collator_multiturn.py): the agent did not choose it. The same in both variants.
@@ -91,15 +93,20 @@ def build(records: list[dict], keys: dict, tools: list[dict], val_share: float) 
     group = {t: keys[t].get("pair_id") or t for t in by_task}
     size = Counter(k.get("pair_id") for k in keys.values() if k.get("pair_id"))
     chosen = {t: {v: select(r["attempts"], v) for v in VARIANTS} for t, r in by_task.items()}
-    missing = {t: [v for v in VARIANTS if c[v] is None] for t, c in chosen.items()}
-    have = Counter(group[t] for t in by_task if not missing[t])
-    kept = sorted(t for t in by_task if not missing[t] and have[group[t]] == size.get(keys[t].get("pair_id"), 1))
+
+    def whole_pairs(tasks: list[str]) -> list[str]:
+        have = Counter(group[t] for t in tasks)
+        return sorted(t for t in tasks if have[group[t]] == size.get(keys[t].get("pair_id"), 1))
+
+    with_trace = [t for t in by_task if chosen[t]["full"] is not None]
+    kept = whole_pairs(with_trace)
+    tasks = {"full": kept, "outcome_only": whole_pairs([t for t in kept if chosen[t]["outcome_only"] is not None])}
 
     out = {v: {"train": [], "val": []} for v in VARIANTS}
     stats = {v: Counter() for v in VARIANTS}
-    for t in kept:
-        r, part = by_task[t], "val" if _in_val(group[t], val_share) else "train"
-        for v in VARIANTS:
+    for v in VARIANTS:
+        for t in tasks[v]:
+            r, part = by_task[t], "val" if _in_val(group[t], val_share) else "train"
             i = chosen[t][v]
             a = r["attempts"][i]
             msgs = to_messages(r["messages"][0], a)
@@ -119,8 +126,10 @@ def build(records: list[dict], keys: dict, tools: list[dict], val_share: float) 
     pairs = Counter(group[t] for t in kept if keys[t].get("pair_id"))
     manifest = {
         "tasks_in": len(by_task), "tasks_kept": len(kept),
-        "dropped_no_trace": dict(Counter(v for m in missing.values() for v in m)),
-        "dropped_partner_missing": sum(not m for m in missing.values()) - len(kept),
+        "dropped_no_trace": len(by_task) - len(with_trace),
+        "dropped_partner_missing": len(with_trace) - len(kept),
+        # only these tasks need further free runs before the ablation can be trained on the tasks of the main set
+        "outcome_only_missing": [t for t in kept if chosen[t]["outcome_only"] is None],
         "pairs_in": len({group[t] for t in by_task if keys[t].get("pair_id")}), "pairs_kept": len(pairs),
         "not_in_a_pair": sum(not keys[t].get("pair_id") for t in kept),
         "val_tasks": sum(_in_val(group[t], val_share) for t in kept),

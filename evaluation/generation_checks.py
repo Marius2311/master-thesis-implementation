@@ -36,7 +36,7 @@ POOL_FILES = ("db.json", "tasks.json", "answer_keys.json", "split_tasks.json")
 
 LIMITS = {                      # name: (STOP, WARN)
     "usable_share": (0.65, 0.80),          # tasks that became a demonstration
-    "pairs_kept": (0.40, 0.60),            # twin pairs complete in both training sets
+    "pairs_kept": (0.40, 0.60),            # twin pairs complete in the main training set
     "first_run_solved": (0.50, 0.65),      # the teacher without any selection
     "kind_usable": (0.25, 0.50),           # of the tasks with one kind of deviation; STOP only with at least KIND_MIN tasks
     "thinking": (0.50, 0.90),              # turns of the demonstrations that hold reasoning
@@ -114,8 +114,8 @@ def check_demonstrations(records: list[dict], keys: dict, tasks: dict, rows: dic
     """Grades every training example again from its messages, without believing what the generation wrote. Returns the faults."""
     faults, by_task = [], {r["task_id"]: r for r in records}
     ids = {v: {r["_meta"]["task_id"] for r in rs} for v, rs in rows.items()}
-    if ids["full"] != ids["outcome_only"]:
-        faults.append("the two training sets hold different tasks")
+    if ids["outcome_only"] - ids["full"]:
+        faults.append("the outcome-only set holds tasks that the main training set does not")
     for v, rs in rows.items():
         for t, i in sorted({(r["_meta"]["task_id"], r["_meta"]["attempt"]) for r in rs}):
             rec, key = by_task.get(t) or {}, keys[t]

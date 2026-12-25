@@ -86,7 +86,8 @@ def main():
 
     sets = res["training_sets"] or {}
     print(f"tasks {res['tasks']}, usable {res['usable']} ({res['usable_share']:.0%}), with a deviation {res['usable_with_deviation']}")
-    print(f"training sets: {sets.get('tasks_kept')} tasks in both variants, {sets.get('pairs_kept')}/{sets.get('pairs_in')} pairs complete")
+    print(f"training sets: {sets.get('tasks_kept')} tasks in the main set, {sets.get('pairs_kept')}/{sets.get('pairs_in')} pairs complete; "
+          f"{len(sets.get('outcome_only_missing') or [])} of them lack a run for the outcome-only set")
     print(f"self-caused deviations of the teacher (tasks): {json.dumps(res['tasks_with_self_caused'])}")
     print(f"{res['hours']} h, {res['tokens_per_second']} tokens/s, {res['hours_per_1000_tasks']} h per 1,000 tasks, "
           f"cache {res['server'].get('kv_cache_max_percent')}%")

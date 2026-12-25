@@ -6,8 +6,8 @@ generation (also a running one) and prints a short text to send back. It describ
 
     PYTHONPATH=. python evaluation/generation_losses.py --traces WORK/traces_sft.jsonl --data POOL_DIR
 
-Every finished task gets exactly one outcome (REASONS). A ticket pair is complete if both sides are "ok", the same rule as
-data_pipeline/build_sft_variants.py, whose `select` is used here. There are no difficulty levels in the pool; the number of
+Every finished task gets exactly one outcome (REASONS). A pair is in the main training set if both sides have a demonstration
+("ok" or "no_free_run"), the rule of data_pipeline/build_sft_variants.py, whose `select` is used here. There are no difficulty levels in the pool; the number of
 tool calls of the reference solution stands in for the length of a task.
 """
 
@@ -101,8 +101,9 @@ def losses(rows: list[dict], window: int = 200) -> str:
     pairs = [p for name, p in _by([x for x in rows if x["pair"]], lambda x: x["pair"]).items() if len(p) == 2]
     lost = [sorted((x for x in p if x["why"] != "ok"), key=lambda x: x["side"]) for p in pairs]
     lost = [p for p in lost if p]
-    kept = {x["task"] for p in pairs if all(y["why"] == "ok" for y in p) for x in p}
-    out.append(f"\npairs: {len(pairs) - len(lost)} of {len(pairs)} complete")
+    kept = {x["task"] for p in pairs if all(y["why"] in ("ok", "no_free_run") for y in p) for x in p}
+    main = sum(all(x["why"] in ("ok", "no_free_run") for x in p) for p in pairs)
+    out.append(f"\npairs: {main} of {len(pairs)} complete in the main training set, {len(pairs) - len(lost)} of them also in the outcome-only set")
     for text, k in Counter("only the run for the outcome-only set is missing" if all(x["why"] == "no_free_run" for x in p)
                            else "both sides failed" if len(p) == 2 else f"only the side {p[0]['side']} failed"
                            for p in lost).most_common():

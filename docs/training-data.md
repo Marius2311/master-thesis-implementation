@@ -43,7 +43,7 @@ The behaviour is still taught in SFT through injected deviations: an unplanned a
 | `full` | C1, C3, A2 | the first demonstration (§1) |
 | `outcome_only` | A1 | the first free rollout that solved the task, whatever its checks and format look like |
 
-Both files hold **one trace of exactly the same tasks**, so the amount of data and the tasks cannot explain a difference. A task that has no trace for one variant leaves both, and its twin with it. `manifest.json` counts what was lost and why.
+**The main set does not depend on the ablation** (decided by Marius, 25 Dec 2026). `full` holds every pair whose two sides have a demonstration. `outcome_only` holds one trace for each of the same tasks, but some of them have no solved free run yet; `manifest.json` lists them under `outcome_only_missing` and counts what was lost and why. Before A1 is compared with the main condition, both have to be trained on **the same tasks**, so that neither the tasks nor the amount of data explain a difference: either further free runs fill the missing tasks, or both are compared on the shared ones (not decided yet).
 
 **A2** starts from the same SFT model as C3 and differs only in the RL reward: deviations that the model caused itself are not scored. Outcome, clean tasks and injected deviations count in both. For SFT alone there is no such ablation. A2 only shows something if the model still causes deviations itself after SFT, so count them on dev before spending GPU time on it.
 
