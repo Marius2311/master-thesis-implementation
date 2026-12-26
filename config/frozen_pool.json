@@ -1,5 +1,5 @@
 {
- "sha256": "c3a1b880bc5acc844be7e28d3ba6ba982cdf114b029fea3e8e0e667e0d84c3a0",
+ "sha256": "d4d20979a4ef3c0452e7478c8da83d9ccd77ddde55fdedcd0eb95950f7bc5eec",
  "files": [
   "db.json",
   "tasks.json",
@@ -17,6 +17,6 @@
  "sft_generation": {
   "sha256": "2afb3ba24d5f6a0c6ae0c8217935f75ac91b75d730189c9145ad689ca0cb9be1",
   "commit": "3ea0ac7fcfda0abedcc213a0a09879d82f866fe7",
-  "difference": "the wording of t_goal_workshop, t_info_data_gap and t_action_crew_duplicate tickets, and the home base of one person in 62 tickets of t_long_shift_cover and t_long_shift_handover, whose stored attempts do not count (docs/training-data.md, section 8); same tickets and splits"
+  "difference": "the wording of t_goal_workshop, t_info_data_gap, t_action_crew_duplicate and t_goal_fault_and_driver tickets, and the home base of one person in 62 tickets of t_long_shift_cover and t_long_shift_handover, whose stored attempts do not count (docs/training-data.md, section 8); same tickets and splits"
  }
 }

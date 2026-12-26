@@ -30,4 +30,5 @@ export HW_PROFILE=${HW_PROFILE:-h100}
 if [ "$TRIAL" = 1 ]; then export RAW_RUNS=${RAW_RUNS:-1} WORK=${WORK:-$B/wp5_trial}; else export WORK=${WORK:-$B/sft_full}; fi
 export SETUP=${SETUP:-config/agent_setup.json}
 for f in "$SETUP" "$VLLM_BIN" "$TAU2PY" "$TEACHER" "$STUDENT"; do [ -e "$f" ] || { echo "missing: $f"; exit 1; }; done
+[ "${CHECK_ONLY:-0}" = 1 ] && { echo "all paths found: $TEACHER, $STUDENT"; exit 0; }
 exec bash ops/generate_sft.sh

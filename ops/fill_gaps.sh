@@ -2,10 +2,10 @@
 # =============================================================================
 # ops/fill_gaps.sh — second try for the training pairs that the main generation lost (docs/training-data.md §9)
 #
-#   1. waits until ops/night_run.sh has ended and the GPU is free; never changes anything in its folder
+#   1. builds the corrected pool and checks all paths at once, then waits until ops/night_run.sh has ended and the GPU is free; never changes anything in its folder
 #   2. grades the stored attempts again with the corrected checks (CPU) and shows which pairs are missing, per template,
 #      kind of deviation and combination
-#   3. RETRY: the teacher tries every side without a demonstration again, with the same rules and the same limits. The good side
+#   3. RETRY: the teacher tries every side without a demonstration again, with the same rules but more samples per turn. The good side
 #      of a pair is kept. Pairs whose ticket got a corrected wording run again on both sides
 #   4. builds the training sets, grades each example again, writes the report and STOPS: Marius reads the gaps first
 #   5. only with SPARE_ROUNDS=3, a second start in the same folder: REPLACE, new tickets of the same template with the same kind of
@@ -35,12 +35,14 @@ MAIN=$NIGHT/sft_full OLD=$NIGHT/pool_full
 SPARE_ROUNDS=${SPARE_ROUNDS:-0}
 # new tickets get a folder of their own: a training may be reading the first one
 if [ "$SPARE_ROUNDS" = 0 ]; then F=$OUT/${FINAL:-final}; else F=$OUT/${FINAL:-final_replaced}; fi
+# most lost attempts end because no sample of one turn keeps the format: try such a turn 12 times instead of 4. The rules stay the same
+FILL_FLAGS=${FILL_FLAGS---turn-resamples 11}
 POLL=${POLL:-60}
 SETUP=$PWD/config/agent_setup.json
 # as in ops/night_start.sh: the model cache of this shell may not be readable, its other settings belong to other runs, and a GPU in
 # use is waited for
 export HF_HOME=${FILL_HF_HOME:-$B/cache/hf} GPU_WAIT_LOOKS=${GPU_WAIT_LOOKS:-720} CONCURRENCY=${FILL_CONCURRENCY:-48}
-unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE TRANSFORMERS_CACHE DB_BAHN_DATA AGENT_SETUP WORK TASKS_DIR N_TASKS TRIAL RAW_RUNS TASK_IDS_FILE GENERATE_ONLY
+unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE TRANSFORMERS_CACHE DB_BAHN_DATA AGENT_SETUP WORK TASKS_DIR N_TASKS TRIAL RAW_RUNS TASK_IDS_FILE GENERATE_ONLY GEN_FLAGS
 free_port() { for PORT in 8000 8017 8034 8051; do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || break; done; export PORT; }
 export B TAU2PY=${TAU2PY:-$B/pool2_boosted/venv-tau2/bin/python} PYTHONPATH="$PWD" LOGURU_LEVEL=ERROR
 mkdir -p "$OUT"
@@ -61,20 +63,7 @@ COMMIT=$(git rev-parse HEAD)
 echo "$COMMIT" >"$OUT/commit"
 { echo "Filling the gaps, commit $COMMIT"; echo "started or continued $(date '+%d %b %H:%M')"; } >"$OUT/summary.txt"
 
-# --- 1. the main run must be over -----------------------------------------------------------------
-if [ "${PREVIEW:-0}" != 1 ]; then
-  until [ -f "$MAIN/traces_sft.jsonl.done" ] && flock -n "$NIGHT/.lock" true; do
-    if [ "${STOP_DEV_RUNS:-0}" = 1 ] && [ -f "$MAIN/traces_sft.jsonl.done" ] && grep -q "measuring the 27B" "$NIGHT/status.txt" 2>/dev/null; then
-      say "ending the measurements on dev, the training data of the night run are complete"
-      NIGHT="$NIGHT" bash ops/night_run.sh stop 8>&- || true
-      flock -n "$NIGHT/.lock" true && continue
-    fi
-    status "waiting for the end of the night run"; pause
-  done
-fi
-[ -s "$MAIN/traces_sft.jsonl" ] && [ -f "$OLD/split_tasks.json" ] || stop_here "no traces in $MAIN or no pool in $OLD"
-
-# --- 2. new pool, stored attempts graded again, gaps ----------------------------------------------
+# --- 1. everything that can fail without the GPU, before the wait: whoever starts this is still there to see it -----
 POOL=$OUT/pool_0
 if [ ! -d "$POOL" ]; then
   say "building the corrected ticket pool (CPU, a few minutes)"
@@ -86,6 +75,28 @@ if [ ! -d "$POOL" ]; then
     && ! grep -q "^WARN pool_hash" "$OUT/checks_pool.txt" || stop_here "the new pool is not the tested one (see $OUT/checks_pool.txt)"
   mv "$POOL.part" "$POOL"
 fi
+if [ "${PREVIEW:-0}" != 1 ]; then
+  CHECK_ONLY=1 SETUP="$SETUP" WORK="$OUT/retry" TRIAL=0 bash ops/smoke/wp5_h100.sh >"$OUT/paths.txt" 2>&1 || stop_here "$(tail -1 "$OUT/paths.txt")"
+  "$(dirname "${VLLM_BIN:-$B/wp0_smoke/venv-vllm/bin/vllm}")/python" -c "import torch, transformers" 2>/dev/null || python3 -c "import torch, transformers" 2>/dev/null || stop_here "torch or transformers is missing for the token check"
+  mkdir -p "$HF_HOME" && [ -w "$HF_HOME" ] || stop_here "the model cache $HF_HOME is not writable"
+fi
+
+# --- 2. the main run must be over -----------------------------------------------------------------
+if [ "${PREVIEW:-0}" != 1 ]; then
+  until [ -f "$MAIN/traces_sft.jsonl.done" ] && flock -n "$NIGHT/.lock" true; do
+    if [ "${STOP_DEV_RUNS:-0}" = 1 ] && [ -f "$MAIN/traces_sft.jsonl.done" ] && grep -q "measuring the 27B" "$NIGHT/status.txt" 2>/dev/null; then
+      say "ending the measurements on dev, the training data of the night run are complete"
+      NIGHT="$NIGHT" bash ops/night_run.sh stop 8>&- || true
+      flock -n "$NIGHT/.lock" true && continue
+    fi
+    if flock -n "$NIGHT/.lock" true; then status "WAITING, but the night run is not active and its generation is not complete: start it again, this script then goes on by itself"
+    else status "waiting for the end of the night run"; fi
+    pause
+  done
+fi
+[ -s "$MAIN/traces_sft.jsonl" ] && [ -f "$OLD/split_tasks.json" ] || stop_here "no traces in $MAIN or no pool in $OLD"
+
+# --- stored attempts graded again, gaps
 regrade() {      # regrade OUTPUT
   local need free
   need=$(( $(stat -c %s "$MAIN/traces_sft.jsonl") * 4 / 1024 )); free=$(df --output=avail "$OUT" | tail -1)
@@ -132,7 +143,7 @@ generate() {     # generate NAME FOLDER POOL IDS
   say "$name: $(wc -l <"$ids") tickets (details: $dir/generate.log)"
   ( while sleep "$POLL"; do status "$name: $(cat "$dir/traces_sft.jsonl" 2>/dev/null | wc -l) of $(wc -l <"$ids") tickets done"; done ) 7>&- 8>&- & WATCH=$!
   # STOP_BELOW=0: these are the tickets the teacher failed before, a low share is expected and no sign of a fault
-  env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 setsid bash ops/smoke/wp5_h100.sh 7>&- 8>&- & RUN=$!
+  env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 GEN_FLAGS="$FILL_FLAGS" setsid bash ops/smoke/wp5_h100.sh 7>&- 8>&- & RUN=$!
   while kill -0 "$RUN" 2>/dev/null; do
     if [ -f "$OUT/enough" ]; then
       say "$name: ended early, going on with what is there"
