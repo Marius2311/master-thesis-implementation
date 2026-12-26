@@ -10,7 +10,7 @@ vllm:
   flashinfer_sampler: true         # the sm_121 sampler race does not apply to sm_90
   gdn_prefill_backend: null        # vLLM default kernel for hybrid GDN models
 sft:
-  attn_implementation: flash_attention_2
+  attn_implementation: sdpa         # one sequence per micro-batch has no padding, so PyTorch uses its own flash kernel; no flash-attn build needed
 grpo:
   attn_implementation: flash_attention_2
   use_remove_padding: true         # packs sequences -> no padding waste

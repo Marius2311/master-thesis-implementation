@@ -6,7 +6,7 @@
 #   the SMALL profile (config/task_pool.yaml, about 1,100 tasks) a few minutes. Cached, keyed on generator,
 #   pool config, agent format and GTFS. The regeneration is byte-reproducible (seed 42, README).
 # collator-test: the loss-mask golden test + the GRPO confidence weights, CPU torch + the training image's
-#   transformers pin.
+#   transformers pin. Then the SFT training end to end with a tiny random model.
 name: tests
 
 on:
@@ -71,10 +71,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install CPU torch + the training image's transformers pin
+      - name: Install CPU torch + the frozen SFT environment (requirements/sft.lock.txt)
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install "transformers==5.6.2" pytest==9.1.1
+          pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
+          grep -vE '^(#|torch==|nvidia-|cuda-|triton)' requirements/sft.lock.txt > /tmp/sft.txt
+          pip install --no-deps -r /tmp/sft.txt
       - name: Cache the Qwen3-4B tokenizer
         uses: actions/cache@v4
         with:
@@ -82,3 +83,5 @@ jobs:
           key: hf-tokenizer-qwen3-4b
       - name: pytest (collator + confidence weights)
         run: python -m pytest -q tests/test_collator_multiturn.py tests/test_grpo_conf_loss.py
+      - name: pytest (SFT training end to end with a tiny model)
+        run: python -m pytest -q tests/test_train_traj.py
