@@ -9,10 +9,11 @@ on what the assistant wrote (training_pipeline/collator_multiturn.py). A plain H
   - The logits are computed only at the positions with a loss (SelectiveLossTrainer). The loss is the same as over all
     positions, but the full logits of one 32,768-token example alone would take 20 GB. With --micro-batch 1 nothing is padded, so
     neither flash-attn nor Liger is needed.
+  - --keep-layers trades free memory for speed without changing the result: short examples recompute fewer layers in the backward pass.
   - Every token of an optimizer step has the same weight, however the step is split into micro-batches.
   - <out>/ep{N} holds the adapter after each epoch, for the selection on dev. <out>/trainer holds the state for a restart: the same
     command continues after a crash and gives the result of an uninterrupted run; other settings in the same folder are refused.
-  - <out>/stats.json holds loss, speed and peak memory.
+  - <out>/stats.json holds loss, speed, peak memory and GPU load.
 
 Assistant turns BEFORE the last user message are masked too (the template renders them think-less) — opt out with
 --train-context-turns.
@@ -28,6 +29,8 @@ import json
 import logging
 import os
 import random
+import subprocess
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -37,19 +40,31 @@ import torch.nn.functional as F
 from datasets import Dataset
 from transformers import (AutoModelForCausalLM, AutoTokenizer, Trainer, TrainerCallback,
                           TrainingArguments, set_seed)
+from transformers.modeling_layers import GradientCheckpointingLayer
 
 from data_pipeline.common import STUDENT_MODEL_DEFAULT, load_config
 from training_pipeline.collator_multiturn import TrajSFTCollator, build_masked_labels
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+KEEP_LENGTH = 32768      # --keep-layers counts for an example of this length
 
 
 class SelectiveLossTrainer(Trainer):
-    """Cross-entropy over the trained tokens, with logits only where a token is trained."""
+    """Cross-entropy over the trained tokens, with logits only where a token is trained.
+
+    keep_layers: that many layers keep their activations for an example of KEEP_LENGTH tokens instead of computing them again in the
+    backward pass. An example half as long keeps twice as many, so the memory for them never exceeds the one of the longest example.
+    Recomputing restores the random state (dropout), so the setting changes the time and not the result."""
+
+    keep_layers = 0
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         inputs = dict(inputs)
+        if self is not None and self.keep_layers and model.training:
+            keep = self.keep_layers * KEEP_LENGTH // inputs["input_ids"].numel()
+            for i, layer in enumerate(m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)):
+                layer.gradient_checkpointing = i >= keep
         target = inputs.pop("labels")[:, 1:]                       # the logits at position i predict token i + 1
         keep = (target != -100).any(0).nonzero().squeeze(-1)
         out = model(**inputs, logits_to_keep=keep)
@@ -60,14 +75,28 @@ class SelectiveLossTrainer(Trainer):
 
 
 class Progress(TrainerCallback):
-    """Speed, loss and peak memory -> <out>/stats.json. --interrupt-at ends the run early, as a crash would (smoke test)."""
+    """Speed, loss, peak memory and GPU load -> <out>/stats.json. --interrupt-at ends the run early, as a crash would (smoke test)."""
 
     def __init__(self, out: Path, tokens: int, interrupt_at: int | None):
         self.path, self.tokens, self.interrupt_at = out / "stats.json", tokens, interrupt_at
-        self.log, self.steps = [], []
+        self.log, self.steps, self.load, self.start = [], [], [], None
+
+    def watch(self):      # a thread, so that nothing is left behind when the training is killed
+        while True:
+            try:
+                r = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,power.draw", "--format=csv,noheader,nounits"],
+                                   capture_output=True, text=True, timeout=20)
+                self.load.append([float(x) for x in r.stdout.splitlines()[0].split(",")])
+            except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+                pass      # only information; it must never stop a training
+            time.sleep(2)
 
     def on_step_begin(self, args, state, control, **kwargs):
         self.t = time.time()
+        if self.start is None:
+            self.start = self.t
+            if torch.cuda.is_available():
+                threading.Thread(target=self.watch, daemon=True).start()
 
     def on_step_end(self, args, state, control, **kwargs):
         self.steps.append(round(time.time() - self.t, 2))
@@ -81,9 +110,14 @@ class Progress(TrainerCallback):
 
     def write(self, state):
         cuda = torch.cuda.is_available()
+        load = list(self.load)
         self.path.write_text(json.dumps({
             "global_step": state.global_step, "max_steps": state.max_steps, "epoch": state.epoch, "tokens_per_epoch": self.tokens,
-            "seconds_per_step": self.steps, "peak_gib": round(torch.cuda.max_memory_reserved() / 2**30, 1) if cuda else None,
+            "seconds_per_step": self.steps, "seconds_total": round(time.time() - self.start, 1) if self.start else None,
+            "peak_gib": round(torch.cuda.max_memory_reserved() / 2**30, 1) if cuda else None,
+            "card_gib": round(torch.cuda.get_device_properties(0).total_memory / 2**30, 1) if cuda else None,
+            "gpu_percent": round(sum(x[0] for x in load) / len(load)) if load else None,
+            "gpu_watt": round(sum(x[1] for x in load) / len(load)) if load else None,
             "log": self.log}, indent=1), encoding="utf-8")
 
 
@@ -161,6 +195,9 @@ def main():
     ap.add_argument("--grad-checkpointing", default="on", choices=["on", "off"],
                     help="recompute activations in the backward pass to save memory (default on). "
                          "off -> ~20-30%% faster if it fits (128GB unified) — throughput knob, no quality effect.")
+    ap.add_argument("--keep-layers", type=int, default=0,
+                    help=f"with checkpointing on: layers whose activations are kept for an example of {KEEP_LENGTH} tokens, "
+                         "proportionally more for shorter ones. Faster, more memory, same result; ops/sft_run.sh test measures the value")
     ap.add_argument("--micro-batch", type=int, default=None, help="smoke: override config micro_batch_size")
     ap.add_argument("--grad-accum", type=int, default=None, help="smoke: override config gradient_accumulation_steps")
     ap.add_argument("--neftune", type=float, default=None,
@@ -199,8 +236,8 @@ def main():
         raise SystemExit("no GPU visible")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    # a restart must continue the same run: same data, same settings
-    run = {**{k: v for k, v in vars(args).items() if k not in ("interrupt_at", "no_mlflow", "run_name", "out")}, "seed": seed,
+    # a restart must continue the same run: same data, same settings (--keep-layers does not change the result)
+    run = {**{k: v for k, v in vars(args).items() if k not in ("interrupt_at", "no_mlflow", "run_name", "out", "keep_layers")}, "seed": seed,
            "training": t_cfg, "data_sha256": sha256(args.data), "val_sha256": sha256(args.val_file)}
     run = json.loads(json.dumps(run))
     if (out / "run.json").exists() and (old := json.loads((out / "run.json").read_text(encoding="utf-8"))) != run:
@@ -339,6 +376,9 @@ def main():
     # Liger brings its own loss
     trainer = (Trainer if args.liger else SelectiveLossTrainer)(model=model, args=ta, train_dataset=ds, eval_dataset=eval_ds,
                                                                data_collator=TrajSFTCollator(tok), callbacks=callbacks)
+    if args.grad_checkpointing == "on":
+        trainer.keep_layers = args.keep_layers
+    logger.info(f"keep_layers={args.keep_layers}")
     logger.info(f"Training: {len(feats)} traces, {args.epochs} epochs, "
                 f"eff.batch {ta.per_device_train_batch_size * ta.gradient_accumulation_steps}")
     resume = last_checkpoint(out / "trainer")

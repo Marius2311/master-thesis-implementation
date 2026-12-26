@@ -4,7 +4,7 @@
 #
 #   bash ops/sft_run.sh prep     NOW, also while the GPU is busy: installs the SFT environment and tests it on the CPU with the
 #                                real tokenizer; checks the data of the trial. Uses no GPU and changes nothing of other runs
-#   bash ops/sft_run.sh test     the GPU test: memory of the longest possible example, one short epoch with a forced stop and restart,
+#   bash ops/sft_run.sh test     the GPU test: memory of the longest possible example, the fastest setting with the same result, one short epoch with a forced stop and restart,
 #                                merge, vLLM, the prompt compared token by token, some dev tasks; estimate for the real run
 #   SEED=42 bash ops/sft_run.sh train
 #                                the real training, then every epoch on the dev tasks. Refused until the test has passed with
@@ -88,6 +88,9 @@ exec 8>"$B/gpu.lock"
 # the lock first: whoever waits with it in hand is next, before ops/fill_gaps.sh
 until flock -n 8; do status "waiting for the lock $B/gpu.lock"; sleep "$POLL"; done
 until [ ! -e "$NIGHT/.lock" ] || flock -n "$NIGHT/.lock" true 2>/dev/null; do status "waiting for the end of the night run"; sleep "$POLL"; done
+# the test is started before the data exist: if the night run stops too early, wait until it has been continued
+while [ "$MODE" = test ] && [ ! -s "$DATA/manifest.json" ]; do status "WAITING, but the night run is not active and its training data are not complete: start it again, this script then goes on by itself"; sleep "$POLL"; done
+until [ ! -e "$NIGHT/.lock" ] || flock -n "$NIGHT/.lock" true 2>/dev/null; do status "waiting for the end of the night run"; sleep "$POLL"; done
 gpu_free() { local used; command -v nvidia-smi >/dev/null || return 0; while used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1); [ "${used:-0}" -ge 2000 ]; do status "WAITING for the GPU, another program uses $used MiB"; sleep "$POLL"; done; }
 for f in "$DATA/${VARIANT}_train.jsonl" "$DATA/${VARIANT}_val.jsonl" "$DATA/manifest.json" "$POOL/split_tasks.json" "$POOL/db.json"; do [ -s "$f" ] || stop_here "missing: $f"; done
 export DB_BAHN_DATA=$POOL
@@ -109,10 +112,11 @@ stop_vllm() {
 trap stop_vllm EXIT
 trap 'exit 143' TERM HUP INT
 # the hyperparameters, the same for the test and for every condition; LoRA and learning rate: config/pipeline_config.yaml
+KEEP=0        # layers that are not computed twice; changes the speed, not the result. The test measures the best value
 train() {     # train FOLDER [flags]
   local dir=$1; shift; gpu_free
   "$PY" training_pipeline/train_traj.py --data "$DATA/${VARIANT}_train.jsonl" --model "$STUDENT" --out "$dir" --seed "$SEED" \
-    --micro-batch 1 --grad-accum 16 --neftune 5 --hw-profile h100 --no-mlflow "$@" >>"$LOG" 2>&1 8>&- 9>&-
+    --micro-batch 1 --grad-accum 16 --neftune 5 --hw-profile h100 --no-mlflow --keep-layers "$KEEP" "$@" >>"$LOG" 2>&1 8>&- 9>&-
 }
 serve() {     # serve FOLDER: the same server flags as ops/generate_sft.sh
   gpu_free
@@ -139,29 +143,48 @@ stats() { "$PY" ops/lib/sft_stats.py "$@" 2>>"$LOG" | tee -a "$SUM" || { tail -5
 # --- test ------------------------------------------------------------------------------------------
 if [ "$MODE" = test ]; then
   T=$OUT/test; rm -rf "$T" "$OUT/test_passed"; mkdir -p "$T"
-  say "1/5 memory: two steps with examples of 32,768 tokens, the longest possible length"
-  train "$T/memory" --stress-len "${STRESS_LEN:-32768}" --max-steps 2 || { tail -5 "$LOG"; stop_here "1/5 the longest possible example does not fit or the training fails"; }
-  note "1/5 passed: ${STRESS_LEN:-32768} tokens"; stats step "$T/memory"
-  say "2/5 one epoch with 192 random examples, stopped at step 8 and continued"
+  say "1/6 memory with examples of 32,768 tokens, the longest possible length"
+  long=(--stress-len "${STRESS_LEN:-32768}" --max-steps 2)
+  train "$T/memory0" "${long[@]}" || { tail -5 "$LOG"; stop_here "1/6 the longest possible example does not fit or the training fails"; }
+  note "1/6 passed: ${STRESS_LEN:-32768} tokens, every layer recomputed"; stats step "$T/memory0"
+  best=0
+  KEEP=4; train "$T/memory4" "${long[@]}" --grad-accum 4 && best=$("$PY" ops/lib/sft_stats.py layers "$T/memory0" "$T/memory4" 2>>"$LOG") || best=0
+  while [ "$best" -gt 0 ]; do      # the calculated value must prove itself
+    say "1/6 the same length with $best kept layers"
+    KEEP=$best; train "$T/memory_$best" "${long[@]}" && break
+    note "  $best kept layers do not fit"; best=$((best > 2 ? best - 2 : 0))
+  done
+  [ "$best" = 0 ] || { note "  $best layers can keep their activations, more for shorter examples:"; stats step "$T/memory_$best"; }
+  say "2/6 speed: the same 96 examples without and with kept layers"
+  KEEP=0; same=(--max-samples 96 --epochs 1); train "$T/speed_0" "${same[@]}" || { tail -5 "$LOG"; stop_here "2/6 the training failed"; }
+  if [ "$best" -gt 0 ]; then
+    KEEP=$best; { train "$T/speed_$best" "${same[@]}" && "$PY" ops/lib/sft_stats.py faster "$T/speed_0" "$T/speed_$best" 2>&1 | tee -a "$SUM"; } || KEEP=0
+  fi
+  chosen=$KEEP; KEEP=0
+  equal=(--stress-len "${BATCH_LEN:-12288}" --max-steps 3)
+  train "$T/one" "${equal[@]}" && train "$T/two" "${equal[@]}" --micro-batch 2 --grad-accum 8 && "$PY" ops/lib/sft_stats.py batch "$T/one" "$T/two" 2>>"$LOG" | tee -a "$SUM" \
+    || note "  two examples at a time: no result (only information)"
+  KEEP=$chosen; note "2/6 passed: the training uses $KEEP kept layers"
+  say "3/6 one epoch with 192 random examples, stopped at step 8 and continued"
   short=(--max-samples 192 --epochs 1 --save-steps 4 --eval-steps 6 --save-epoch-adapters --val-file "$DATA/${VARIANT}_val.jsonl")
-  train "$T/short" "${short[@]}" --interrupt-at 8 && [ ! -f "$T/short/done" ] || { tail -5 "$LOG"; stop_here "2/5 the training failed"; }
-  train "$T/short" "${short[@]}" && [ -f "$T/short/done" ] && grep -q "continuing from $T/short" "$LOG" || { tail -5 "$LOG"; stop_here "2/5 the restart failed"; }
-  note "2/5 passed: training, stop, restart, adapter saved"; stats step "$T/short"
-  say "3/5 merging the adapter and serving it with vLLM"
-  merge "$T/short/ep1" "$T/merged" || { tail -5 "$LOG"; stop_here "3/5 the merge failed"; }
-  serve "$T/merged" || stop_here "3/5 vLLM cannot serve the merged model"
-  note "3/5 passed: merged and served"
-  say "4/5 comparing the prompt of the server with the one of the training"
+  train "$T/short" "${short[@]}" --interrupt-at 8 && [ ! -f "$T/short/done" ] || { tail -5 "$LOG"; stop_here "3/6 the training failed"; }
+  train "$T/short" "${short[@]}" && [ -f "$T/short/done" ] && grep -q "continuing from $T/short" "$LOG" || { tail -5 "$LOG"; stop_here "3/6 the restart failed"; }
+  note "3/6 passed: training, stop, restart, adapter saved"; stats step "$T/short"
+  say "4/6 merging the adapter and serving it with vLLM"
+  merge "$T/short/ep1" "$T/merged" || { tail -5 "$LOG"; stop_here "4/6 the merge failed"; }
+  serve "$T/merged" || stop_here "4/6 vLLM cannot serve the merged model"
+  note "4/6 passed: merged and served"
+  say "5/6 comparing the prompt of the server with the one of the training"
   "$PY" training_pipeline/check_served_prompt.py --data "$DATA/${VARIANT}_train.jsonl" --model "$T/merged" --api "http://localhost:$PORT" 2>>"$LOG" | tee -a "$SUM" \
-    || { tail -5 "$LOG"; stop_here "4/5 the prompts differ"; }
-  say "5/5 48 dev tasks with the briefly trained model"
-  t0=$(date +%s); dev_run "$T/merged" sft-test "$T/dev.jsonl" --stratify --n-tasks 48 || { tail -5 "$LOG"; stop_here "5/5 the run on dev failed"; }
+    || { tail -5 "$LOG"; stop_here "5/6 the prompts differ"; }
+  say "6/6 48 dev tasks with the briefly trained model"
+  t0=$(date +%s); dev_run "$T/merged" sft-test "$T/dev.jsonl" --stratify --n-tasks 48 || { tail -5 "$LOG"; stop_here "6/6 the run on dev failed"; }
   t1=$(date +%s); stop_vllm
-  note "5/5 passed"
+  note "6/6 passed"
   stats dev "$POOL" "$T/dev.jsonl"
-  stats estimate --short "$T/short" --data "$DATA" --variant "$VARIANT" --model "$STUDENT" --epochs "$EPOCHS" --dev-seconds "$((t1 - t0))" --dev-runs 48 --pool "$POOL"
+  stats estimate --run "$T/speed_$KEEP" --data "$DATA" --variant "$VARIANT" --model "$STUDENT" --epochs "$EPOCHS" --dev-seconds "$((t1 - t0))" --dev-runs 48 --pool "$POOL"
   rm -rf "$T/merged"
-  echo "$COMMIT" >"$OUT/test_passed"
+  echo "$KEEP" >"$OUT/keep_layers"; echo "$COMMIT" >"$OUT/test_passed"
   note "TEST PASSED $(date '+%d %b %H:%M')"; say "TEST PASSED, send back $SUM"; exit 0
 fi
 
@@ -175,7 +198,14 @@ echo "$COMMIT" >>"$R/commits.txt"
 note "data used: $(sha256sum "$DATA/${VARIANT}_train.jsonl" | cut -c1-16), $(wc -l <"$DATA/${VARIANT}_train.jsonl") examples"
 if [ ! -f "$R/run/done" ]; then
   say "training: $VARIANT, seed $SEED, $EPOCHS epochs (progress: tail -f $LOG)"
-  train "$R/run" --epochs "$EPOCHS" --save-steps 50 --eval-steps 100 --save-epoch-adapters --val-file "$DATA/${VARIANT}_val.jsonl" || { tail -5 "$LOG"; stop_here "the training failed; the same command continues"; }
+  KEEP=$(cat "$OUT/keep_layers") || stop_here "missing: $OUT/keep_layers"
+  real=(--epochs "$EPOCHS" --save-steps 50 --eval-steps 100 --save-epoch-adapters --val-file "$DATA/${VARIANT}_val.jsonl")
+  lines=$(wc -l <"$LOG")
+  if ! train "$R/run" "${real[@]}" && [ "$KEEP" -gt 0 ] && tail -n +"$lines" "$LOG" | grep -q OutOfMemoryError; then
+    note "out of memory with $KEEP kept layers: continuing from the last saved state with none, slower but with the same result"
+    KEEP=0
+  fi
+  [ -f "$R/run/done" ] || train "$R/run" "${real[@]}" || { tail -5 "$LOG"; stop_here "the training failed; the same command continues"; }
 fi
 stats step "$R/run"
 for ep in $(seq "$EPOCHS"); do
@@ -188,4 +218,6 @@ for ep in $(seq "$EPOCHS"); do
   rm -rf "$R/merged_ep$ep"        # 8 GB; serving/merge_adapter.py makes it again from the adapter
 done
 stats dev "$POOL" "$R"/dev_ep*.jsonl
+best=$("$PY" ops/lib/sft_stats.py best "$R"/dev_ep*.jsonl) && ln -sfn "${best#dev_}" "$R/run/selected" || stop_here "no epoch could be chosen"
+note "chosen: ${best#dev_}, the highest task success on dev (docs/sft-training.md, section 3); adapter: $R/run/selected"
 note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"

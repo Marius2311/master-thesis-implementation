@@ -106,6 +106,34 @@ def test_training_is_the_same_with_another_split_and_after_a_restart(work):
     assert r.returncode != 0 and "other settings" in r.stderr and "seed" in r.stderr
 
 
+def test_kept_layers_change_the_time_and_not_the_result(work):
+    # with dropout and noise, as in the real training; 32,768 / length: 1 keeps every layer of these short examples
+    for name, keep in (("keep0", "0"), ("keep1", "1")):
+        r = train(work, name, "--epochs", "1", "--micro-batch", "1", "--grad-accum", "4", "--neftune", "5", "--keep-layers", keep)
+        assert r.returncode == 0 and f"keep_layers={keep}" in r.stderr, r.stderr[-3000:]
+    assert distance(adapter(work / "keep0"), adapter(work / "keep1")) == 0
+
+
+def test_kept_layers_follow_the_length():
+    from transformers.modeling_layers import GradientCheckpointingLayer
+    from training_pipeline.train_traj import KEEP_LENGTH, SelectiveLossTrainer
+    model = transformers.Qwen3ForCausalLM(transformers.Qwen3Config(
+        vocab_size=50, hidden_size=8, intermediate_size=8, num_hidden_layers=6, num_attention_heads=1, num_key_value_heads=1, head_dim=8))
+    model.gradient_checkpointing_enable()
+    model.train()
+    trainer = SelectiveLossTrainer.__new__(SelectiveLossTrainer)
+    trainer.keep_layers = 1
+    layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
+    assert len(layers) == 6
+    for length, kept in ((KEEP_LENGTH // 4, 4), (KEEP_LENGTH // 4 + 1, 3), (KEEP_LENGTH // 16, 6), (KEEP_LENGTH // 3, 3)):
+        ids = torch.ones(1, length, dtype=torch.long)
+        labels = torch.full_like(ids, -100)
+        labels[0, 5] = 1
+        with torch.no_grad():
+            trainer.compute_loss(model, {"input_ids": ids, "labels": labels})
+        assert [m.gradient_checkpointing for m in layers] == [False] * kept + [True] * (6 - kept)
+
+
 def test_micro_batches_weigh_every_token_the_same(work):
     # one step over all examples, so that the order plays no part; SGD-like comparison of the first update
     for name, micro, accum in (("m1", 1, 22), ("m11", 11, 2)):

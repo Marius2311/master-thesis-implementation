@@ -31,15 +31,19 @@ These are the starting values of the thesis table; only the length limit differs
 
 **One example per micro-batch.** Without padding, PyTorch's own attention uses its flash kernel, so flash-attn is not needed. Logits are computed only where a token is trained, so Liger is not needed. Every token of a step has the same weight, whatever the split (tested).
 
+**Speed.** Normally the activations of every layer are thrown away and computed a second time in the backward pass, to save memory. `--keep-layers K` keeps those of K layers for an example of 32,768 tokens and proportionally more for shorter ones, so free memory is used without exceeding what the longest example needs. The random state is restored, so the result is the same (tested on the CPU: identical adapters). `test` measures the value that fills 88% of the card, proves it with the longest examples, compares speed, GPU load and loss on the same 96 examples, and writes it to `/data/msc/sft/keep_layers`. If the memory still runs out in the real training, it goes on from the last saved state with K = 0.
+
+`test` also measures two examples at a time, only as information. It is not used: padding changes the strength of the NEFTune noise, and batches of similar length change the order of the examples, so the training would no longer be the same.
+
 ## 3. Choice of the checkpoint
 
-On dev, never on test. After the training every epoch runs once on all dev tasks with the frozen setup, without retries. Proposed rule, **not yet confirmed by Marius**: the epoch with the highest task success, the same rule for every condition. The script prints task success, format validity, check score and reward of all epochs and chooses nothing itself.
+On dev, never on test. After the training every epoch runs once on all dev tasks with the frozen setup, without retries. Rule, decided by Marius on 26 Dec 2026, before the first run on dev: the epoch with the highest task success, the earlier one if two are equal, the same rule for every condition. The script prints task success, format validity, check score and reward of all epochs and links the chosen adapter as `run/selected`.
 
 ## 4. What was tested where
 
 | Part | Tested |
 |---|---|
 | Prompt rendering of the training = prompt of vLLM 0.33 | token counts of 288 runs of the 4B on the H100 (22 Dec 2026), with the older prompt; the GPU test compares ids with the present one |
-| Loss, split into micro-batches, restart, refusal of long examples, merge | CPU, tiny random model (`tests/test_train_traj.py`) |
-| `ops/sft_run.sh test` and `train` | CPU rehearsal with a simulated server |
+| Loss, split into micro-batches, restart, kept layers, refusal of long examples, merge | CPU, tiny random model (`tests/test_train_traj.py`) |
+| `ops/sft_run.sh test` and `train` | CPU rehearsal with a simulated server and simulated memory values |
 | Memory, speed, vLLM with the merged model, learning at all | **not yet**; this is what `test` is for (learning: only the real run shows it) |
