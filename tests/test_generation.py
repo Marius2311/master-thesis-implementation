@@ -13,7 +13,8 @@ pytest.importorskip("tau2")
 from agent_format.harness import FINAL_CHECK, NOTE  # noqa: E402
 from agent_format.parser import parse_trace  # noqa: E402
 from evaluation.label_check import usable  # noqa: E402
-from sdg_pipeline.db_bahn.generation import solve_generation  # noqa: E402
+from agent_format.parser import _parse_steps  # noqa: E402
+from sdg_pipeline.db_bahn.generation import FORMAT_HELP, solve_generation  # noqa: E402
 from sdg_pipeline.db_bahn.rollout import make_oracle, run_rollout  # noqa: E402
 
 ARGS = Namespace(free_runs=0, clean_tries=0, turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120,
@@ -430,3 +431,32 @@ def test_the_training_data_mode_samples_a_bare_plan_again(tasks, keys, pair):
                     text.split("<tool_call>")[0] if turn == 0 and n == 1 else text)
     assert res["generation"]["usable"] and res["generation"]["turns_rejected"] == {"plan_without_action": 1}
     assert "continued_after_plan" not in res
+
+
+def test_the_examples_of_the_format_help_are_right():
+    steps = [ln.strip() for ln in FORMAT_HELP.splitlines() if re.match(r"\s+\d+\. ", ln)]
+    assert len(steps) == 8
+    for line in steps:
+        errors = []
+        _parse_steps(line, int(line.split(".")[0]), 0, "help", errors)
+        assert not errors, (line, errors)
+
+
+def test_the_format_help_comes_late_and_leaves_no_trace(tasks, keys, pair):
+    broken = lambda turn, n, text: text.replace("| expect:", "|") if turn == 0 and n <= 2 else text    # noqa: E731
+    t, res = _solve(tasks, keys, pair[1], broken, format_help_from=2)
+    shown = [json.dumps(FORMAT_HELP)[1:-1] in p for p in t.prompts]
+    assert res["generation"]["usable"] and shown[:3] == [False, False, True] and not any(shown[3:])
+    assert "More examples" not in json.dumps(res["messages"]) + json.dumps(res["attempts"])
+    assert res["attempts"][0]["helped"] == [0]
+    t, res = _solve(tasks, keys, pair[1], broken)
+    assert not any("More examples" in p for p in t.prompts) and "helped" not in res["attempts"][0]
+
+
+def test_the_format_help_is_no_answer_to_a_wrong_check(tasks, keys, pair):
+    tid = pair[0]
+    at = keys[tid]["deviations"][0]["detect_oracle_step"]
+    t, res = _solve(tasks, keys, tid, lambda turn, n, text: f'<check step="{at}">ok</check>\n' + text[text.index("<tool_call>"):]
+                    if turn == at and n <= 2 else text, format_help_from=1)
+    assert res["generation"]["usable"] and res["generation"]["turns_rejected"].get("deviation_not_reported") == 2
+    assert not any("More examples" in p for p in t.prompts)

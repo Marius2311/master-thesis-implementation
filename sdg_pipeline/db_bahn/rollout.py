@@ -717,7 +717,7 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
         rejected = False
         for attempt in range(1 + (gate.resamples if gate else 0)):
             try:
-                content, server_calls, fr = teacher_call(messages, tools)
+                content, server_calls, fr = teacher_call(gate.view(messages, attempt) if gate else messages, tools)
             except FatalApiError:  # account-level (key/balance/model): stop the run, never a record
                 raise
             except Exception as e:  # HTTP 4xx/5xx, context overflow, transient server error — end this
@@ -1100,6 +1100,8 @@ def main():
                          "good step, keep the first usable trace. Selects with the answer key, so never for an evaluation; "
                          "refuses --split test")
     ap.add_argument("--turn-resamples", type=int, default=3, help="--generation: extra samples per turn")
+    ap.add_argument("--format-help-from", type=int, default=0, metavar="N",
+                    help="--generation: show more examples of the format (generation.FORMAT_HELP) once N samples of a turn broke it; 0 = never")
     ap.add_argument("--gen-segments", type=int, default=8,
                     help="--generation: rollouts per task, counting those continued from a good prefix")
     ap.add_argument("--solve-only", action="store_true",
