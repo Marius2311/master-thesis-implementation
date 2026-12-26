@@ -27,7 +27,10 @@ comparison models without plans and checks (docs/training-data.md §6).
 The aids of the harness (--harness, agent_format/harness.py) are the same as in every evaluation. With `final_check` a first
 answer that did not solve the task is a mistake as well (`early_answer`): a demonstration must not need the question.
 
-The teacher never gets a hint: it is only sampled again from an unchanged history. Usable = solved, format-valid and
+The teacher never gets a hint about the task: it is only sampled again from an unchanged history. With --format-help-from N (second
+try only, ops/fill_gaps.sh) a turn whose first N samples broke the format is sampled with FORMAT_HELP behind the system prompt: one
+fixed text with more examples of the same format rules, for every task the same and without anything about the domain. It is not
+stored in the history; `helped` lists the turns that were accepted this way. Usable = solved, format-valid and
 every check right (evaluation/label_check.py). A demonstration is usable and holds no mistake
 of the teacher. A plan that a correct result forces the teacher to revise is no mistake (label_check.MISTAKES).
 
@@ -55,12 +58,47 @@ from sdg_pipeline.db_bahn.action_injection import intended_calls
 from sdg_pipeline.db_bahn.choices import as_chosen, resolve
 
 
+# Restates the rules of agent_format/prompt.py for the mistakes that cost the most turns (27B, 6,360 tickets, 26 Dec 2026): two calls in
+# one step, an "if" without "otherwise", checks for steps that did not run. It adds no rule; tests/test_generation.py parses the examples.
+FORMAT_HELP = """## More examples of plan steps and checks
+
+They follow the rules above. The tools are placeholders.
+
+Two reads for each candidate are two steps. Make all calls of the first one before the first call of the second:
+   5. for each candidate from step 4: get_profile(id) | expect: the profile fits
+   6. for each candidate that passed step 5: get_calendar(id) | expect: free at that time
+Reading two records again at the end is two steps, also if you issue the calls together:
+   9. get_item("X") | expect: the item with the new store
+   10. get_store("S2") | expect: one place less
+One of two changes, depending on a result, is one "if" step with one call per case and the word "otherwise":
+   6. if step 2 shows an open order: update_order(id from step 2, "done"), otherwise: create_order("X") | expect: the order
+   7. if the store is full: list_stores("Y"), otherwise if it is closed: open_store("S2"), otherwise: nothing | expect: a store
+One of two changes for each of several items is one step per kind of change:
+   7. for each item from step 5 with an open order: update_order(id, "done") | expect: the order with status done
+   8. for each item from step 5 without an order: create_order(item) | expect: a new order
+Every step ends with "| expect: ...", think steps and "if" steps too.
+
+Checks belong to the calls of your previous message, one per call, with the number of the step that the call carried out. The next call
+always carries out the next open step. A step that has not run yet, or whose case was "nothing", gets no check."""
+
+# rejections that this text can help with; the others are about the content of a check, or about length
+_NOT_FORMAT = {"deviation_not_reported", "deviation_not_reached", "false_alarm", "error_marked_ok", "truncated", "empty", "degenerate"}
+
+
 class TurnGate:
     """Decides whether a sampled turn may enter the history, and keeps what it rejects."""
 
-    def __init__(self, key: dict, resamples: int):
-        self.key, self.resamples = key, resamples
+    def __init__(self, key: dict, resamples: int, help_from: int = 0):
+        self.key, self.resamples, self.help_from = key, resamples, help_from      # help_from 0: never
         self.log: list[dict] = []
+        self.helped: set[int] = set()       # turns accepted after a look at FORMAT_HELP
+
+    def view(self, messages: list[dict], attempt: int) -> list[dict]:
+        """What the teacher sees for sample number `attempt` (from 0) of the next turn; the history itself never changes."""
+        if not self.help_from or attempt < self.help_from or set(self.log[-1]["reasons"]) <= _NOT_FORMAT:
+            return messages
+        self.helped.add(len(_turn_starts(messages)))
+        return [{**messages[0], "content": messages[0]["content"] + "\n\n" + FORMAT_HELP}, *messages[1:]]
 
     def reasons(self, messages: list[dict], assistant: dict, finish: str, lost: int) -> set[str]:
         if finish == "length":
@@ -84,6 +122,7 @@ class TurnGate:
         # a run that never met the deviation cannot be repaired by another answer; solve_generation goes back
         why.discard("deviation_not_reached")
         if why:
+            self.helped.discard(len(_turn_starts(messages)))
             self.log.append({"turn": len(_turn_starts(messages)), "reasons": sorted(why),
                              "content": assistant["content"], "tool_calls": assistant.get("tool_calls") or []})
         return bool(why)
@@ -162,7 +201,7 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
     attempts: list[dict] = []       # as stored
 
     def run(kind: str, prefix: list[dict] | None = None, parent: int | None = None) -> int:
-        gate = None if kind == "free" else TurnGate(key, args.turn_resamples)
+        gate = None if kind == "free" else TurnGate(key, args.turn_resamples, getattr(args, "format_help_from", 0))
         left = args.max_turns - len(_turn_starts(prefix or []))
         res = ro.run_rollout(task, key, make_call(), left, args.rollout_timeout_s, resume_messages=prefix,
                              native=native, gate=gate, harness=harness)
@@ -183,6 +222,7 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
             "solved": solved, "accepted": ro.accepted(res), "score": res["score"], "why_not": why,
             "self_caused": caused,
             "n_unparsed_calls": res["n_unparsed_calls"],
+            **({"helped": sorted(gate.helped)} if gate and gate.help_from else {}),
             "rejected": gate.log if gate else [], "messages": res["messages"][1:]})
         return len(results) - 1
 

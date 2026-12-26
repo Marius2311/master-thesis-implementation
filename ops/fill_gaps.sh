@@ -35,8 +35,9 @@ MAIN=$NIGHT/sft_full OLD=$NIGHT/pool_full
 SPARE_ROUNDS=${SPARE_ROUNDS:-0}
 # new tickets get a folder of their own: a training may be reading the first one
 if [ "$SPARE_ROUNDS" = 0 ]; then F=$OUT/${FINAL:-final}; else F=$OUT/${FINAL:-final_replaced}; fi
-# most lost attempts end because no sample of one turn keeps the format: try such a turn 12 times instead of 4. The rules stay the same
-FILL_FLAGS=${FILL_FLAGS---turn-resamples 11}
+# Most lost attempts end because no sample of one turn keeps the format. Try such a turn 12 times instead of 4, from the 5th time on with
+# more examples of the same format rules (generation.FORMAT_HELP; not part of the training data). What counts as right stays the same
+FILL_FLAGS=${FILL_FLAGS---turn-resamples 11 --format-help-from 4}
 POLL=${POLL:-60}
 SETUP=$PWD/config/agent_setup.json
 # as in ops/night_start.sh: the model cache of this shell may not be readable, its other settings belong to other runs, and a GPU in
@@ -166,6 +167,7 @@ if [ ! -f "$OUT/retry_ids.txt" ]; then fill retry --out "$OUT/retry_ids.part" >"
 note ""; tee -a "$OUT/summary.txt" <"$OUT/retry.txt"
 DIRS=()
 if [ -s "$OUT/retry_ids.txt" ]; then generate "RETRY" "$OUT/retry" "$POOL" "$OUT/retry_ids.txt"; DIRS+=("$OUT/retry"); else mkdir -p "$OUT/retry"; : >"$OUT/retry/traces_sft.jsonl"; fi
+py evaluation/rejected_turns.py --short --traces "$OUT/retry/traces_sft.jsonl" >"$OUT/retry_turns.txt" 2>>"$OUT/errors.log" && note "" && head -3 "$OUT/retry_turns.txt" | tee -a "$OUT/summary.txt"
 fill merge --retry "$OUT/retry/traces_sft.jsonl" --out "$ALL" | tee -a "$OUT/summary.txt"
 coverage "after the second try" "$ALL" "$POOL"
 LAST=$POOL

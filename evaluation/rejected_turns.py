@@ -71,6 +71,7 @@ def main():
     ap.add_argument("--traces", required=True)
     ap.add_argument("--templates", default="", help="only these templates, separated by commas, with the rejected lines")
     ap.add_argument("--examples", type=int, default=6, help="lines per reason and template")
+    ap.add_argument("--short", action="store_true", help="only the tries, no reasons")
     ap.add_argument("--width", type=int, default=330)
     args = ap.parse_args()
     only = set(filter(None, args.templates.split(",")))
@@ -90,9 +91,9 @@ def main():
                 for turn, thrown, ok in tries_per_turn(a):
                     for name in (t, "ALL"):
                         for n in range(1, thrown + ok + 1):
-                            needed[name][turn == 0, n] += 1
+                            needed[name][turn == 0, min(n, 5)] += n <= 5      # 5 stands for the fifth and all later tries
                         if ok:
-                            passed[name][turn == 0, thrown + 1] += 1
+                            passed[name][turn == 0, min(thrown + 1, 5)] += 1
                 for x in a["rejected"]:
                     why[t][x["turn"] == 0].update(x["reasons"])
                     if only:
@@ -100,14 +101,16 @@ def main():
                             shown[t, code].setdefault(r["task_id"], text)
 
     def rates(name: str, plan: bool) -> str:
-        return " ".join(f"{passed[name][plan, n] / needed[name][plan, n]:4.0%} of {needed[name][plan, n]:<6}" for n in range(1, 5)
+        return " ".join(f"{passed[name][plan, n] / needed[name][plan, n]:4.0%} of {needed[name][plan, n]:<6}" for n in range(1, 6)
                         if needed[name][plan, n])
-    print("accepted at try 1, 2, 3, 4, among the turns that needed this try")
+    print("accepted at try 1, 2, 3, 4, and at any later try if there were more, among the turns that needed this try")
     # the hardest first: turns that no try could save
     lost = {t: sum(needed[t][p, 4] - passed[t][p, 4] for p in (True, False)) for t in needed}
     for t in sorted(needed, key=lambda t: (t != "ALL", -lost[t], t)):
         for plan, label in ((True, "plan "), (False, "later")):
             print(f"  {t if plan else '':38} {label} {rates(t, plan)}")
+    if args.short:
+        return
     print("\nreasons per thrown away turn, the most frequent first")
     for t in sorted(why, key=lambda t: (-lost.get(t, 0), t)):
         for plan, label in ((True, "plan "), (False, "later")):
