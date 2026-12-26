@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import subprocess
@@ -107,6 +108,12 @@ class Progress(TrainerCallback):
     def on_log(self, args, state, control, logs=None, **kwargs):
         self.log.append({"step": state.global_step, **(logs or {})})
         self.write(state)
+        # hours of GPU time would be lost otherwise; the state before it is saved
+        if any(not math.isfinite(v) for k, v in (logs or {}).items() if k in ("loss", "eval_loss", "grad_norm")):
+            raise SystemExit(f"the training broke down at step {state.global_step}: {logs}")
+        first = next((x["eval_loss"] for x in state.log_history if "eval_loss" in x), None)
+        if first is not None and (logs or {}).get("eval_loss", 0) > 1.2 * first:
+            raise SystemExit(f"the training diverges: validation loss {logs['eval_loss']:.3f} at step {state.global_step}, {first:.3f} before the training")
 
     def write(self, state):
         cuda = torch.cuda.is_available()

@@ -9,6 +9,8 @@ Short tables for ops/sft_run.sh (SFT environment):
     sft_stats.py batch RUN1 RUN2          one and two examples of the same length at a time
     sft_stats.py dev POOL FILE [FILE...]  solved, format-valid and mean reward per run on dev
     sft_stats.py best FILE [FILE...]      the run with the highest task success; if equal, the earlier epoch
+    sft_stats.py data FOLDER VARIANT      reasons not to train on this data without a look, one per line; nothing = fine
+    sft_stats.py alarms RUN DEV_FILE HOURS_FILE   the same for the result of the GPU test
     sft_stats.py estimate ...             hours of the real training, from the speed of the short one
 """
 
@@ -16,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 
@@ -93,6 +97,37 @@ def best(files: list[str]) -> None:
     print(max(sorted(solved, key=lambda n: int(n.rsplit("ep", 1)[1])), key=solved.get))
 
 
+def data(folder: Path, variant: str) -> None:
+    """ops/fill_gaps.sh has run its own checks before; these compare the size and the balance with the plan."""
+    least = int(os.environ.get("MIN_EXAMPLES", 5000))        # expected: about 6,400 to 7,000 of at most 7,960
+    parts = {k: rows(folder / f"{variant}_{k}.jsonl") for k in ("train", "val")}
+    n = sum(map(len, parts.values()))
+    if n < least:
+        print(f"only {n} examples, at least {least} expected")
+    for k, rs in parts.items():
+        bad = [p for p, c in Counter(r["_meta"]["pair_id"] or r["_meta"]["task_id"] for r in rs).items() if c != 2]
+        if bad:
+            print(f"{k}: {len(bad)} pairs are not complete, e.g. {bad[:3]}")
+    found = {r["_meta"]["template"] for rs in parts.values() for r in rs}
+    if len(found) < 57:
+        print(f"only {len(found)} of the 57 kinds of tickets occur")
+
+
+def alarms(run: Path, dev_file: str, hours_file: Path) -> None:
+    state = json.loads(max((run / "trainer").glob("checkpoint-*/trainer_state.json"), key=lambda p: p.stat().st_mtime).read_text(encoding="utf-8"))
+    val = [x["eval_loss"] for x in state["log_history"] if "eval_loss" in x]
+    if len(val) < 2 or not val[-1] < val[0]:
+        print(f"the short training did not lower the validation loss: {val}")
+    if val and val[0] > float(os.environ.get("MAX_LOSS", 4)):       # a language model that fits its tokenizer is far below
+        print(f"the loss of the untrained model is {val[0]:.2f}, so model and data do not fit together")
+    rs = rows(dev_file)
+    if not any((r.get("score") or {}).get("score") == 1.0 for r in rs):      # untrained: 22% solved, so 0 of 48 is no chance
+        print(f"the briefly trained model solved none of {len(rs)} dev tasks")
+    hours = float(hours_file.read_text())
+    if hours > float(os.environ.get("MAX_HOURS", 24)):
+        print(f"the real training would take {hours:.0f} hours")
+
+
 def estimate(a: argparse.Namespace) -> None:
     from transformers import AutoTokenizer
     from training_pipeline.check_sft_data import check
@@ -107,6 +142,7 @@ def estimate(a: argparse.Namespace) -> None:
     print(f"  this data: {c['traces']} examples, {c['tokens'] / 1e6:.1f} million tokens, median {c['length_median']}, longest {c['length_max']}")
     print(f"  speed {per_s:.0f} tokens/s -> {train / a.epochs:.1f} h per epoch, {train:.1f} h for {a.epochs} epochs")
     print(f"  dev runs of all epochs about {dev_h:.1f} h (upper estimate, a short run fills the server less) -> about {train + dev_h:.1f} h per seed")
+    a.hours.write_text(str(train + dev_h))
 
 
 if __name__ == "__main__":
@@ -114,13 +150,17 @@ if __name__ == "__main__":
         step(Path(sys.argv[2]))
     elif sys.argv[1] in ("layers", "faster", "batch"):
         {"layers": layers, "faster": faster, "batch": batch}[sys.argv[1]](Path(sys.argv[2]), Path(sys.argv[3]))
+    elif sys.argv[1] == "data":
+        data(Path(sys.argv[2]), sys.argv[3])
+    elif sys.argv[1] == "alarms":
+        alarms(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
     elif sys.argv[1] == "best":
         best(sys.argv[2:])
     elif sys.argv[1] == "dev":
         dev(Path(sys.argv[2]), sys.argv[3:])
     else:
         ap = argparse.ArgumentParser()
-        for f, t in (("--run", Path), ("--data", Path), ("--pool", Path), ("--variant", str), ("--model", str), ("--epochs", int),
+        for f, t in (("--run", Path), ("--data", Path), ("--pool", Path), ("--hours", Path), ("--variant", str), ("--model", str), ("--epochs", int),
                      ("--dev-seconds", float), ("--dev-runs", int)):
             ap.add_argument(f, type=t, required=True)
         estimate(ap.parse_args(sys.argv[2:]))

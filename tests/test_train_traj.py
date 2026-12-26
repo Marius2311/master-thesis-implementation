@@ -172,3 +172,15 @@ def test_the_merged_adapter_answers_like_the_trained_model(work):
     msgs = row(1)["messages"]
     msgs = [{k: v for k, v in m.items() if k != "mask"} for m in msgs]
     assert a.apply_chat_template(msgs, tools=TOOLS, tokenize=False) == b.apply_chat_template(msgs, tools=TOOLS, tokenize=False)
+
+
+def test_a_broken_training_stops(tmp_path):
+    from types import SimpleNamespace
+    from training_pipeline.train_traj import Progress
+    state = SimpleNamespace(global_step=100, max_steps=1200, epoch=.1, log_history=[{"eval_loss": 1.0}])
+    p = Progress(tmp_path, 1, None)
+    p.on_log(None, state, None, logs={"loss": .9, "grad_norm": 1.0})
+    p.on_log(None, state, None, logs={"eval_loss": 1.1})
+    for bad in ({"loss": float("nan")}, {"grad_norm": float("inf")}, {"eval_loss": 1.3}):
+        with pytest.raises(SystemExit):
+            p.on_log(None, state, None, logs=bad)

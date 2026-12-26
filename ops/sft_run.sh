@@ -2,17 +2,19 @@
 # =============================================================================
 # ops/sft_run.sh — SFT of the primary student on the H100: environment, short GPU test, real training, evaluation on dev
 #
-#   bash ops/sft_run.sh prep     NOW, also while the GPU is busy: installs the SFT environment and tests it on the CPU with the
+#   bash ops/sft_run.sh all      EVERYTHING in this order: prep, test, wait until ops/fill_gaps.sh has finished the training data, train.
+#                                It stops with a reason if something is alarming; to go on anyway: touch $OUT/go_on, same command
+#   bash ops/sft_run.sh prep     only the installation, also while the GPU is busy: installs the SFT environment and tests it on the CPU with the
 #                                real tokenizer; checks the data of the trial. Uses no GPU and changes nothing of other runs
 #   bash ops/sft_run.sh test     the GPU test: memory of the longest possible example, the fastest setting with the same result, one short epoch with a forced stop and restart,
 #                                merge, vLLM, the prompt compared token by token, some dev tasks; estimate for the real run
 #   SEED=42 bash ops/sft_run.sh train
 #                                the real training, then every epoch on the dev tasks. Refused until the test has passed with
 #                                this commit
-# Start test and train in tmux. Both wait for the GPU: for the end of ops/night_run.sh, for the lock $B/gpu.lock, and until no other
+# Start all, test and train in tmux. They wait for the GPU: for the end of ops/night_run.sh, for the lock $B/gpu.lock, and until no other
 # program uses the card. The same command continues after a stop.
 #   cat /data/msc/sft/status.txt           what it does right now
-#   cat /data/msc/sft/summary_test.txt     send this back (train: summary_<variant>_s<seed>.txt)
+#   cat /data/msc/sft/summary_all.txt      send this back (single parts: summary_test.txt, summary_<variant>_s<seed>.txt)
 # Env: SFT_DATA (folder with <variant>_train.jsonl; train: $B/fill/final/sft, test: $B/night/sft_full/sft), VARIANT (full | outcome_only),
 #   SEED (42), EPOCHS (3), POOL (dev tasks; train: $B/fill/pool_0, test: $B/night/pool_full), OUT ($B/sft), PORT
 # The checkpoint is chosen on dev, never on test.
@@ -20,7 +22,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 MODE=${1:-}
-case "$MODE" in prep|test|train) ;; *) sed -n '3,22p' "$0"; exit 2 ;; esac
+case "$MODE" in all|prep|test|train) ;; *) sed -n '3,25p' "$0"; exit 2 ;; esac
 export B=${B:-/data/msc}
 OUT=${OUT:-$B/sft} NIGHT=${NIGHT:-$B/night} FILL=${FILL:-$B/fill}
 VARIANT=${VARIANT:-full} SEED=${SEED:-42} EPOCHS=${EPOCHS:-3} POLL=${POLL:-30} CONCURRENCY=${CONCURRENCY:-48}
@@ -40,7 +42,36 @@ note() { echo "$*" | tee -a "$SUM"; }
 stop_here() { say "STOPPED: $*"; note "STOPPED: $* (details: $LOG)"; exit 1; }
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "this clone holds uncommitted changes, so its version could not be named"; exit 1; }
 COMMIT=$(git rev-parse HEAD)
+alarm() {     # something ran but looks wrong: only Marius decides whether to go on
+  if [ -e "$OUT/go_on" ]; then rm -f "$OUT/go_on"; note "ignored because of $OUT/go_on: $*"; return 0; fi
+  stop_here "ALARM: $*. To go on anyway: touch $OUT/go_on and start the same command again"
+}
 { echo "SFT $NAME, commit $COMMIT"; echo "started or continued $(date '+%d %b %H:%M')"; } >"$SUM"
+# --- all: the other modes one after the other ---------------------------------------------------------
+if [ "$MODE" = all ]; then
+  RUN_NAME=${VARIANT}_s$SEED
+  collect() { local m; for m in prep test "$RUN_NAME"; do [ ! -f "$OUT/summary_$m.txt" ] || { echo; cat "$OUT/summary_$m.txt"; }; done >"$OUT/parts.txt"; }
+  part() {    # part MODE: waits if the same part is still active from an earlier command
+    until flock -n "$OUT/.lock_$1" true; do status "waiting: another $1 is still active"; sleep "$POLL"; done
+    say "part: $1"; bash ops/sft_run.sh "$1" 9>&- || { collect; cat "$OUT/parts.txt" >>"$SUM"; stop_here "$1 did not finish: $(grep -h "^STOPPED" "$OUT/parts.txt" | tail -1)"; }
+  }
+  if [ "$(cat "$OUT/test_passed" 2>/dev/null)" != "$COMMIT" ]; then rm -f "$OUT/summary_test.txt"; part prep; part test; fi
+  if [ -s "$OUT/test_alarm" ]; then alarm "GPU test: $(cat "$OUT/test_alarm")"; rm -f "$OUT/test_alarm"; fi
+  if [ ! -d "$OUT/$RUN_NAME/data" ]; then
+    # final/summary.txt is written last, after all checks of the data; older than the data = from an earlier start
+    F=$FILL/final
+    until [ "$F/summary.txt" -nt "$F/sft/manifest.json" ] && [ -s "$F/sft/manifest.json" ] && flock -n "$FILL/.lock" true; do
+      if ! flock -n "$FILL/.lock" true 2>/dev/null; then status "GPU test passed; waiting for the training data: $(cat "$FILL/status.txt" 2>/dev/null)"
+      else status "GPU test passed; WAITING, but ops/fill_gaps.sh is not active and its data are not complete: $(tail -1 "$FILL/status.txt" 2>/dev/null). Start it again, this script then goes on by itself"; fi
+      sleep "$POLL"
+    done
+    say "checking the training data"
+    why=$("$PY" ops/lib/sft_stats.py data "$F/sft" "$VARIANT" 2>>"$LOG") || stop_here "the check of the training data failed: $(tail -1 "$LOG")"
+    [ -z "$why" ] || alarm "training data: $why"
+  fi
+  part train; collect; cat "$OUT/parts.txt" >>"$SUM"
+  say "EVERYTHING DONE, send back $SUM"; exit 0
+fi
 snapshot() {
   local c d
   for c in "${HF_HOME:-}" /data/slm/cache/hf "$B/cache/hf"; do
@@ -58,6 +89,7 @@ if [ "$MODE" = prep ]; then
   export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=2
   if [ ! -f "$VENV/ok" ] || ! cmp -s requirements/sft.lock.txt "$VENV/ok"; then
     say "installing the SFT environment (about 6 GB)"
+    rm -rf "$VENV"      # an interrupted installation can leave broken packages
     { python3.12 -m venv "$VENV" && nice "$VENV/bin/pip" install -q --no-deps -r requirements/sft.lock.txt; } >>"$LOG" 2>&1 || { tail -5 "$LOG"; stop_here "the installation failed"; }
     cp requirements/sft.lock.txt "$VENV/ok"
   fi
@@ -80,6 +112,7 @@ fi
 if [ "$MODE" = train ]; then
   DATA=${SFT_DATA:-$FILL/final/sft} POOL=${POOL:-$FILL/pool_0}
   [ "$(cat "$OUT/test_passed" 2>/dev/null)" = "$COMMIT" ] || stop_here "the GPU test has not passed with commit $COMMIT: bash ops/sft_run.sh test"
+  if [ -s "$OUT/test_alarm" ]; then alarm "GPU test: $(cat "$OUT/test_alarm")"; rm -f "$OUT/test_alarm"; fi
 else
   DATA=${SFT_DATA:-$NIGHT/sft_full/sft} POOL=${POOL:-$NIGHT/pool_full} VARIANT=full SEED=42
 fi
@@ -142,7 +175,7 @@ stats() { "$PY" ops/lib/sft_stats.py "$@" 2>>"$LOG" | tee -a "$SUM" || { tail -5
 
 # --- test ------------------------------------------------------------------------------------------
 if [ "$MODE" = test ]; then
-  T=$OUT/test; rm -rf "$T" "$OUT/test_passed"; mkdir -p "$T"
+  T=$OUT/test; rm -rf "$T" "$OUT/test_passed" "$OUT/test_alarm"; mkdir -p "$T"
   say "1/6 memory with examples of 32,768 tokens, the longest possible length"
   long=(--stress-len "${STRESS_LEN:-32768}" --max-steps 2)
   train "$T/memory0" "${long[@]}" || { tail -5 "$LOG"; stop_here "1/6 the longest possible example does not fit or the training fails"; }
@@ -182,9 +215,11 @@ if [ "$MODE" = test ]; then
   t1=$(date +%s); stop_vllm
   note "6/6 passed"
   stats dev "$POOL" "$T/dev.jsonl"
-  stats estimate --run "$T/speed_$KEEP" --data "$DATA" --variant "$VARIANT" --model "$STUDENT" --epochs "$EPOCHS" --dev-seconds "$((t1 - t0))" --dev-runs 48 --pool "$POOL"
+  stats estimate --run "$T/speed_$KEEP" --data "$DATA" --variant "$VARIANT" --model "$STUDENT" --epochs "$EPOCHS" --dev-seconds "$((t1 - t0))" --dev-runs 48 --pool "$POOL" --hours "$T/hours"
+  "$PY" ops/lib/sft_stats.py alarms "$T/short" "$T/dev.jsonl" "$T/hours" >"$OUT/test_alarm" 2>>"$LOG" || { tail -5 "$LOG"; stop_here "the numbers of the test are not usable"; }
   rm -rf "$T/merged"
-  echo "$KEEP" >"$OUT/keep_layers"; echo "$COMMIT" >"$OUT/test_passed"
+  echo "$KEEP" >"$OUT/keep_layers"; echo "$COMMIT" >"$OUT/test_passed"      # before an alarm: going on does not repeat the test
+  [ ! -s "$OUT/test_alarm" ] || alarm "GPU test: $(cat "$OUT/test_alarm")"; rm -f "$OUT/test_alarm"
   note "TEST PASSED $(date '+%d %b %H:%M')"; say "TEST PASSED, send back $SUM"; exit 0
 fi
 
@@ -213,7 +248,7 @@ for ep in $(seq "$EPOCHS"); do
   say "epoch $ep on all dev tasks"
   merge "$R/run/ep$ep" "$R/merged_ep$ep" || { tail -5 "$LOG"; stop_here "merging epoch $ep failed"; }
   serve "$R/merged_ep$ep" || stop_here "vLLM cannot serve epoch $ep"
-  dev_run "$R/merged_ep$ep" "$NAME-ep$ep" "$R/dev_ep$ep.jsonl" || { tail -5 "$LOG"; stop_here "the dev run of epoch $ep failed; the same command repeats it"; }
+  dev_run "$R/merged_ep$ep" "$NAME-ep$ep" "$R/dev_ep$ep.jsonl" || dev_run "$R/merged_ep$ep" "$NAME-ep$ep" "$R/dev_ep$ep.jsonl" || { tail -5 "$LOG"; stop_here "the dev run of epoch $ep failed; the same command repeats it"; }
   stop_vllm; touch "$R/dev_ep$ep.jsonl.done"
   rm -rf "$R/merged_ep$ep"        # 8 GB; serving/merge_adapter.py makes it again from the adapter
 done
