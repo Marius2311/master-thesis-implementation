@@ -2,7 +2,7 @@
 # =============================================================================
 # ops/fill_gaps.sh — second try for the training pairs that the main generation lost (docs/training-data.md §9)
 #
-#   1. waits until ops/night_run.sh has ended and the GPU is free; never changes anything in its folder
+#   1. builds the corrected pool and checks all paths at once, then waits until ops/night_run.sh has ended and the GPU is free; never changes anything in its folder
 #   2. grades the stored attempts again with the corrected checks (CPU) and shows which pairs are missing, per template,
 #      kind of deviation and combination
 #   3. RETRY: the teacher tries every side without a demonstration again, with the same rules but more samples per turn. The good side
@@ -63,7 +63,25 @@ COMMIT=$(git rev-parse HEAD)
 echo "$COMMIT" >"$OUT/commit"
 { echo "Filling the gaps, commit $COMMIT"; echo "started or continued $(date '+%d %b %H:%M')"; } >"$OUT/summary.txt"
 
-# --- 1. the main run must be over -----------------------------------------------------------------
+# --- 1. everything that can fail without the GPU, before the wait: whoever starts this is still there to see it -----
+POOL=$OUT/pool_0
+if [ ! -d "$POOL" ]; then
+  say "building the corrected ticket pool (CPU, a few minutes)"
+  rm -rf "$POOL.part"; mkdir -p "$POOL.part"
+  py sdg_pipeline/db_bahn/seed_worldstate.py --gtfs-dir data/raw/db_sandbox/gtfs_de_fv --out "$POOL.part/db.json" --seed 42 >"$OUT/pool.log" 2>&1 \
+    && DB_BAHN_DATA="$POOL.part" py sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile "${POOL_PROFILE:-full}" --out-dir "$POOL.part" >>"$OUT/pool.log" 2>&1 \
+    || { tail -5 "$OUT/pool.log"; stop_here "the pool could not be built (see $OUT/pool.log)"; }
+  [ "${POOL_PROFILE:-full}" != full ] || py evaluation/generation_checks.py pool --data "$POOL.part" --out "$OUT/checks_pool.json" >"$OUT/checks_pool.txt" 2>&1 \
+    && ! grep -q "^WARN pool_hash" "$OUT/checks_pool.txt" || stop_here "the new pool is not the tested one (see $OUT/checks_pool.txt)"
+  mv "$POOL.part" "$POOL"
+fi
+if [ "${PREVIEW:-0}" != 1 ]; then
+  CHECK_ONLY=1 SETUP="$SETUP" WORK="$OUT/retry" TRIAL=0 bash ops/smoke/wp5_h100.sh >"$OUT/paths.txt" 2>&1 || stop_here "$(tail -1 "$OUT/paths.txt")"
+  "$(dirname "${VLLM_BIN:-$B/wp0_smoke/venv-vllm/bin/vllm}")/python" -c "import torch, transformers" 2>/dev/null || python3 -c "import torch, transformers" 2>/dev/null || stop_here "torch or transformers is missing for the token check"
+  mkdir -p "$HF_HOME" && [ -w "$HF_HOME" ] || stop_here "the model cache $HF_HOME is not writable"
+fi
+
+# --- 2. the main run must be over -----------------------------------------------------------------
 if [ "${PREVIEW:-0}" != 1 ]; then
   until [ -f "$MAIN/traces_sft.jsonl.done" ] && flock -n "$NIGHT/.lock" true; do
     if [ "${STOP_DEV_RUNS:-0}" = 1 ] && [ -f "$MAIN/traces_sft.jsonl.done" ] && grep -q "measuring the 27B" "$NIGHT/status.txt" 2>/dev/null; then
@@ -78,18 +96,7 @@ if [ "${PREVIEW:-0}" != 1 ]; then
 fi
 [ -s "$MAIN/traces_sft.jsonl" ] && [ -f "$OLD/split_tasks.json" ] || stop_here "no traces in $MAIN or no pool in $OLD"
 
-# --- 2. new pool, stored attempts graded again, gaps ----------------------------------------------
-POOL=$OUT/pool_0
-if [ ! -d "$POOL" ]; then
-  say "building the corrected ticket pool (CPU, a few minutes)"
-  rm -rf "$POOL.part"; mkdir -p "$POOL.part"
-  py sdg_pipeline/db_bahn/seed_worldstate.py --gtfs-dir data/raw/db_sandbox/gtfs_de_fv --out "$POOL.part/db.json" --seed 42 >"$OUT/pool.log" 2>&1 \
-    && DB_BAHN_DATA="$POOL.part" py sdg_pipeline/db_bahn/gen_tasks.py --seed 42 --profile "${POOL_PROFILE:-full}" --out-dir "$POOL.part" >>"$OUT/pool.log" 2>&1 \
-    || { tail -5 "$OUT/pool.log"; stop_here "the pool could not be built (see $OUT/pool.log)"; }
-  [ "${POOL_PROFILE:-full}" != full ] || py evaluation/generation_checks.py pool --data "$POOL.part" --out "$OUT/checks_pool.json" >"$OUT/checks_pool.txt" 2>&1 \
-    && ! grep -q "^WARN pool_hash" "$OUT/checks_pool.txt" || stop_here "the new pool is not the tested one (see $OUT/checks_pool.txt)"
-  mv "$POOL.part" "$POOL"
-fi
+# --- stored attempts graded again, gaps
 regrade() {      # regrade OUTPUT
   local need free
   need=$(( $(stat -c %s "$MAIN/traces_sft.jsonl") * 4 / 1024 )); free=$(df --output=avail "$OUT" | tail -1)
