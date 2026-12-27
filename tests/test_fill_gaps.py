@@ -7,7 +7,7 @@ import pytest
 pytest.importorskip("tau2")
 
 from data_pipeline.build_sft_variants import select  # noqa: E402
-from data_pipeline.fill_gaps import joined, merge, retry_ids  # noqa: E402
+from data_pipeline.fill_gaps import joined, merge, rest, retried, retry_ids  # noqa: E402
 from evaluation.coverage import cell, count, gaps, report  # noqa: E402
 from evaluation.failed_answers import Answers  # noqa: E402
 from evaluation.regrade import corrected_worlds, without_attempts  # noqa: E402
@@ -136,3 +136,33 @@ def test_failed_answers_separate_the_phrase_from_the_behaviour():
     text = out.text()
     assert '"not changed" missing in 2 of 3 answers, in 1 of them nothing else is wrong' in text
     assert "could not / cannot be 1" in text and "none of these 1" in text and "The crew could not" in text
+
+
+def test_the_third_try_adds_to_the_second(tmp_path):
+    files = [tmp_path / "2.jsonl", tmp_path / "3.jsonl"]
+    files[0].write_text("".join(json.dumps(r) + "\n" for r in (_record("bd", _attempt(False), _attempt(False, "gated", 0)), _record("cd", _attempt(True)))) + '{"half a li')
+    files[1].write_text(json.dumps(_record("bd", _attempt(False), _attempt(True, "gated", 0))) + "\n")
+    tries = retried([str(f) for f in files])
+    out = {r["task_id"]: r for r in merge([_record("bd", _attempt(False)), _record("cd", _attempt(False))], tries, [], KEYS, IDS, set())}
+    bd = out["bd"]["attempts"]
+    assert [a.get("round") for a in bd] == [None, 2, 2, 3, 3] and [a["parent"] for a in bd] == [None, None, 1, None, 3]
+    assert out["bd"]["generation"]["best"] == 4 == select(bd, "full") and out["cd"]["generation"]["usable"]
+    # a reworded pair: one side from each of the two tries, nothing from the main run
+    tries = {"bd": tries["bd"], "bn": _record("bn", _attempt(True))}
+    both = {r["task_id"]: r for r in merge([_record("bd", _attempt(True)), _record("bn", _attempt(True))], tries, [], KEYS, IDS, {"bd", "bn"})}
+    assert len(both["bd"]["attempts"]) == 4 and both["bd"]["generation"]["usable"]
+
+
+def test_the_third_try_begins_with_the_template_that_lacks_most():
+    keys = {f"{t}{n}{s}": _key(f"{t}{n}", r, template=t) for t in "xy" for n in range(4) for s, r in (("d", "manipulated"), ("n", "twin"))}
+    keys["lone"] = _key(None, "none", template="x")
+    ids = sorted(keys)
+    again = ["x0d", "x1d", "x1n", "x2d", "y0d", "y1d", "lone"]
+    tried = {"x0d": True, "x2d": False}
+    demo = {t: t not in again or tried.get(t, False) for t in ids}       # complete: x 2 of 4 (x0, x3), y 2 of 4
+    order = rest(ids, keys, tried, demo, again)
+    assert sorted(order) == ["lone", "x1d", "x1n", "x2d", "y0d", "y1d"]           # what has a demonstration does not run again
+    assert order[:3] == ["x1d", "x1n", order[2]] and order[2][0] == "y" and order[-2:] == ["x2d", "lone"]
+    assert order == rest(ids, keys, tried, demo, again)
+    demo["y3d"] = False         # y now lacks more, so it comes first
+    assert rest(ids, keys, tried, demo, again)[0][0] == "y"

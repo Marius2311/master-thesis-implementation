@@ -8,13 +8,16 @@ ops/fill_gaps.sh; no quality rule changes, only the number of attempts:
           Exception: if the wording of the ticket was corrected after the main run, both sides run again, because the two sides
           of a pair must show the same ticket. If only the world or the answer key of one side was corrected, that side has no
           attempts any more (regrade.py --new) and runs again like every other lost side.
+  rest    of these tickets, the ones without a demonstration after the second try, in the order of the third one: always a pair
+          of the template with the smallest share of complete pairs, so that an early end costs the least; tickets the second
+          try has already failed on come last.
   merge   puts everything into one file with one record per ticket, as rollout.py --generation writes it. The attempts of the
-          second try follow those of the first ("round": 2), so the selection of build_sft_variants.py works as before.
+          later tries follow those of the first ("round": 2, 3), so the selection of build_sft_variants.py works as before.
           A reworded pair is taken from the second try as a whole, or it stays as it was. Records of replacement
           tickets (gen_spare.py) are added at the end.
 
     PYTHONPATH=. python data_pipeline/fill_gaps.py retry --main MAIN.jsonl --old OLD_POOL --new NEW_POOL --out ids.txt
-    PYTHONPATH=. python data_pipeline/fill_gaps.py merge --main MAIN.jsonl --old OLD_POOL --new NEW_POOL --retry RETRY.jsonl \
+    PYTHONPATH=. python data_pipeline/fill_gaps.py merge --main MAIN.jsonl --old OLD_POOL --new NEW_POOL --retry RETRY.jsonl [THIRD.jsonl] \
         [--spare SPARE1.jsonl ...] --out ALL.jsonl
 MAIN.jsonl must have been graded with the current checks (evaluation/regrade.py --new NEW_POOL).
 """
@@ -29,6 +32,7 @@ from pathlib import Path
 from data_pipeline.build_sft_variants import select
 from evaluation.coverage import from_pool, pairs_of, read
 from evaluation.regrade import corrected_worlds
+from sdg_pipeline.db_bahn.seed_worldstate import rng
 
 
 def _tickets(data: str) -> dict[str, str]:
@@ -51,6 +55,39 @@ def retry_ids(demo: dict[str, bool], ids: list[str], keys: dict, changed: set[st
     return sorted(out)
 
 
+def retried(paths: list[str]) -> dict[str, dict]:
+    """The records of the tries after the main run, one per ticket; their attempts know their round."""
+    out: dict[str, dict] = {}
+    for number, path in enumerate(paths, 2):
+        for r in read(path):
+            r["attempts"] = [{**a, "round": number} for a in r.get("attempts") or []]
+            out[r["task_id"]] = joined(out[r["task_id"]], r) if r["task_id"] in out else r
+    return out
+
+
+def rest(ids: list[str], keys: dict, tried: dict[str, bool], demo: dict[str, bool], again: list[str]) -> list[str]:
+    """Module docstring. `tried`: the tickets of the second try that are finished, and whether they got a demonstration;
+    `demo`: has a demonstration in the merged data; `again`: the tickets of the second try."""
+    open_ = {t for t in again if not tried.get(t)}
+    pairs = pairs_of(ids, keys)
+    planned = Counter(keys[a]["template"] for a, _ in pairs.values())
+    complete = Counter(keys[a]["template"] for a, b in pairs.values() if demo.get(a) and demo.get(b))
+    todo: dict[str, list] = {}
+    for p in sorted(pairs, key=lambda p: (any(t in tried and t in open_ for t in pairs[p]), rng(0, "third_try", p).random(), p)):
+        if sides := [t for t in pairs[p] if t in open_]:
+            todo.setdefault(keys[sides[0]]["template"], []).append(sides)
+    out: list[str] = []
+    late = []
+    while todo:
+        t = min(todo, key=lambda t: (complete[t] / planned[t], t))
+        sides = todo[t].pop(0)
+        if not todo[t]:
+            del todo[t]
+        (late if any(x in tried for x in sides) else out).extend(sides)
+        complete[t] += 1
+    return out + late + sorted(open_ - set(out) - set(late))
+
+
 def joined(first: dict, second: dict) -> dict:
     """One record with the attempts of both tries."""
     a, b = first.get("attempts") or [], second.get("attempts") or []
@@ -58,7 +95,7 @@ def joined(first: dict, second: dict) -> dict:
         return first
     if not a:
         return second
-    late = [{**x, "round": 2, "parent": None if x["parent"] is None else x["parent"] + len(a)} for x in b]
+    late = [{"round": 2, **x, "parent": None if x["parent"] is None else x["parent"] + len(a)} for x in b]
     base = first if select(a, "full") is not None else second
     best = select(a + late, "full")
     gen = {**base["generation"], "usable": best is not None}
@@ -95,15 +132,16 @@ def merge(main, retry: dict[str, dict], spare, keys: dict, ids: list[str], chang
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("retry", "merge"))
+    ap.add_argument("what", choices=("retry", "rest", "merge"))
     ap.add_argument("--main", required=True)
     ap.add_argument("--old", required=True, help="pool of the main run")
     ap.add_argument("--new", required=True, help="pool with the corrected wording")
-    ap.add_argument("--retry", help="records of the second try")
+    ap.add_argument("--retry", nargs="*", default=[], help="records of the second try, and of the third")
+    ap.add_argument("--ids", help="rest: the tickets of the second try")
     ap.add_argument("--spare", nargs="*", default=[], help="records of the replacement tickets")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    if Path(args.out).resolve() in {Path(p).resolve() for p in (args.main, args.retry or "", *args.spare)}:
+    if Path(args.out).resolve() in {Path(p).resolve() for p in (args.main, *args.retry, *args.spare)}:
         raise SystemExit("--out must not be one of the inputs")
     (keys, splits), (old_keys, old_splits) = from_pool(args.new), from_pool(args.old)
     ids = splits["sft_train"]
@@ -125,7 +163,15 @@ def main():
         print(f"{len(again)} tickets to try again, {len(changed & set(again))} of them with corrected wording; their first try took "
               f"{sum(minutes.get(t, 0) for t in again) / 60:.0f} hours of slot time, about {sum(minutes.get(t, 0) for t in again) / 60 / 48:.1f} h with 48 at a time")
         return
-    retry = {r["task_id"]: r for r in read(args.retry)} if args.retry else {}
+    retry = retried(args.retry)
+    if args.what == "rest":
+        again = Path(args.ids).read_text(encoding="utf-8").split()
+        good = lambda r: select(r.get("attempts") or [], "full") is not None      # noqa: E731
+        todo = rest(ids, keys, {t: good(r) for t, r in retry.items()},
+                    {r["task_id"]: good(r) for r in merge(read(args.main), retry, [], keys, ids, changed)}, again)
+        Path(args.out).write_text("".join(t + "\n" for t in todo), encoding="utf-8")
+        print(f"{len(todo)} of {len(again)} tickets still without a demonstration, {sum(t in retry for t in todo)} of them already tried twice")
+        return
     n = Counter()
     with open(args.out, "w", encoding="utf-8") as f:
         for r in merge(read(args.main), retry, (r for p in args.spare for r in read(p)), keys, ids, changed):

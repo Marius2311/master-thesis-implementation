@@ -29,7 +29,8 @@ answer that did not solve the task is a mistake as well (`early_answer`): a demo
 
 The teacher never gets a hint about the task: it is only sampled again from an unchanged history. With --format-help-from N (second
 try only, ops/fill_gaps.sh) a turn whose first N samples broke the format is sampled with FORMAT_HELP behind the system prompt: one
-fixed text with more examples of the same format rules, for every task the same and without anything about the domain. It is not
+fixed text with more examples of the same format rules, for every task the same and without anything about the domain. With
+--plan-help every sample of the first message, the one with the plan, sees it. It is not
 stored in the history; `helped` lists the turns that were accepted this way. Usable = solved, format-valid and
 every check right (evaluation/label_check.py). A demonstration is usable and holds no mistake
 of the teacher. A plan that a correct result forces the teacher to revise is no mistake (label_check.MISTAKES).
@@ -73,7 +74,9 @@ Reading two records again at the end is two steps, also if you issue the calls t
 One of two changes, depending on a result, is one "if" step with one call per case and the word "otherwise":
    6. if step 2 shows an open order: update_order(id from step 2, "done"), otherwise: create_order("X") | expect: the order
    7. if the store is full: list_stores("Y"), otherwise if it is closed: open_store("S2"), otherwise: nothing | expect: a store
-One of two changes for each of several items is one step per kind of change:
+More than two cases stay one step, each case after the first with "otherwise if". Never start a second "if" behind a semicolon.
+A step without "otherwise" is not finished, also if one case is "nothing".
+One of two changes for each of several items is one step per kind of change. Never put an "if" inside "for each":
    7. for each item from step 5 with an open order: update_order(id, "done") | expect: the order with status done
    8. for each item from step 5 without an order: create_order(item) | expect: a new order
 Every step ends with "| expect: ...", think steps and "if" steps too.
@@ -88,14 +91,20 @@ _NOT_FORMAT = {"deviation_not_reported", "deviation_not_reached", "false_alarm",
 class TurnGate:
     """Decides whether a sampled turn may enter the history, and keeps what it rejects."""
 
-    def __init__(self, key: dict, resamples: int, help_from: int = 0):
-        self.key, self.resamples, self.help_from = key, resamples, help_from      # help_from 0: never
+    def __init__(self, key: dict, resamples: int, help_from: int = 0, plan_help: bool = False, plan_resamples: int | None = None):
+        self.key, self.resamples, self.help_from, self.plan_help = key, resamples, help_from, plan_help      # help_from 0: never
+        self.plan_resamples = resamples if plan_resamples is None else plan_resamples
         self.log: list[dict] = []
         self.helped: set[int] = set()       # turns accepted after a look at FORMAT_HELP
 
+    def limit(self, messages: list[dict]) -> int:
+        """How often the next turn may be sampled again."""
+        return self.resamples if _turn_starts(messages) else self.plan_resamples
+
     def view(self, messages: list[dict], attempt: int) -> list[dict]:
         """What the teacher sees for sample number `attempt` (from 0) of the next turn; the history itself never changes."""
-        if not self.help_from or attempt < self.help_from or set(self.log[-1]["reasons"]) <= _NOT_FORMAT:
+        late = self.help_from and attempt >= self.help_from and not set(self.log[-1]["reasons"]) <= _NOT_FORMAT
+        if not late and not (self.plan_help and not _turn_starts(messages)):
             return messages
         self.helped.add(len(_turn_starts(messages)))
         return [{**messages[0], "content": messages[0]["content"] + "\n\n" + FORMAT_HELP}, *messages[1:]]
@@ -201,7 +210,8 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
     attempts: list[dict] = []       # as stored
 
     def run(kind: str, prefix: list[dict] | None = None, parent: int | None = None) -> int:
-        gate = None if kind == "free" else TurnGate(key, args.turn_resamples, getattr(args, "format_help_from", 0))
+        gate = None if kind == "free" else TurnGate(
+            key, args.turn_resamples, getattr(args, "format_help_from", 0), getattr(args, "plan_help", False), getattr(args, "plan_resamples", None))
         left = args.max_turns - len(_turn_starts(prefix or []))
         res = ro.run_rollout(task, key, make_call(), left, args.rollout_timeout_s, resume_messages=prefix,
                              native=native, gate=gate, harness=harness)
@@ -222,7 +232,7 @@ def solve_generation(task: dict, key: dict, make_call, args, teacher_cfg) -> dic
             "solved": solved, "accepted": ro.accepted(res), "score": res["score"], "why_not": why,
             "self_caused": caused,
             "n_unparsed_calls": res["n_unparsed_calls"],
-            **({"helped": sorted(gate.helped)} if gate and gate.help_from else {}),
+            **({"helped": sorted(gate.helped)} if gate and (gate.help_from or gate.plan_help) else {}),
             "rejected": gate.log if gate else [], "messages": res["messages"][1:]})
         return len(results) - 1
 

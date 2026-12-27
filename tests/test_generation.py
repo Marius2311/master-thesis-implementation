@@ -460,3 +460,14 @@ def test_the_format_help_is_no_answer_to_a_wrong_check(tasks, keys, pair):
                     if turn == at and n <= 2 else text, format_help_from=1)
     assert res["generation"]["usable"] and res["generation"]["turns_rejected"].get("deviation_not_reported") == 2
     assert not any("More examples" in p for p in t.prompts)
+
+
+def test_every_plan_sees_the_format_help_and_later_turns_get_fewer_samples(tasks, keys, pair):
+    broken = lambda turn, n, text: text.replace("| expect:", "|") if turn == 0 and n <= 4 else text    # noqa: E731
+    t, res = _solve(tasks, keys, pair[1], broken, plan_help=True, plan_resamples=5)
+    shown = [json.dumps(FORMAT_HELP)[1:-1] in p for p in t.prompts]
+    assert res["generation"]["usable"] and shown[:5] == [True] * 5 and not any(shown[5:])
+    assert "More examples" not in json.dumps(res["messages"]) + json.dumps(res["attempts"])
+    assert res["attempts"][0]["helped"] == [0] and len(res["attempts"]) == 1
+    t, res = _solve(tasks, keys, pair[1], lambda turn, n, text: "" if turn == 1 else text, plan_resamples=5, gen_segments=1)
+    assert t.seen[1] == 1 + ARGS.turn_resamples and t.seen[0] == 1

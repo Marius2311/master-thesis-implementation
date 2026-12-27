@@ -7,6 +7,8 @@
 #      kind of deviation and combination
 #   3. RETRY: the teacher tries every side without a demonstration again, with the same rules but more samples per turn. The good side
 #      of a pair is kept. Pairs whose ticket got a corrected wording run again on both sides
+#      THIRD TRY: the same for what is still missing, the template with the fewest complete pairs first. Every plan is written with the
+#      format examples in view, and a later turn is sampled 4 times instead of 12 (tries 5 to 12 worked in 2% of the cases)
 #   4. builds the training sets, grades each example again, writes the report and STOPS: Marius reads the gaps first
 #   5. only with SPARE_ROUNDS=3, a second start in the same folder: REPLACE, new tickets of the same template with the same kind of
 #      deviation for the pairs still missing, up to the plan and not beyond it. Its training sets get a folder of their own
@@ -16,8 +18,11 @@
 #   cat /data/msc/fill/status.txt           what it does right now
 #   cat /data/msc/fill/summary.txt          this is what to send back
 #   touch /data/msc/fill/enough             ends the running teacher part early and goes on with what it has so far
-#                                           (its tickets come in rounds over all templates). To continue that part later:
-#                                           rm /data/msc/fill/retry/ended_early, then the same command with FINAL=final_2 in front
+#                                           (after the second try comes the third). To continue the third try later:
+#                                           rm /data/msc/fill/third/ended_early, then the same command with FINAL=final_2 in front
+#   FINISH_BY="2026-12-28 09:00"            the same by itself at this local time
+#   TAKE_OVER=COMMIT                        goes on in a folder that COMMIT has started: its second try ends, all its finished tickets
+#                                           count, the rest goes to the third try. The ticket pool must be the same
 #   STOP_DEV_RUNS=1                         ends the measurements on dev of the night run once its training data are complete, instead of
 #                                           waiting for them. The start command of the night run continues them later
 # The same command continues after a stop or a crash. Stop: tmux kill-session -t fill
@@ -38,6 +43,11 @@ if [ "$SPARE_ROUNDS" = 0 ]; then F=$OUT/${FINAL:-final}; else F=$OUT/${FINAL:-fi
 # Most lost attempts end because no sample of one turn keeps the format. Try such a turn 12 times instead of 4, from the 5th time on with
 # more examples of the same format rules (generation.FORMAT_HELP; not part of the training data). What counts as right stays the same
 FILL_FLAGS=${FILL_FLAGS---turn-resamples 11 --format-help-from 4}
+# 127 tickets of the second try (27 Dec): with the examples 60% instead of 11% valid plans for t_goal_fault_and_driver, 100% instead of
+# 14% for t_goal_ready (few samples); in later turns 2% of 2,492 samples of the tries 5 to 12 passed, at 44% of all samples. Going back
+# a turn, as the search does next, is the better use of the GPU. --order task keeps the order of the list
+THIRD_FLAGS=${THIRD_FLAGS---order task --free-runs 1 --plan-help --plan-resamples 11}
+[ -z "${FINISH_BY:-}" ] || FINISH_AT=$(date -d "$FINISH_BY" +%s) || { echo "FINISH_BY is not a time: $FINISH_BY"; exit 1; }
 POLL=${POLL:-60}
 SETUP=$PWD/config/agent_setup.json
 # as in ops/night_start.sh: the model cache of this shell may not be readable, its other settings belong to other runs, and a GPU in
@@ -60,9 +70,20 @@ py() { nice "$TAU2PY" "$@" 8>&-; }
 [ -x "$TAU2PY" ] || stop_here "no python in $TAU2PY"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || stop_here "this clone holds uncommitted changes, so its version could not be named"
 COMMIT=$(git rev-parse HEAD)
+if [ -n "${TAKE_OVER:-}" ] && [ "$(cat "$OUT/commit" 2>/dev/null)" = "$TAKE_OVER" ] && [ "$TAKE_OVER" != "$COMMIT" ]; then
+  [ -s "$OUT/retry/traces_sft.jsonl" ] && [ -s "$OUT/retry_ids.txt" ] && [ -s "$OUT/main.jsonl" ] && [ -d "$OUT/pool_0" ] && [ ! -d "$OUT/third" ] || stop_here "$OUT is not in the middle of its second try, nothing to take over"
+  py - "$OUT/pool_0" <<'PY' || stop_here "the pool in $OUT is not the one of this commit"
+import json, os, sys
+from pathlib import Path
+from evaluation.generation_checks import FROZEN_POOL, pool_sha
+sys.exit(os.environ.get("POOL_PROFILE", "full") == "full" and pool_sha(Path(sys.argv[1])) != json.loads(FROZEN_POOL.read_text())["sha256"])
+PY
+  [ -f "$OUT/retry/traces_sft.jsonl.done" ] || touch "$OUT/retry/ended_early"
+  echo "$TAKE_OVER" >"$OUT/commit_before"; echo "$COMMIT" >"$OUT/commit"
+fi
 [ ! -f "$OUT/commit" ] || [ "$(cat "$OUT/commit")" = "$COMMIT" ] || stop_here "$OUT was started with commit $(cat "$OUT/commit"), now $COMMIT; use another folder (OUT=...)"
 echo "$COMMIT" >"$OUT/commit"
-{ echo "Filling the gaps, commit $COMMIT"; echo "started or continued $(date '+%d %b %H:%M')"; } >"$OUT/summary.txt"
+{ echo "Filling the gaps, commit $COMMIT$([ ! -f "$OUT/commit_before" ] || echo ", second try with $(cat "$OUT/commit_before")")"; echo "started or continued $(date '+%d %b %H:%M')"; } >"$OUT/summary.txt"
 
 # --- 1. everything that can fail without the GPU, before the wait: whoever starts this is still there to see it -----
 POOL=$OUT/pool_0
@@ -128,8 +149,8 @@ if [ "${PREVIEW:-0}" = 1 ]; then
 fi
 
 # --- 3. and 4. the teacher ------------------------------------------------------------------------
-generate() {     # generate NAME FOLDER POOL IDS
-  local name=$1 dir=$2 pool=$3 ids=$4 used rc
+generate() {     # generate NAME FOLDER POOL IDS FLAGS
+  local name=$1 dir=$2 pool=$3 ids=$4 flags=$5 used rc
   [ -f "$dir/traces_sft.jsonl.done" ] || [ -f "$dir/ended_early" ] && return 0
   mkdir -p "$dir"
   # $B/gpu.lock is held from the first to the last GPU step of a script: the short training test frees the memory in between
@@ -144,8 +165,9 @@ generate() {     # generate NAME FOLDER POOL IDS
   say "$name: $(wc -l <"$ids") tickets (details: $dir/generate.log)"
   ( while sleep "$POLL"; do status "$name: $(cat "$dir/traces_sft.jsonl" 2>/dev/null | wc -l) of $(wc -l <"$ids") tickets done"; done ) 7>&- 8>&- & WATCH=$!
   # STOP_BELOW=0: these are the tickets the teacher failed before, a low share is expected and no sign of a fault
-  env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 GEN_FLAGS="$FILL_FLAGS" setsid bash ops/smoke/wp5_h100.sh 7>&- 8>&- & RUN=$!
+  env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 GEN_FLAGS="$flags" setsid bash ops/smoke/wp5_h100.sh 7>&- 8>&- & RUN=$!
   while kill -0 "$RUN" 2>/dev/null; do
+    [ -z "${FINISH_AT:-}" ] || [ "$(date +%s)" -lt "$FINISH_AT" ] || touch "$OUT/enough"
     if [ -f "$OUT/enough" ]; then
       say "$name: ended early, going on with what is there"
       touch "$dir/ended_early"; kill -TERM -- "-$RUN" 2>/dev/null; break
@@ -166,10 +188,20 @@ mkdir -p "$F"
 if [ ! -f "$OUT/retry_ids.txt" ]; then fill retry --out "$OUT/retry_ids.part" >"$OUT/retry.txt"; mv "$OUT/retry_ids.part" "$OUT/retry_ids.txt"; fi
 note ""; tee -a "$OUT/summary.txt" <"$OUT/retry.txt"
 DIRS=()
-if [ -s "$OUT/retry_ids.txt" ]; then generate "RETRY" "$OUT/retry" "$POOL" "$OUT/retry_ids.txt"; DIRS+=("$OUT/retry"); else mkdir -p "$OUT/retry"; : >"$OUT/retry/traces_sft.jsonl"; fi
+if [ -s "$OUT/retry_ids.txt" ]; then generate "RETRY" "$OUT/retry" "$POOL" "$OUT/retry_ids.txt" "$FILL_FLAGS"; DIRS+=("$OUT/retry"); else mkdir -p "$OUT/retry"; : >"$OUT/retry/traces_sft.jsonl"; fi
 py evaluation/rejected_turns.py --short --traces "$OUT/retry/traces_sft.jsonl" >"$OUT/retry_turns.txt" 2>>"$OUT/errors.log" && note "" && head -3 "$OUT/retry_turns.txt" | tee -a "$OUT/summary.txt"
-fill merge --retry "$OUT/retry/traces_sft.jsonl" --out "$ALL" | tee -a "$OUT/summary.txt"
-coverage "after the second try" "$ALL" "$POOL"
+RETRIES=("$OUT/retry/traces_sft.jsonl")
+if [ ! -f "$OUT/third_ids.txt" ]; then
+  say "looking for the tickets still missing (CPU)"
+  fill rest --retry "${RETRIES[@]}" --ids "$OUT/retry_ids.txt" --out "$OUT/third_ids.part" >"$OUT/third.txt"; mv "$OUT/third_ids.part" "$OUT/third_ids.txt"
+fi
+note ""; tee -a "$OUT/summary.txt" <"$OUT/third.txt"
+if [ -s "$OUT/third_ids.txt" ]; then
+  generate "THIRD TRY" "$OUT/third" "$POOL" "$OUT/third_ids.txt" "$THIRD_FLAGS"; DIRS+=("$OUT/third"); RETRIES+=("$OUT/third/traces_sft.jsonl")
+  py evaluation/rejected_turns.py --short --traces "$OUT/third/traces_sft.jsonl" >"$OUT/third_turns.txt" 2>>"$OUT/errors.log" && head -3 "$OUT/third_turns.txt" | tee -a "$OUT/summary.txt"
+fi
+fill merge --retry "${RETRIES[@]}" --out "$ALL" | tee -a "$OUT/summary.txt"
+coverage "after the second and third try" "$ALL" "$POOL"
 LAST=$POOL
 for r in $(seq "$SPARE_ROUNDS"); do
   next=$OUT/pool_$r ids=$OUT/spare_$r.txt
@@ -191,9 +223,9 @@ PY
   fi
   note ""; tee -a "$OUT/summary.txt" <"$OUT/spare_$r.log"
   [ -s "$ids" ] || { note "no further new tickets"; break; }
-  generate "REPLACEMENTS, round $r" "$OUT/spare_dir_$r" "$next" "$ids"
+  generate "REPLACEMENTS, round $r" "$OUT/spare_dir_$r" "$next" "$ids" "$FILL_FLAGS"
   LAST=$next; SPARES+=("$OUT/spare_dir_$r/traces_sft.jsonl"); DIRS+=("$OUT/spare_dir_$r")
-  fill merge --retry "$OUT/retry/traces_sft.jsonl" --spare "${SPARES[@]}" --out "$ALL" | tee -a "$OUT/summary.txt"
+  fill merge --retry "${RETRIES[@]}" --spare "${SPARES[@]}" --out "$ALL" | tee -a "$OUT/summary.txt"
   coverage "after round $r of the replacements" "$ALL" "$LAST"
 done
 
