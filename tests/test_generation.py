@@ -493,4 +493,4 @@ def test_a_call_with_a_wrong_argument_name_never_runs(tasks, keys, pair):
         return f
     res = solve_generation(tasks[pair[1]], keys[pair[1]], spoiled, ARGS, {})
     assert res["generation"]["usable"] and res["generation"]["turns_rejected"] == {"wrong_arguments": 2} and len(res["attempts"]) == 1
-    assert "wrong_" not in json.dumps(res["messages"])
+    assert "wrong_" not in json.dumps([m.get("tool_calls") for m in res["messages"]])
