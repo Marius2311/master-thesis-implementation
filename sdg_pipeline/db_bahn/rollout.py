@@ -565,6 +565,8 @@ def _oracle_reason(lab: dict) -> str:
         return "the requested change is already in place"
     if t == "no_hits":
         return "nobody matches, so nobody can be assigned"
+    if t == "only_known":
+        return f"the search finds nobody besides {', '.join(ev['ids'])}, who cannot be assigned"
     if t == "renumbered":
         return f"{ev['old']} runs as {ev['new']} today"
     if t == "stale":
@@ -713,9 +715,9 @@ def run_rollout(task: dict, key: dict, teacher_call, max_turns: int, rollout_tim
             finish = "timeout"
             break
         rejected = False
-        for attempt in range(1 + (gate.resamples if gate else 0)):
+        for attempt in range(1 + (gate.limit(messages) if gate else 0)):
             try:
-                content, server_calls, fr = teacher_call(messages, tools)
+                content, server_calls, fr = teacher_call(gate.view(messages, attempt) if gate else messages, tools)
             except FatalApiError:  # account-level (key/balance/model): stop the run, never a record
                 raise
             except Exception as e:  # HTTP 4xx/5xx, context overflow, transient server error — end this
@@ -1098,6 +1100,11 @@ def main():
                          "good step, keep the first usable trace. Selects with the answer key, so never for an evaluation; "
                          "refuses --split test")
     ap.add_argument("--turn-resamples", type=int, default=3, help="--generation: extra samples per turn")
+    ap.add_argument("--format-help-from", type=int, default=0, metavar="N",
+                    help="--generation: show more examples of the format (generation.FORMAT_HELP) once N samples of a turn broke it; 0 = never")
+    ap.add_argument("--plan-help", action="store_true",
+                    help="--generation: show FORMAT_HELP for every sample of the first message, the one with the plan")
+    ap.add_argument("--plan-resamples", type=int, default=None, help="--generation: like --turn-resamples, for the first message only")
     ap.add_argument("--gen-segments", type=int, default=8,
                     help="--generation: rollouts per task, counting those continued from a good prefix")
     ap.add_argument("--solve-only", action="store_true",

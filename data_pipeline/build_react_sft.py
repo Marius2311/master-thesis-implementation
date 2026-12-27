@@ -113,7 +113,7 @@ def main():
     keys = json.loads((pool / "answer_keys.json").read_text(encoding="utf-8"))
     splits = json.loads((pool / "split_tasks.json").read_text(encoding="utf-8"))
     records = [r for p in args.input for r in lines(p)]
-    if off := {r["task_id"] for r in records} - set(splits["sft_train"]) - set(splits["sft_extra_clean"]):
+    if off := {r["task_id"] for r in records} - set(splits["sft_train"]) - set(splits.get("sft_spare", ())) - set(splits["sft_extra_clean"]):
         raise SystemExit(f"{len(off)} records are neither from sft_train nor from sft_extra_clean, e.g. {sorted(off)[0]}")
     main_ids = {r["_meta"]["task_id"] for part in ("train", "val") for r in lines(Path(args.main) / f"full_{part}.jsonl")}
 

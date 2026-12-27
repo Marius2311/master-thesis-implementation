@@ -79,3 +79,10 @@ def test_no_ticket_asks_for_a_start_where_the_key_wants_the_end(tasks, keys):
             assert "going" not in tasks[tid]["ticket"]
         if k["template"] == "t_info_data_gap":
             assert "according to" not in tasks[tid]["ticket"]
+
+
+def test_a_ticket_about_two_problems_does_not_ask_for_everything(tasks, keys):
+    """The crew of these trains may lack a conductor too; "take care of everything" together with the standards (rule 8) asked for one."""
+    texts = [tasks[t]["ticket"] for t, k in keys.items() if k["template"] == "t_goal_fault_and_driver"]
+    assert texts and not any("everything" in t for t in texts)
+    assert any("these two problems" in t for t in texts)

@@ -43,10 +43,47 @@ def is_valid(choice: dict, value: Any) -> bool:
     return value in choice["valid"]
 
 
-def _mentioned(messages: list[dict]) -> list[str]:
+def _final(messages: list[dict]) -> str:
     text = (final_answer(messages) or "").replace("\u2011", "-")
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
-    return list(dict.fromkeys(EMPLOYEE_RE.findall(answer_text(text))))
+    return answer_text(re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL))
+
+
+def _mentioned(messages: list[dict]) -> list[str]:
+    return list(dict.fromkeys(EMPLOYEE_RE.findall(_final(messages))))
+
+
+# Why a person was not taken. Only what stands directly behind the id counts, so a reason given for somebody else does not help.
+_REJECTED = re.compile(
+    r"not suitable|unsuitable|not available|unavailable|not qualified|\blacks?\b|passed over|ruled out|"
+    r"\bcannot\b|\bcan't\b|\bcould(?: not|n't)\b|\bdo(?:es)?(?: not|n't) (?:cover|last|fit|meet)|"
+    r"\b(?:is|are|was|were)\s+(?:(?:already|also|currently)\s+)*(?:driving|busy|assigned(?! to no\b)|on\s+(?:ICE|IC|EC|ECE|RJ|EN)\b)|"
+    r"(?<!not )(?<!no )(?<!without )\boverlap|\btoo (?:early|late|short)\b|\bends?\b[^,;]{0,25}\bbefore\b|\boff duty\b|\bday off\b", re.I)
+_OFFERED = re.compile(r"(?<!not )\bsuitable\b|\b(?:can|could) (?:also )?(?:drive|step in|take|do)\b|\bwould do\b|\balternative", re.I)
+_OTHER_ID = re.compile(r"\b(?:higher|lower|larger|smaller)(?: employee)? id\b", re.I)     # the ticket asks for the lowest or highest
+
+
+def _passed_over(person: str, text: str) -> bool:
+    """Is `person` only named to explain why somebody else was taken? True if every mention gives a reason against them."""
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", re.sub(r"[*`]", "", text)):
+        ids = list(EMPLOYEE_RE.finditer(sentence))
+        for n, m in enumerate(ids):
+            if m[0] != person:
+                continue
+            end = n
+            # "MA-1 and MA-2 were already driving": the reason holds for the whole group
+            while end + 1 < len(ids) and re.fullmatch(r"(?:\s*\([^()]*\))?[\s,]*(?:and|or|&)?\s*", sentence[ids[end].end():ids[end + 1].start()]):
+                end += 1
+            reason = sentence[ids[end].end():ids[end + 1].start() if end + 1 < len(ids) else len(sentence)]
+            start = n
+            while start and re.fullmatch(r"(?:\s*\([^()]*\))?[\s,]*(?:and|or|&)?\s*", sentence[ids[start - 1].end():ids[start].start()]):
+                start -= 1
+            ahead = sentence[:ids[start].start()] if start == 0 else ""      # "Not suitable: MA-1, MA-2"
+            if _OTHER_ID.search(reason) or (_REJECTED.search(reason) and not _OFFERED.search(reason)):
+                continue
+            if re.search(r"(?:not suitable|unsuitable|unavailable|not available|passed over|ruled out)\W*$", ahead, re.I):
+                continue
+            return False
+    return True
 
 
 def _attempts(choice: dict, messages: list[dict]) -> list[str]:
@@ -59,10 +96,12 @@ def _attempts(choice: dict, messages: list[dict]) -> list[str]:
 def choices_valid(messages: list[dict], key: dict) -> bool:
     """What the final state alone cannot show. If the system refuses the change for good, an unsuitable person leaves
     the same state as a suitable one, so at least one attempt must have been right. Where the answer itself is the
-    choice, nobody unsuitable may be offered along with a suitable person, or a list of all employees would do."""
+    choice, nobody unsuitable may be offered along with a suitable person, or a list of all employees would do. Naming
+    somebody together with the reason why they were passed over offers nobody."""
     for c in key.get("choices") or []:
         if c["tool"] is None:
-            if not all(e in c["valid"] or e in c["known"] for e in _mentioned(messages)):
+            text = _final(messages)
+            if not all(e in c["valid"] or e in c["known"] or _passed_over(e, text) for e in _mentioned(messages)):
                 return False
         elif (tried := _attempts(c, messages)) and not any(is_valid(c, v) for v in tried):
             return False

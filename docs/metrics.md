@@ -120,6 +120,8 @@ It also became stricter where the literal check accepted a wrong fact: numbers m
 The fixed phrases of policy rule 7 ("not possible", "needs approval", "not found", ...) stay literal. Every model is told them, they
 separate outcomes that exclude each other, and a free paraphrase cannot be graded without a judge.
 
+Two exceptions since 25 Dec 2026: "need approval" is the plural of the phrase, and a change the system refused may be told in any clear words, because rule 7 names both "not changed" and "not possible" for it (`docs/training-data.md` §8). Runs graded before are only comparable after regrading (`evaluation/regrade.py`).
+
 Stored runs keep the grade they got. `evaluation/rescore_heldout.py` regrades a file, `ops/regrade_runs.py` a whole harness
 selection with its decisions.
 

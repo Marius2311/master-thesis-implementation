@@ -13,7 +13,8 @@ pytest.importorskip("tau2")
 from agent_format.harness import FINAL_CHECK, NOTE  # noqa: E402
 from agent_format.parser import parse_trace  # noqa: E402
 from evaluation.label_check import usable  # noqa: E402
-from sdg_pipeline.db_bahn.generation import solve_generation  # noqa: E402
+from agent_format.parser import _parse_steps  # noqa: E402
+from sdg_pipeline.db_bahn.generation import FORMAT_HELP, solve_generation, wrong_arguments  # noqa: E402
 from sdg_pipeline.db_bahn.rollout import make_oracle, run_rollout  # noqa: E402
 
 ARGS = Namespace(free_runs=0, clean_tries=0, turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120,
@@ -430,3 +431,66 @@ def test_the_training_data_mode_samples_a_bare_plan_again(tasks, keys, pair):
                     text.split("<tool_call>")[0] if turn == 0 and n == 1 else text)
     assert res["generation"]["usable"] and res["generation"]["turns_rejected"] == {"plan_without_action": 1}
     assert "continued_after_plan" not in res
+
+
+def test_the_examples_of_the_format_help_are_right():
+    steps = [ln.strip() for ln in FORMAT_HELP.splitlines() if re.match(r"\s+\d+\. ", ln)]
+    assert len(steps) == 8
+    for line in steps:
+        errors = []
+        _parse_steps(line, int(line.split(".")[0]), 0, "help", errors)
+        assert not errors, (line, errors)
+
+
+def test_the_format_help_comes_late_and_leaves_no_trace(tasks, keys, pair):
+    broken = lambda turn, n, text: text.replace("| expect:", "|") if turn == 0 and n <= 2 else text    # noqa: E731
+    t, res = _solve(tasks, keys, pair[1], broken, format_help_from=2)
+    shown = [json.dumps(FORMAT_HELP)[1:-1] in p for p in t.prompts]
+    assert res["generation"]["usable"] and shown[:3] == [False, False, True] and not any(shown[3:])
+    assert "More examples" not in json.dumps(res["messages"]) + json.dumps(res["attempts"])
+    assert res["attempts"][0]["helped"] == [0]
+    t, res = _solve(tasks, keys, pair[1], broken)
+    assert not any("More examples" in p for p in t.prompts) and "helped" not in res["attempts"][0]
+
+
+def test_the_format_help_is_no_answer_to_a_wrong_check(tasks, keys, pair):
+    tid = pair[0]
+    at = keys[tid]["deviations"][0]["detect_oracle_step"]
+    t, res = _solve(tasks, keys, tid, lambda turn, n, text: f'<check step="{at}">ok</check>\n' + text[text.index("<tool_call>"):]
+                    if turn == at and n <= 2 else text, format_help_from=1)
+    assert res["generation"]["usable"] and res["generation"]["turns_rejected"].get("deviation_not_reported") == 2
+    assert not any("More examples" in p for p in t.prompts)
+
+
+def test_every_plan_sees_the_format_help_and_later_turns_get_fewer_samples(tasks, keys, pair):
+    broken = lambda turn, n, text: text.replace("| expect:", "|") if turn == 0 and n <= 4 else text    # noqa: E731
+    t, res = _solve(tasks, keys, pair[1], broken, plan_help=True, plan_resamples=5)
+    shown = [json.dumps(FORMAT_HELP)[1:-1] in p for p in t.prompts]
+    assert res["generation"]["usable"] and shown[:5] == [True] * 5 and not any(shown[5:])
+    assert "More examples" not in json.dumps(res["messages"]) + json.dumps(res["attempts"])
+    assert res["attempts"][0]["helped"] == [0] and len(res["attempts"]) == 1
+    t, res = _solve(tasks, keys, pair[1], lambda turn, n, text: "" if turn == 1 else text, plan_resamples=5, gen_segments=1)
+    assert t.seen[1] == 1 + ARGS.turn_resamples and t.seen[0] == 1
+
+
+def test_a_call_with_a_wrong_argument_name_never_runs(tasks, keys, pair):
+    good = {"id": "c", "type": "function", "function": {"name": "get_maintenance_status", "arguments": '{"identifier": "ICE 1"}'}}
+    call = lambda name, args: [{"function": {"name": name, "arguments": args}}]      # noqa: E731
+    assert not wrong_arguments([good]) and not wrong_arguments([]) and not wrong_arguments(call("get_maintenance_status", {"identifier": "ICE 1"}))
+    for name, args in (("get_maintenance_status", '{"train_number": "ICE 1"}'), ("get_maintenance_status", "{}"), ("get_maintenance", '{"identifier": "ICE 1"}'),
+                       ("get_maintenance_status", '{"identifier": "ICE 1", "x": 1}'), ("get_maintenance_status", "[]")):
+        assert wrong_arguments([good, *call(name, args)])
+    t = Teacher(tasks[pair[1]], keys[pair[1]], lambda turn, n, text: text)
+    make = t.make_call
+    def spoiled(temp_bump=0.0):
+        inner = make()
+        def f(messages, tools):
+            text, calls, fr = inner(messages, tools)
+            if sum(m["role"] == "assistant" for m in messages) == 0 and t.seen[0] <= 2:       # the plan names one argument wrongly, twice
+                k = text.index('"arguments": {"') + len('"arguments": {"')
+                text = text[:k] + "wrong_" + text[k:]
+            return text, calls, fr
+        return f
+    res = solve_generation(tasks[pair[1]], keys[pair[1]], spoiled, ARGS, {})
+    assert res["generation"]["usable"] and res["generation"]["turns_rejected"] == {"wrong_arguments": 2} and len(res["attempts"]) == 1
+    assert "wrong_" not in json.dumps([m.get("tool_calls") for m in res["messages"]])

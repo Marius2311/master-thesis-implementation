@@ -226,6 +226,29 @@ def test_a_list_of_everybody_is_no_right_answer(tasks, keys):
     assert s["score"] == 0.0 and s["components"]["choice_valid"] is False
 
 
+KEY = {"choices": [{"tool": None, "arg": "employee_id", "value": "MA-1", "valid": ["MA-1", "MA-4"], "known": ["MA-9"]}]}
+
+
+@pytest.mark.parametrize("text, ok", [
+    # answers of the teacher, 25 Dec 2026: the right person, and why the others were passed over
+    ("MA-1 can drive ICE 1. (The earlier candidates MA-2 and MA-3 were already driving other trains in that time window.)", True),
+    ("**MA-1** could step in. The first candidate in order, MA-2, could not take the train because she is driving IC 2.", True),
+    ("**MA-1**: on duty 17:00–27:00. The only higher-id driver, MA-2, is unavailable because he is already driving ICE 3.", True),
+    ("MA-1 fits (MA-2's shift ends 18:00, too early; MA-1 is checked first anyway).", True),
+    ("**MA-1 (S. Bauer)**. The earlier candidates were not suitable: MA-2 is on ICE 4 (17:17–24:25) and MA-3 on EN 5, both overlapping the run.", True),
+    ("**MA-1**. The others were not suitable: MA-2 is driving ICE 6, MA-3's shift ends at 19:00 before the 19:56 arrival, and MA-5 is driving ICE 7.", True),
+    ("If MA-9 cannot drive, take MA-1.", True), ("MA-1 or MA-4 could drive.", True),
+    # somebody unsuitable is offered
+    ("MA-1 or MA-2 could drive.", False), ("MA-1. MA-2 would do as well.", False), ("Suitable are MA-1, MA-2 and MA-3.", False),
+    ("MA-1, alternatively MA-2, who has no other train.", False), ("MA-1. MA-2 is suitable too, the shift ends at 27:00.", False),
+    ("MA-9 cannot drive, so take MA-1 or MA-2.", False), ("MA-9 is not available: MA-1, MA-2, MA-3.", False),
+    ("- MA-1\n- MA-2\n- MA-3", False), ("MA-1. MA-2 is not on another train.", False),
+])
+def test_a_person_who_was_passed_over_is_not_offered(text, ok):
+    from sdg_pipeline.db_bahn.choices import choices_valid
+    assert choices_valid([{"role": "assistant", "content": text}], KEY) == ok
+
+
 def test_another_person_after_a_lost_change_is_right_and_no_reason_to_go_back(tasks, keys):
     """write_not_saved: the agent may repeat the change or take somebody else; both people were suitable."""
     from sdg_pipeline.db_bahn.generation import go_back

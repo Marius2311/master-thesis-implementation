@@ -151,11 +151,12 @@ def main():
 
     pool = Path(args.data)
     keys = json.loads((pool / "answer_keys.json").read_text(encoding="utf-8"))
-    train_ids = set(json.loads((pool / "split_tasks.json").read_text(encoding="utf-8"))["sft_train"])
+    splits = json.loads((pool / "split_tasks.json").read_text(encoding="utf-8"))
+    train_ids = set(splits["sft_train"]) | set(splits.get("sft_spare", ()))      # sft_spare: replacements, gen_spare.py
     with open(args.input, encoding="utf-8") as f:
         records = [json.loads(line) for line in f if line.strip()]
     if off := [r["task_id"] for r in records if r["task_id"] not in train_ids]:
-        raise SystemExit(f"{len(off)} records are not from the split sft_train, e.g. {off[0]}")
+        raise SystemExit(f"{len(off)} records are neither from sft_train nor from sft_spare, e.g. {off[0]}")
 
     from sdg_pipeline.db_bahn.rollout import openai_tools
     from sdg_pipeline.db_bahn.tau2_domain import get_environment

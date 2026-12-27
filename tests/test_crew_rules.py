@@ -116,6 +116,30 @@ def test_a_named_person_gets_the_verdict_their_record_leads_to(tasks, keys, worl
     assert len(seen) == 3
 
 
+def test_nobody_is_left_when_a_ticket_expects_it(tasks, keys, dom):
+    """Recipe no_candidate: with the injection in place, nobody from the home base the ticket means may be suitable. 25 Dec 2026: the person
+    whose record defines the base ("the driver's home base") had moved away with everybody else, so the colleagues were found there."""
+    from tests.db_bahn_helpers import env_for
+    people = 0
+    for i, k in sorted(keys.items()):
+        if not any(d["recipe"] == "no_candidate" for d in k["deviations"]):
+            continue
+        q, db = _search(k), env_for(dom, tasks[i]).tools.db
+        assert q["home_base"].lower() in tasks[i]["ticket"].lower() or any(
+            c["name"] == "get_employee_details" and db.employees[c["arguments"]["employee_id"]].home_base == q["home_base"]
+            for c in k["oracle_calls"]), i
+        t = next(x for x in db.trips.values() if x.dep_time == q["available_at"] and x.train_number in
+                 [c["arguments"].get("train_number") for c in k["oracle_calls"]])
+        shift = {s.emp_id: s for s in db.shifts}
+        out = set(PEOPLE.findall(tasks[i]["ticket"])) | {a.emp_id for a in db.assignments if a.trip_id == t.trip_id}
+        left = [e.emp_id for e in db.employees.values() if e.role == q["role"] and q["home_base"].lower() in e.home_base.lower()
+                and q.get("qualification") in (None, *e.qualifications) and e.emp_id not in out
+                and shift[e.emp_id].start <= t.dep_time <= shift[e.emp_id].end]
+        assert not left, (i, left)
+        people += q["home_base"].lower() not in tasks[i]["ticket"].lower()
+    assert people >= 3
+
+
 def test_nobody_is_assigned_to_a_train_that_has_left(tasks, keys, world):
     left = 0
     for i, k in _clean(keys):
