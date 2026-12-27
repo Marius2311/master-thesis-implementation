@@ -11,7 +11,7 @@ from data_pipeline.fill_gaps import joined, merge, rest, retried, retry_ids  # n
 from evaluation.coverage import cell, count, gaps, report  # noqa: E402
 from evaluation.failed_answers import Answers  # noqa: E402
 from evaluation.regrade import corrected_worlds, without_attempts  # noqa: E402
-from sdg_pipeline.db_bahn.gen_spare import spare_pairs  # noqa: E402
+from sdg_pipeline.db_bahn.gen_spare import capped, spare_pairs  # noqa: E402
 
 
 def _key(pair, role, recipes=("transient",), template="t"):
@@ -166,3 +166,10 @@ def test_the_third_try_begins_with_the_template_that_lacks_most():
     assert order == rest(ids, keys, tried, demo, again)
     demo["y3d"] = False         # y now lacks more, so it comes first
     assert rest(ids, keys, tried, demo, again)[0][0] == "y"
+
+
+def test_new_tickets_are_limited_per_template():
+    gaps_ = [{"template": "a", "recipes": ["x"], "n": 9}, {"template": "a", "recipes": ["y"], "n": 1}, {"template": "a", "recipes": ["z"], "n": 4},
+             {"template": "b", "recipes": ["x"], "n": 2}]
+    assert [(x["template"], *x["recipes"], x["n"]) for x in capped(gaps_, 5)] == [("a", "x", 2), ("a", "z", 2), ("a", "y", 1), ("b", "x", 2)]
+    assert capped(gaps_, 0) == gaps_ and capped([], 5) == []

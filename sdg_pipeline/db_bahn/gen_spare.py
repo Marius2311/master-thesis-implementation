@@ -97,18 +97,37 @@ def spare_pairs(seed: int, db: Path, gaps: list[dict], keys: dict, tickets: set[
     return out, Counter({(t, r): n for t, c in want.items() for r, n in (+c).items()})
 
 
+def capped(gaps: list[dict], cap: int) -> list[dict]:
+    """At most `cap` pairs per template, spread over its kinds of deviation, the largest gaps first. 0: no limit."""
+    if not cap:
+        return gaps
+    out = []
+    for name in sorted({x["template"] for x in gaps}):
+        cells = sorted((x for x in gaps if x["template"] == name), key=lambda x: (-x["n"], x["recipes"]))
+        take: Counter = Counter()
+        while sum(take.values()) < min(cap, sum(x["n"] for x in cells)):
+            for i, x in enumerate(cells):
+                if take[i] < x["n"] and sum(take.values()) < cap:
+                    take[i] += 1
+        out += [{**x, "n": take[i]} for i, x in enumerate(cells) if take[i]]
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pool", required=True, type=Path)
     ap.add_argument("--gaps", required=True, type=Path, help="output of evaluation/coverage.py --gaps")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--ids", required=True, type=Path, help="write the ids of the NEW tickets here")
+    ap.add_argument("--per-template", type=int, default=0, metavar="N", help="at most N new pairs per template; 0 = as many as are missing")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
     if args.out.resolve() == args.pool.resolve():
         raise SystemExit("--out must be a new folder")
     load = lambda n: json.loads((args.pool / f"{n}.json").read_text(encoding="utf-8"))      # noqa: E731
     tasks, keys, splits, gaps = load("tasks"), load("answer_keys"), load("split_tasks"), json.loads(args.gaps.read_text(encoding="utf-8"))
+    missing = sum(x["n"] for x in gaps)
+    gaps = capped(gaps, args.per_template)
     labels = [keys[t]["deviations"] for t in splits["sft_train"] if keys[t]["twin_role"] == "manipulated"]
     cfg = yaml.safe_load(gt.CONFIG.read_text(encoding="utf-8"))
     made, left = spare_pairs(args.seed, args.pool / "db.json", gaps, keys, {t["ticket"] for t in tasks}, labels, cfg,
@@ -129,7 +148,7 @@ def main():
     for name, obj in (("tasks", tasks), ("answer_keys", keys), ("split_tasks", splits)):      # written as gen_tasks.py does
         (args.out / f"{name}.json").write_text(json.dumps(obj, ensure_ascii=False, indent=1, sort_keys=name != "split_tasks"), encoding="utf-8")
     args.ids.write_text("".join(t + "\n" for t in sorted(made)), encoding="utf-8")
-    print(f"{len(made) // 2} new pairs for {sum(x['n'] for x in gaps)} missing ones, {len(moved)} of them from sft_extra_clean; no ticket for {sum(left.values())}")
+    print(f"{len(made) // 2} new pairs for {missing} missing ones{f', at most {args.per_template} per template' if args.per_template else ''}, {len(moved)} of them from sft_extra_clean; no ticket for {sum(left.values())}")
     for (t, r), n in left.most_common():
         print(f"  {n}  {t}: {', '.join(r)}")
 

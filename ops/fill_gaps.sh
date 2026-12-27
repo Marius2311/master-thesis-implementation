@@ -9,9 +9,10 @@
 #      of a pair is kept. Pairs whose ticket got a corrected wording run again on both sides
 #      THIRD TRY: the same for what is still missing, the template with the fewest complete pairs first. Every plan is written with the
 #      format examples in view, and a later turn is sampled 4 times instead of 12 (tries 5 to 12 worked in 2% of the cases)
-#   4. builds the training sets, grades each example again, writes the report and STOPS: Marius reads the gaps first
-#   5. only with SPARE_ROUNDS=3, a second start in the same folder: REPLACE, new tickets of the same template with the same kind of
-#      deviation for the pairs still missing, up to the plan and not beyond it. Its training sets get a folder of their own
+#   4. builds the training sets, grades each example again, writes the report
+#   Before 4., REPLACE: new tickets of the same template with the same kind of deviation for pairs still missing, at most SPARE_CAP=5
+#   pairs per template (Marius, 27 Dec) and never beyond the plan. They come last, so an early end leaves them out. SPARE_ROUNDS=0: none;
+#   SPARE_ROUNDS=3 SPARE_CAP=0 in a second start: all that are missing, with training sets in a folder of their own (final_replaced)
 #
 # Usage on the H100, in a NEW clone, in tmux:
 #   tmux new -d -s fill "bash ops/fill_gaps.sh > /data/msc/fill.log 2>&1"
@@ -29,7 +30,7 @@
 #   PREVIEW=1 bash ops/fill_gaps.sh         only step 2, in its own folder, without the GPU and also during the night run: how large are the
 #                                           gaps so far, how long would the retry take, what went wrong per template
 #                                           (SHOW=template,template prints lost tickets of these in detail)
-# Exit code 0 = the training data in $OUT/final/sft (with new tickets: $OUT/final_replaced/sft) are complete.
+# Exit code 0 = the training data in $OUT/final/sft are complete.
 # =============================================================================
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -37,9 +38,9 @@ B=${B:-/data/msc}
 NIGHT=${NIGHT:-$B/night}
 if [ "${PREVIEW:-0}" = 1 ]; then OUT=${OUT:-$B/fill_preview}; else OUT=${OUT:-$B/fill}; fi
 MAIN=$NIGHT/sft_full OLD=$NIGHT/pool_full
-SPARE_ROUNDS=${SPARE_ROUNDS:-0}
-# new tickets get a folder of their own: a training may be reading the first one
-if [ "$SPARE_ROUNDS" = 0 ]; then F=$OUT/${FINAL:-final}; else F=$OUT/${FINAL:-final_replaced}; fi
+SPARE_ROUNDS=${SPARE_ROUNDS:-1} SPARE_CAP=${SPARE_CAP:-5}
+# a second start for more tickets gets a folder of its own: a training may be reading the first one
+if [ "$SPARE_ROUNDS" -le 1 ]; then F=$OUT/${FINAL:-final}; else F=$OUT/${FINAL:-final_replaced}; fi
 # Most lost attempts end because no sample of one turn keeps the format. Try such a turn 12 times instead of 4, from the 5th time on with
 # more examples of the same format rules (generation.FORMAT_HELP; not part of the training data). What counts as right stays the same
 FILL_FLAGS=${FILL_FLAGS---turn-resamples 11 --format-help-from 4}
@@ -47,6 +48,9 @@ FILL_FLAGS=${FILL_FLAGS---turn-resamples 11 --format-help-from 4}
 # 14% for t_goal_ready (few samples); in later turns 2% of 2,492 samples of the tries 5 to 12 passed, at 44% of all samples. Going back
 # a turn, as the search does next, is the better use of the GPU. --order task keeps the order of the list
 THIRD_FLAGS=${THIRD_FLAGS---order task --free-runs 1 --plan-help --plan-resamples 11}
+# new tickets: as in the third try, twins next to each other
+SPARE_FLAGS=${SPARE_FLAGS---free-runs 1 --plan-help --plan-resamples 11}
+FINISH_AT=
 [ -z "${FINISH_BY:-}" ] || FINISH_AT=$(date -d "$FINISH_BY" +%s) || { echo "FINISH_BY is not a time: $FINISH_BY"; exit 1; }
 POLL=${POLL:-60}
 SETUP=$PWD/config/agent_setup.json
@@ -153,6 +157,7 @@ generate() {     # generate NAME FOLDER POOL IDS FLAGS
   local name=$1 dir=$2 pool=$3 ids=$4 flags=$5 used rc
   [ -f "$dir/traces_sft.jsonl.done" ] || [ -f "$dir/ended_early" ] && return 0
   mkdir -p "$dir"
+  if [ -n "$FINISH_AT" ] && [ "$(date +%s)" -ge "$FINISH_AT" ]; then note "$name: not started, it is later than $FINISH_BY"; touch "$dir/ended_early" "$dir/traces_sft.jsonl"; return 0; fi
   # $B/gpu.lock is held from the first to the last GPU step of a script: the short training test frees the memory in between
   exec 7>"$B/gpu.lock"
   until flock -n 7; do status "WAITING for the GPU, another script holds $B/gpu.lock"; pause; done
@@ -167,7 +172,7 @@ generate() {     # generate NAME FOLDER POOL IDS FLAGS
   # STOP_BELOW=0: these are the tickets the teacher failed before, a low share is expected and no sign of a fault
   env SETUP="$SETUP" WORK="$dir" TASKS_DIR="$pool" TASK_IDS_FILE="$ids" TRIAL=0 RAW_RUNS=0 GENERATE_ONLY=1 STOP_BELOW=0 GEN_FLAGS="$flags" setsid bash ops/smoke/wp5_h100.sh 7>&- 8>&- & RUN=$!
   while kill -0 "$RUN" 2>/dev/null; do
-    [ -z "${FINISH_AT:-}" ] || [ "$(date +%s)" -lt "$FINISH_AT" ] || touch "$OUT/enough"
+    [ -z "$FINISH_AT" ] || [ "$(date +%s)" -lt "$FINISH_AT" ] || touch "$OUT/enough"
     if [ -f "$OUT/enough" ]; then
       say "$name: ended early, going on with what is there"
       touch "$dir/ended_early"; kill -TERM -- "-$RUN" 2>/dev/null; break
@@ -204,16 +209,17 @@ fill merge --retry "${RETRIES[@]}" --out "$ALL" | tee -a "$OUT/summary.txt"
 coverage "after the second and third try" "$ALL" "$POOL"
 LAST=$POOL
 for r in $(seq "$SPARE_ROUNDS"); do
+  [ ! -f "$OUT/third/ended_early" ] || { note "no new tickets, because the third try was ended early"; break; }
   next=$OUT/pool_$r ids=$OUT/spare_$r.txt
   if [ ! -d "$next" ]; then
     say "round $r: new tickets for the pairs still missing (CPU)"
     rm -rf "$next.part"
-    DB_BAHN_DATA="$LAST" py sdg_pipeline/db_bahn/gen_spare.py --pool "$LAST" --gaps "$OUT/gaps.json" --out "$next.part" --ids "$ids" >"$OUT/spare_$r.log" 2>>"$OUT/errors.log" \
-      || stop_here "making new tickets failed (see $OUT/errors.log)"
+    DB_BAHN_DATA="$LAST" py sdg_pipeline/db_bahn/gen_spare.py --pool "$LAST" --gaps "$OUT/gaps.json" --per-template "$SPARE_CAP" --out "$next.part" --ids "$ids" >"$OUT/spare_$r.log" 2>>"$OUT/errors.log" \
+      || { note "NOTE: making new tickets failed (see $OUT/errors.log), going on without them"; break; }
     if [ -s "$ids" ]; then      # the reference agent must solve every new ticket before the GPU spends anything
       DB_BAHN_DATA="$next.part" py sdg_pipeline/db_bahn/rollout.py --generation --split sft_train --task-ids-file "$ids" --dry-run --max-regen 0 \
         $(py ops/lib/setup_flags.py "$SETUP") --output "$OUT/oracle_$r.jsonl" >"$OUT/oracle_$r.log" 2>&1 \
-        && py - "$OUT/oracle_$r.jsonl" "$ids" <<'PY' || stop_here "the reference agent did not solve every new ticket (see $OUT/oracle_$r.log)"
+        && py - "$OUT/oracle_$r.jsonl" "$ids" <<'PY' || { note "NOTE: the reference agent did not solve every new ticket (see $OUT/oracle_$r.log), going on without them"; break; }
 import json, sys
 ok = {r["task_id"] for r in map(json.loads, open(sys.argv[1], encoding="utf-8")) if r["generation"]["usable"]}
 sys.exit(bool(set(open(sys.argv[2]).read().split()) - ok))
@@ -223,7 +229,7 @@ PY
   fi
   note ""; tee -a "$OUT/summary.txt" <"$OUT/spare_$r.log"
   [ -s "$ids" ] || { note "no further new tickets"; break; }
-  generate "REPLACEMENTS, round $r" "$OUT/spare_dir_$r" "$next" "$ids" "$FILL_FLAGS"
+  generate "REPLACEMENTS, round $r" "$OUT/spare_dir_$r" "$next" "$ids" "$SPARE_FLAGS"
   LAST=$next; SPARES+=("$OUT/spare_dir_$r/traces_sft.jsonl"); DIRS+=("$OUT/spare_dir_$r")
   fill merge --retry "${RETRIES[@]}" --spare "${SPARES[@]}" --out "$ALL" | tee -a "$OUT/summary.txt"
   coverage "after round $r of the replacements" "$ALL" "$LAST"
@@ -246,6 +252,6 @@ DB_BAHN_DATA="$LAST" py evaluation/generation_checks.py trial --data "$LAST" --w
 tee -a "$OUT/summary.txt" <"$F/checks.txt"
 [ "$rc" = 0 ] || stop_here "LOOK AT THE CHECKS before any training"
 note "finished $(date '+%d %b %H:%M')"
-[ "$SPARE_ROUNDS" != 0 ] || note "No new tickets were made. For the pairs still missing: the same command with SPARE_ROUNDS=3 in front of bash"
+[ "$SPARE_ROUNDS" -gt 1 ] || note "New tickets for all pairs still missing: the same command with SPARE_ROUNDS=3 SPARE_CAP=0 in front of bash"
 cp "$OUT/summary.txt" "$F/summary.txt"
 say "ALL DONE. Training data: $F/sft; send back $OUT/summary.txt"
