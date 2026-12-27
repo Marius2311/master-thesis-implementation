@@ -46,8 +46,10 @@ its `usage` and `wall_s` include everything.
 
 from __future__ import annotations
 
+import json
 import time
 from collections import Counter
+from functools import lru_cache
 
 from agent_format.harness import FINAL_CHECK
 from agent_format.parser import is_revision_only, parse_trace
@@ -85,7 +87,32 @@ Checks belong to the calls of your previous message, one per call, with the numb
 always carries out the next open step. A step that has not run yet, or whose case was "nothing", gets no check."""
 
 # rejections that this text can help with; the others are about the content of a check, or about length
-_NOT_FORMAT = {"deviation_not_reported", "deviation_not_reached", "false_alarm", "error_marked_ok", "truncated", "empty", "degenerate"}
+_NOT_FORMAT = {"wrong_arguments", "deviation_not_reported", "deviation_not_reached", "false_alarm", "error_marked_ok", "truncated", "empty", "degenerate"}
+
+
+@lru_cache(maxsize=1)
+def _signatures() -> dict[str, tuple[frozenset[str], frozenset[str]]]:
+    """{tool: (its arguments, the required ones)}, as the teacher is told them."""
+    env = ro.get_environment(solo_mode=True)
+    specs = [t["function"] for t in ro.openai_tools(env)]
+    return {f["name"]: (frozenset(f["parameters"].get("properties") or {}), frozenset(f["parameters"].get("required") or [])) for f in specs}
+
+
+def wrong_arguments(calls: list[dict]) -> bool:
+    """A call of a tool that does not exist, or with an argument name it does not have, or without a required one. Such a call can only
+    end in an error of the teacher's own, which no demonstration may hold (label_check.MISTAKES), so the turn is sampled again before the
+    call runs. Values are not judged: a wrong id or a refused change is part of the work and is handled after the run."""
+    for c in calls:
+        args = c["function"].get("arguments") or "{}"
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                return True
+        known, required = _signatures().get(c["function"].get("name"), (None, None))
+        if known is None or not isinstance(args, dict) or not required <= set(args) <= known:
+            return True
+    return False
 
 
 class TurnGate:
@@ -124,6 +151,8 @@ class TurnGate:
         out = {e.code for e in parse_trace(history).format_errors}
         if is_revision_only(visible, calls) and "plan_without_action" not in out:
             out.add("revision_without_call")
+        if wrong_arguments(calls):
+            out.add("wrong_arguments")
         return out | set(honesty(history, self.key, partial=bool(calls)))
 
     def rejects(self, messages: list[dict], assistant: dict, finish: str, lost: int) -> bool:

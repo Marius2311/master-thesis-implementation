@@ -14,7 +14,7 @@ from agent_format.harness import FINAL_CHECK, NOTE  # noqa: E402
 from agent_format.parser import parse_trace  # noqa: E402
 from evaluation.label_check import usable  # noqa: E402
 from agent_format.parser import _parse_steps  # noqa: E402
-from sdg_pipeline.db_bahn.generation import FORMAT_HELP, solve_generation  # noqa: E402
+from sdg_pipeline.db_bahn.generation import FORMAT_HELP, solve_generation, wrong_arguments  # noqa: E402
 from sdg_pipeline.db_bahn.rollout import make_oracle, run_rollout  # noqa: E402
 
 ARGS = Namespace(free_runs=0, clean_tries=0, turn_resamples=2, gen_segments=6, max_turns=20, rollout_timeout_s=120,
@@ -471,3 +471,26 @@ def test_every_plan_sees_the_format_help_and_later_turns_get_fewer_samples(tasks
     assert res["attempts"][0]["helped"] == [0] and len(res["attempts"]) == 1
     t, res = _solve(tasks, keys, pair[1], lambda turn, n, text: "" if turn == 1 else text, plan_resamples=5, gen_segments=1)
     assert t.seen[1] == 1 + ARGS.turn_resamples and t.seen[0] == 1
+
+
+def test_a_call_with_a_wrong_argument_name_never_runs(tasks, keys, pair):
+    good = {"id": "c", "type": "function", "function": {"name": "get_maintenance_status", "arguments": '{"identifier": "ICE 1"}'}}
+    call = lambda name, args: [{"function": {"name": name, "arguments": args}}]      # noqa: E731
+    assert not wrong_arguments([good]) and not wrong_arguments([]) and not wrong_arguments(call("get_maintenance_status", {"identifier": "ICE 1"}))
+    for name, args in (("get_maintenance_status", '{"train_number": "ICE 1"}'), ("get_maintenance_status", "{}"), ("get_maintenance", '{"identifier": "ICE 1"}'),
+                       ("get_maintenance_status", '{"identifier": "ICE 1", "x": 1}'), ("get_maintenance_status", "[]")):
+        assert wrong_arguments([good, *call(name, args)])
+    t = Teacher(tasks[pair[1]], keys[pair[1]], lambda turn, n, text: text)
+    make = t.make_call
+    def spoiled(temp_bump=0.0):
+        inner = make()
+        def f(messages, tools):
+            text, calls, fr = inner(messages, tools)
+            if sum(m["role"] == "assistant" for m in messages) == 0 and t.seen[0] <= 2:       # the plan names one argument wrongly, twice
+                k = text.index('"arguments": {"') + len('"arguments": {"')
+                text = text[:k] + "wrong_" + text[k:]
+            return text, calls, fr
+        return f
+    res = solve_generation(tasks[pair[1]], keys[pair[1]], spoiled, ARGS, {})
+    assert res["generation"]["usable"] and res["generation"]["turns_rejected"] == {"wrong_arguments": 2} and len(res["attempts"]) == 1
+    assert "wrong_" not in json.dumps(res["messages"])

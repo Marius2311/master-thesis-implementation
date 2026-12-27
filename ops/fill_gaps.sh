@@ -22,8 +22,8 @@
 #                                           (after the second try comes the third). To continue the third try later:
 #                                           rm /data/msc/fill/third/ended_early, then the same command with FINAL=final_2 in front
 #   FINISH_BY="2026-12-28 09:00"            the same by itself at this local time
-#   TAKE_OVER=COMMIT                        goes on in a folder that COMMIT has started: its second try ends, all its finished tickets
-#                                           count, the rest goes to the third try. The ticket pool must be the same
+#   TAKE_OVER=COMMIT                        goes on in a folder that COMMIT has started: its second or third try ends, all its finished
+#                                           tickets count, the rest goes to a new third try. The ticket pool must be the same
 #   STOP_DEV_RUNS=1                         ends the measurements on dev of the night run once its training data are complete, instead of
 #                                           waiting for them. The start command of the night run continues them later
 # The same command continues after a stop or a crash. Stop: tmux kill-session -t fill
@@ -75,7 +75,7 @@ py() { nice "$TAU2PY" "$@" 8>&-; }
 [ -z "$(git status --porcelain --untracked-files=no)" ] || stop_here "this clone holds uncommitted changes, so its version could not be named"
 COMMIT=$(git rev-parse HEAD)
 if [ -n "${TAKE_OVER:-}" ] && [ "$(cat "$OUT/commit" 2>/dev/null)" = "$TAKE_OVER" ] && [ "$TAKE_OVER" != "$COMMIT" ]; then
-  [ -s "$OUT/retry/traces_sft.jsonl" ] && [ -s "$OUT/retry_ids.txt" ] && [ -s "$OUT/main.jsonl" ] && [ -d "$OUT/pool_0" ] && [ ! -d "$OUT/third" ] || stop_here "$OUT is not in the middle of its second try, nothing to take over"
+  [ -s "$OUT/retry/traces_sft.jsonl" ] && [ -s "$OUT/retry_ids.txt" ] && [ -s "$OUT/main.jsonl" ] && [ -d "$OUT/pool_0" ] && [ ! -d "$OUT/pool_1" ] || stop_here "$OUT is not in the middle of its second or third try, nothing to take over"
   py - "$OUT/pool_0" <<'PY' || stop_here "the pool in $OUT is not the one of this commit"
 import json, os, sys
 from pathlib import Path
@@ -83,11 +83,16 @@ from evaluation.generation_checks import FROZEN_POOL, pool_sha
 sys.exit(os.environ.get("POOL_PROFILE", "full") == "full" and pool_sha(Path(sys.argv[1])) != json.loads(FROZEN_POOL.read_text())["sha256"])
 PY
   [ -f "$OUT/retry/traces_sft.jsonl.done" ] || touch "$OUT/retry/ended_early"
-  echo "$TAKE_OVER" >"$OUT/commit_before"; echo "$COMMIT" >"$OUT/commit"
+  if [ -d "$OUT/third" ]; then      # its finished tickets stay in a folder of their own
+    n=1; while [ -e "$OUT/third_before_$n" ]; do n=$((n + 1)); done
+    touch "$OUT/third/traces_sft.jsonl"; mv "$OUT/third" "$OUT/third_before_$n"
+  fi
+  rm -f "$OUT/third_ids.txt" "$OUT/third.txt"
+  echo "$TAKE_OVER" >>"$OUT/commit_before"; echo "$COMMIT" >"$OUT/commit"
 fi
 [ ! -f "$OUT/commit" ] || [ "$(cat "$OUT/commit")" = "$COMMIT" ] || stop_here "$OUT was started with commit $(cat "$OUT/commit"), now $COMMIT; use another folder (OUT=...)"
 echo "$COMMIT" >"$OUT/commit"
-{ echo "Filling the gaps, commit $COMMIT$([ ! -f "$OUT/commit_before" ] || echo ", second try with $(cat "$OUT/commit_before")")"; echo "started or continued $(date '+%d %b %H:%M')"; } >"$OUT/summary.txt"
+{ echo "Filling the gaps, commit $COMMIT$([ ! -f "$OUT/commit_before" ] || echo ", before: $(tr '\n' ' ' <"$OUT/commit_before")")"; echo "started or continued $(date '+%d %b %H:%M')"; } >"$OUT/summary.txt"
 
 # --- 1. everything that can fail without the GPU, before the wait: whoever starts this is still there to see it -----
 POOL=$OUT/pool_0
@@ -196,6 +201,7 @@ DIRS=()
 if [ -s "$OUT/retry_ids.txt" ]; then generate "RETRY" "$OUT/retry" "$POOL" "$OUT/retry_ids.txt" "$FILL_FLAGS"; DIRS+=("$OUT/retry"); else mkdir -p "$OUT/retry"; : >"$OUT/retry/traces_sft.jsonl"; fi
 py evaluation/rejected_turns.py --short --traces "$OUT/retry/traces_sft.jsonl" >"$OUT/retry_turns.txt" 2>>"$OUT/errors.log" && note "" && head -3 "$OUT/retry_turns.txt" | tee -a "$OUT/summary.txt"
 RETRIES=("$OUT/retry/traces_sft.jsonl")
+for d in "$OUT"/third_before_*/; do [ ! -d "$d" ] || { RETRIES+=("${d}traces_sft.jsonl"); DIRS+=("${d%/}"); }; done
 if [ ! -f "$OUT/third_ids.txt" ]; then
   say "looking for the tickets still missing (CPU)"
   fill rest --retry "${RETRIES[@]}" --ids "$OUT/retry_ids.txt" --out "$OUT/third_ids.part" >"$OUT/third.txt"; mv "$OUT/third_ids.part" "$OUT/third_ids.txt"
