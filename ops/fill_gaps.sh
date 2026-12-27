@@ -46,8 +46,8 @@ if [ "$SPARE_ROUNDS" -le 1 ]; then F=$OUT/${FINAL:-final}; else F=$OUT/${FINAL:-
 FILL_FLAGS=${FILL_FLAGS---turn-resamples 11 --format-help-from 4}
 # 127 tickets of the second try (27 Dec): with the examples 60% instead of 11% valid plans for t_goal_fault_and_driver, 100% instead of
 # 14% for t_goal_ready (few samples); in later turns 2% of 2,492 samples of the tries 5 to 12 passed, at 44% of all samples. Going back
-# a turn, as the search does next, is the better use of the GPU. --order task keeps the order of the list
-THIRD_FLAGS=${THIRD_FLAGS---order task --free-runs 1 --plan-help --plan-resamples 11}
+# a turn, as the search does next, is the better use of the GPU, so it may do this 10 times instead of 8. --order task keeps the order of the list
+THIRD_FLAGS=${THIRD_FLAGS---order task --free-runs 1 --gen-segments 10 --plan-help --plan-resamples 11}
 # new tickets: as in the third try, twins next to each other
 SPARE_FLAGS=${SPARE_FLAGS---free-runs 1 --plan-help --plan-resamples 11}
 FINISH_AT=
