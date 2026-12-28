@@ -367,7 +367,7 @@ What `ops/traj_sft_pipeline.sh` launches:
 | Batch | micro **8** × accum **2** = **eff. 16** | micro 16 was tested → *slower* (padding/saturation) |
 | Epochs | **3**, cosine, lr 2e-4, warmup 3 % | capped mix has fewer steps/epoch; checkpoint-selection picks the best of ep1–3 |
 | Speed | **FA2** + **Liger** (fused CE) + `group_by_length` | Liger is **required** for micro > 4 @ 12k (removes the 55 GB fp32 logit tensor) |
-| Regularization | **NEFTune α=5** | noisy input embeddings, train-time only ([arXiv:2310.05914](https://arxiv.org/abs/2310.05914)) |
+| Regularization | LoRA dropout 0.05, no NEFTune | reasons and sources: docs/sft-training.md, section 2 |
 | Eval | held-out val + `eval_steps 300` | overfit diagnostic only — the real judge is the rollout `verified_yield` |
 
 ## Training recipe (Stage 2)

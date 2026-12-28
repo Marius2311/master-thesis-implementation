@@ -87,8 +87,8 @@ def test_loss_at_the_trained_positions_equals_the_usual_loss(work):
 
 def test_training_is_the_same_with_another_split_and_after_a_restart(work):
     base = ("--config", str(work / "no_dropout.yaml"), "--epochs", "2", "--save-epoch-adapters")
-    runs = {"whole": ("--micro-batch", "1", "--grad-accum", "4", "--neftune", "5", "--config", "config/pipeline_config.yaml"),
-            "split": ("--micro-batch", "1", "--grad-accum", "4", "--neftune", "5", "--config", "config/pipeline_config.yaml", "--save-steps", "3")}
+    runs = {"whole": ("--micro-batch", "1", "--grad-accum", "4", "--config", "config/pipeline_config.yaml"),
+            "split": ("--micro-batch", "1", "--grad-accum", "4", "--config", "config/pipeline_config.yaml", "--save-steps", "3")}
     for name, flags in runs.items():
         extra = ("--save-steps", "3") if name == "whole" else ("--interrupt-at", "8")
         r = train(work, name, *base, "--val-file", str(work / "val.jsonl"), *flags, *extra)
@@ -109,7 +109,7 @@ def test_training_is_the_same_with_another_split_and_after_a_restart(work):
 def test_kept_layers_change_the_time_and_not_the_result(work):
     # with dropout and noise, as in the real training; 32,768 / length: 1 keeps every layer of these short examples
     for name, keep in (("keep0", "0"), ("keep1", "1")):
-        r = train(work, name, "--epochs", "1", "--micro-batch", "1", "--grad-accum", "4", "--neftune", "5", "--keep-layers", keep)
+        r = train(work, name, "--epochs", "1", "--micro-batch", "1", "--grad-accum", "4", "--keep-layers", keep)
         assert r.returncode == 0 and f"keep_layers={keep}" in r.stderr, r.stderr[-3000:]
     assert distance(adapter(work / "keep0"), adapter(work / "keep1")) == 0
 

@@ -61,7 +61,7 @@ data:
 
 # -----------------------------------------------------------------------------
 # TRAINING (SFT). train_traj.py reads training.lora.* and the four hyperparameters below; ops/sft_run.sh (H100) sets the split of
-# the 16 examples per step (micro-batch 1), NEFTune and the epochs. Spec: docs/sft-training.md.
+# the 16 examples per step (micro-batch 1) and the epochs. Spec: docs/sft-training.md.
 # -----------------------------------------------------------------------------
 training:
   # LoRA hyperparameters

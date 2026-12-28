@@ -116,7 +116,7 @@ KEEP=0        # layers that are not computed twice; changes the speed, not the r
 train() {     # train FOLDER [flags]
   local dir=$1; shift; gpu_free
   "$PY" training_pipeline/train_traj.py --data "$DATA/${VARIANT}_train.jsonl" --model "$STUDENT" --out "$dir" --seed "$SEED" \
-    --micro-batch 1 --grad-accum 16 --neftune 5 --hw-profile h100 --no-mlflow --keep-layers "$KEEP" "$@" >>"$LOG" 2>&1 8>&- 9>&-
+    --micro-batch 1 --grad-accum 16 --hw-profile h100 --no-mlflow --keep-layers "$KEEP" "$@" >>"$LOG" 2>&1 8>&- 9>&-
 }
 serve() {     # serve FOLDER: the same server flags as ops/generate_sft.sh
   gpu_free

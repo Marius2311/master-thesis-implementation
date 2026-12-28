@@ -20,7 +20,7 @@ Assistant turns BEFORE the last user message are masked too (the template render
 
 Usage (needs torch, transformers and peft: requirements/sft.lock.txt):
     PYTHONPATH=. python training_pipeline/train_traj.py --data SFT/full_train.jsonl --val-file SFT/full_val.jsonl \\
-        --model Qwen/Qwen3-4B --out RUN --epochs 3 --micro-batch 1 --grad-accum 16 --neftune 5 --save-epoch-adapters
+        --model Qwen/Qwen3-4B --out RUN --epochs 3 --micro-batch 1 --grad-accum 16 --save-epoch-adapters
 """
 
 import argparse
