@@ -6,6 +6,8 @@ Short tables for ops/rl_run.sh:
     rl_stats.py memory RUN                result of rl_loop.py --stress
     rl_stats.py served RUN                do the attempts of step 2 and later come from the updated model? Fails if not
     rl_stats.py compare POOL BEFORE AFTER two runs on the same dev tasks: difference with a 95% interval (paired, twins kept together)
+    rl_stats.py speed RUN [RUN...]        the same step with several numbers of attempts at a time (folders end with it) -> last line: the one to use
+    rl_stats.py load FILE                 GPU load from the log of nvidia-smi
     rl_stats.py estimate RUN RUN --dev-seconds S --dev-runs N --pool POOL        hours of one real run, from the first step of each test run
 """
 
@@ -77,6 +79,33 @@ def compare(pool: Path, before: Path, after: Path, draws: int = 10_000) -> None:
         print(f"    {name}: {100 * sum(x for x, _ in d) / len(both):+.1f} points [{100 * means[int(0.025 * draws)]:+.1f}, {100 * means[int(0.975 * draws) - 1]:+.1f}]")
 
 
+def speed(runs: list[Path], gain: float = 0.10) -> None:
+    """More attempts at a time do not change what is computed. The first run is the setting so far; another one must be clearly faster."""
+    sec = {}
+    for run in runs:
+        r = rows(run)[0]
+        sec[int(run.name.rsplit("_", 1)[1])] = r["attempt_seconds"]
+        print(f"  {run.name.rsplit('_', 1)[1]} attempts at a time: {r['attempt_seconds']:.0f} s for the attempts, {r['update_seconds']:.0f} s for the update, "
+              f"solved {r['solved']:.1%}")
+    first, fastest = next(iter(sec)), min(sec, key=sec.get)
+    print(fastest if sec[fastest] <= (1 - gain) * sec[first] else first)
+
+
+def load_of_gpu(file: Path) -> None:
+    """The server holds most of the memory while it is awake, so the memory tells attempts and update apart."""
+    rs = []
+    for line in file.read_text(encoding="utf-8").splitlines():
+        try:
+            _, load_, watt, mib = line.split(",")
+            rs.append([float(load_), float(watt), float(mib)])
+        except ValueError:
+            pass
+    for name, part in (("server awake (attempts, dev)", [r for r in rs if r[2] >= 50_000]), ("update, loading", [r for r in rs if r[2] < 50_000])):
+        if part:
+            mean = [sum(c) / len(part) for c in zip(*part)]
+            print(f"  GPU, {name}: {len(part) / len(rs):.0%} of the time, load {mean[0]:.0f}%, {mean[1]:.0f} W")
+
+
 def estimate(a: argparse.Namespace) -> None:
     s = load("sft_rl")[0]
     n_dev = len(json.loads((a.pool / "split_tasks.json").read_text(encoding="utf-8"))["dev"])
@@ -91,6 +120,10 @@ def estimate(a: argparse.Namespace) -> None:
 if __name__ == "__main__":
     if sys.argv[1] in ("steps", "memory", "served"):
         {"steps": steps, "memory": memory, "served": served}[sys.argv[1]](Path(sys.argv[2]))
+    elif sys.argv[1] == "speed":
+        speed([Path(x) for x in sys.argv[2:]])
+    elif sys.argv[1] == "load":
+        load_of_gpu(Path(sys.argv[2]))
     elif sys.argv[1] == "compare":
         compare(*map(Path, sys.argv[2:5]))
     else:

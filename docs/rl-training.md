@@ -13,6 +13,7 @@ GRPO training of the primary student (Qwen3-4B) in the environment of the custom
 - Both need the environment of the SFT (`ops/sft_run.sh prep`) and, except for `rl_only`, the finished SFT model of the same seed. The test uses seed 42.
 - Both take the lock `/data/msc/gpu.lock` and look for it every 2 s; the queued SFT runs look every 30 s, so a waiting RL test most likely goes in between two of them. Not guaranteed.
 - `ops/rl_queue.sh` waits until the tmux sessions of the SFT have ended. It first measures the untrained model on dev (`rl_run.sh base`), continues a stopped run once, then goes on with the next. `touch /data/msc/rl/skip_rl_only` leaves out the RL-only runs that have not started. State: `/data/msc/rl/queue.txt`.
+- Before that, `rl_run.sh speed` runs the same step with 48, 96 and 128 attempts at a time (about 40 minutes); all later runs use the fastest if it is at least 10% faster than 48. This changes only the speed: the attempts are the same up to rounding. The load of the card is recorded every 10 s in `/data/msc/rl/gpu_*.csv` and summarized in each summary.
 - Each summary compares the chosen step with the model the run started from on the same dev tasks (paired bootstrap, 95% interval).
 - `train` is refused until `test` has passed. A test of an earlier commit counts if nothing changed that runs on the GPU or decides about its memory; the number of steps, the tickets per step and their order may change. The same command continues after a stop: complete steps and finished attempts are kept.
 - Results: `/data/msc/rl/summary_*.txt`; attempts of every step: `/data/msc/rl/<condition>_s<seed>/run/steps/<step>/episodes.jsonl`; the chosen adapter: `run/selected`, on top of `/data/msc/rl/start_<variant>_s<seed>` (rl_only: on top of the untrained model).
@@ -46,8 +47,9 @@ Decisions inside:
 | `react_twins`, `react_clean` | SFT on ReAct demonstrations | outcome; `react_clean` replaces every manipulated ticket by a clean one |
 
 - **Decided by Marius (2026-12-29):** the same RL tickets for all conditions; the checkpoint with the highest task success on dev; SFT + RL starts from the selected SFT epoch of the same seed; own loop instead of verl; three seeds for `rl_only` and `sft_rl`, one for each ablation.
+- **Decided by Marius (2026-12-29, before the first RL result):** 64 update steps. The checkpoint: task success on dev first; among all checkpoints at most 1 point below the best one, the highest mean reward on dev. The same rule for SFT and RL; the queued SFT scripts still choose by task success alone, so `ops/rl_run.sh` applies the rule again to the SFT epochs and says so if the result differs.
 - **Decided by Marius (2026-12-29):** every ticket equally often. A run that prefers half-solved tickets may follow at the very end as an outlook; nothing is built for it.
-- The order of the tickets depends only on the seed. Templates, and within them the kinds of deviation, are spread evenly, so a run that uses only a part of the tickets still covers the templates in proportion (idea from Marius's question of 29 Dec 2026). Twins are always in the same step. 40 steps x 16 = 640 ticket visits of 1,218, so about half of the tickets are used once and none twice.
+- The order of the tickets depends only on the seed. Templates, and within them the kinds of deviation, are spread evenly, so a run that uses only a part of the tickets still covers the templates in proportion (idea from Marius's question of 29 Dec 2026). Twins are always in the same step. 64 steps x 16 = 1,024 of the 1,218 tickets are used once and none twice.
 
 ## 4. Settings and sources
 
@@ -55,7 +57,7 @@ The values are the provisional ones of the thesis table and were compared with p
 
 | Source | Model, task | Trained | Learning rate | Tickets x attempts, steps | KL | Sampling |
 |---|---|---|---|---|---|---|
-| **ours** | Qwen3-4B, tool use | LoRA 16 / 32 | 2e-5 | 16 x 8, 40 | 0.01 | T 1.0, top-p 0.95, top-k 20 |
+| **ours** | Qwen3-4B, tool use | LoRA 16 / 32 | 2e-5 | 16 x 8, 64 | 0.01 | T 1.0, top-p 0.95, top-k 20 |
 | 2610.24294, A.2, A.6 | Qwen3.5-4B and 2B, tau2 retail | LoRA 32 | 3e-5 | 8 x 8, 80 | 0.005 | not stated |
 | 2610.28409, F.6 | Qwen3.5-4B, multi-turn agent, Dr. GRPO | all weights | 3e-6 | 32 x 8, 80 | none | T 1.0, no cut |
 | 2605.17877 | Qwen2.5-7B, multi-turn agent | LoRA 16 | 3e-7 | group of 4, 500 | 0.01 | not checked |
@@ -63,9 +65,9 @@ The values are the provisional ones of the thesis table and were compared with p
 | 2609.17848, A.3 | Qwen3 0.6B-32B, tool calls | not stated for RL | 1e-6 | 256 x 8, 2 epochs | 0.001 | not checked |
 | 2503.20783, G | math | all weights | 1e-6 | group of 8 | none | T 1.0, no cut |
 
-- Closest match: 2610.24294, with LoRA on a 4B model and the same kind of task. Both use 5,120 attempts in total (80 x 64 and 40 x 128). It also saves candidates at fixed steps and chooses one on validation tasks.
+- Closest match: 2610.24294, with LoRA on a 4B model and the same kind of task. It uses 5,120 attempts in total (80 x 64), we 8,192 (64 x 128). It also saves candidates at fixed steps and chooses one on validation tasks.
 - LoRA needs about ten times the learning rate of full training, and a rank as low as 1 matches full training in RL (Schulman et al. 2025, "LoRA Without Regret", a blog article, not peer-reviewed). This puts 2e-5 between ten times 1e-6 and ten times 3e-6.
-- **Against our values:** 2605.17877 uses a rate 67 times lower, for many more steps. 40 steps are fewer than in all of these papers, so a run may end before the reward stops rising; the reward over the steps in the summary shows it.
+- **Against our values:** 2605.17877 uses a rate 67 times lower, for many more steps. 64 steps are fewer than in most of these papers, so a run may end before the reward stops rising; the reward over the steps in the summary shows it.
 - These numbers were read with an automatic page reader, not by hand. Check them in the PDFs before they are cited.
 
 ## 5. What was tested where

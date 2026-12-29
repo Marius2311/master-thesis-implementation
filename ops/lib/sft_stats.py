@@ -8,7 +8,9 @@ Short tables for ops/sft_run.sh (SFT environment):
                                           or nothing is gained
     sft_stats.py batch RUN1 RUN2          one and two examples of the same length at a time
     sft_stats.py dev POOL FILE [FILE...]  solved, format-valid and mean reward per run on dev
-    sft_stats.py best FILE [FILE...]      the run with the highest task success; if equal, the earlier epoch
+    sft_stats.py best [--within 0.01] FILE [FILE...]
+                                          the run with the highest task success; if equal, the earlier epoch. --within: of all runs that are
+                                          at most this far below the highest, the one with the highest mean reward
     sft_stats.py estimate ...             hours of the real training, from the speed of the short one
 """
 
@@ -87,10 +89,18 @@ def dev(pool: Path, files: list[str]) -> None:
               f"format-valid {mean('format_valid'):.1%}, mean check score {mean('check_score'):.3f}, mean reward {mean('combined_reward'):.3f}")
 
 
-def best(files: list[str]) -> None:
-    """The rule for the checkpoint, the same for every condition, fixed before the first run on dev (Methodology, model selection)."""
+def best(files: list[str], within: float = 0.0) -> None:
+    """The rule for the checkpoint, the same for every condition, fixed before the first run on dev (Methodology, model selection).
+    within = 0.01 was decided by Marius on 29 Dec 2026, before the first RL result: a smaller difference in task success is chance, so format
+    and checks decide, which the mean reward contains."""
     solved = {Path(f).stem: sum((r.get("score") or {}).get("score") == 1.0 for r in rows(f)) / len(rows(f)) for f in files}
-    print(max(sorted(solved, key=lambda n: int(n.rsplit("ep", 1)[1])), key=solved.get))
+    order = sorted(solved, key=lambda n: int(n.rsplit("ep", 1)[1]))
+    if within:
+        reward = {Path(f).stem: sum((r.get("score") or {}).get("combined_reward") or 0 for r in rows(f)) / len(rows(f)) for f in files}
+        order = [n for n in order if solved[n] >= max(solved.values()) - within - 1e-9]
+        print(max(order, key=reward.get))
+    else:
+        print(max(order, key=solved.get))
 
 
 def estimate(a: argparse.Namespace) -> None:
@@ -115,7 +125,8 @@ if __name__ == "__main__":
     elif sys.argv[1] in ("layers", "faster", "batch"):
         {"layers": layers, "faster": faster, "batch": batch}[sys.argv[1]](Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1] == "best":
-        best(sys.argv[2:])
+        within = float(sys.argv[3]) if sys.argv[2] == "--within" else 0.0
+        best(sys.argv[4 if within else 2:], within)
     elif sys.argv[1] == "dev":
         dev(Path(sys.argv[2]), sys.argv[3:])
     else:

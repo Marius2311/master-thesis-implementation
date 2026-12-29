@@ -2,7 +2,7 @@
 # All RL runs one after the other on the H100, after the queued SFT runs (docs/rl-training.md, section 1). Start it in tmux:
 #   STEPS=64 bash ops/rl_queue.sh        STEPS: number of updates, the same for every run; a later start with another number is refused
 # - waits until the tmux sessions of the SFT (SFT_SESSIONS) have ended; until then it only looks every minute and touches nothing
-# - RUNS: "base" = the untrained model on dev; else condition:seed. A run that stops is continued once, then the next one follows
+# - RUNS: "speed" = how many attempts at a time are fastest; "base" = the untrained model on dev; else condition:seed. A run that stops is continued once, then the next one follows
 # - a run whose SFT model is missing is skipped, and tried once more at the end
 # - the same command continues the queue after a stop; finished runs are skipped
 #   touch /data/msc/rl/skip_rl_only      leaves out all RL-only runs that have not started (also skip_rl_only_s43 for a single run)
@@ -10,7 +10,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 export B=${B:-/data/msc}; export OUT=${OUT:-$B/rl} SFT=${SFT:-$B/sft} STEPS=${STEPS:?number of updates, for example STEPS=64}
-RUNS=${RUNS:-base sft_rl:42 rl_only:42 sft_rl:43 rl_only:43 sft_rl:44 rl_only:44 no_self_caused:42}
+RUNS=${RUNS:-speed base sft_rl:42 rl_only:42 sft_rl:43 rl_only:43 sft_rl:44 rl_only:44 no_self_caused:42}
 SFT_SESSIONS=${SFT_SESSIONS:-sfttrain sftnext sftthird} WAIT=${WAIT:-60}
 mkdir -p "$OUT"
 exec 7>"$OUT/.lock_queue"; flock -n 7 || { echo "the queue is already active, see $OUT/queue.txt"; exit 1; }
@@ -26,10 +26,10 @@ if running; then log "waiting for the end of the SFT runs"; while running; do sl
 
 one() {       # one RUN -> 2: its SFT model is missing
   local c=${1%%:*} s=${1##*:} name from
-  if [ "$1" = base ]; then name=base; else name=${c}_s$s; fi
+  if [ "$1" = base ] || [ "$1" = speed ]; then name=$1; else name=${c}_s$s; fi
   finished "$name" && { log "$name: already finished"; return 0; }
   [ ! -e "$OUT/skip_$name" ] && [ ! -e "$OUT/skip_$c" ] || { log "$name: left out on request"; return 0; }
-  if [ "$1" != base ]; then
+  if [ "$name" != base ] && [ "$name" != speed ]; then
     from=$(sed -n "s/^  $c: *{start: *\([a-z_]*\),.*/\1/p" config/rl.yaml)
     [ -n "$from" ] || { log "$name: unknown condition"; return 1; }
     [ "$from" = base ] || [ -e "$SFT/${from}_s$s/run/selected/adapter_config.json" ] || { log "$name: skipped, $SFT/${from}_s$s/run/selected is missing"; return 2; }
@@ -37,7 +37,7 @@ one() {       # one RUN -> 2: its SFT model is missing
   local try
   for try in 1 2; do
     log "$name: started$([ $try = 1 ] || echo ' again')"
-    if [ "$1" = base ]; then bash ops/rl_run.sh base 7>&-; else CONDITION=$c SEED=$s bash ops/rl_run.sh train 7>&-; fi && finished "$name" && { log "$name: finished"; return 0; }
+    if [ "$1" = base ] || [ "$1" = speed ]; then bash ops/rl_run.sh "$1" 7>&-; else CONDITION=$c SEED=$s bash ops/rl_run.sh train 7>&-; fi && finished "$name" && { log "$name: finished"; return 0; }
     log "$name: stopped ($(grep '^STOPPED' "$OUT/summary_$name.txt" 2>/dev/null | tail -1 | cut -c1-250))"
   done
   return 1

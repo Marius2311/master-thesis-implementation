@@ -7,9 +7,10 @@
 #   CONDITION=sft_rl SEED=42 bash ops/rl_run.sh train
 #                                the real training, then every saved model on the dev tasks. Refused until the test has passed, with this commit or
 #                                with one that runs the same on the GPU (same_on_gpu below)
+#                                CONDITION: rl_only | sft_rl | outcome_only | no_self_caused | react_twins | react_clean (config/rl.yaml)
 #                                STEPS: number of updates, default in config/rl.yaml
 #   bash ops/rl_run.sh base      the untrained model on all dev tasks, the reference of RL without SFT
-#                                CONDITION: rl_only | sft_rl | outcome_only | no_self_caused | react_twins | react_clean (config/rl.yaml)
+#   bash ops/rl_run.sh speed     the same RL step with 48, 96 and 128 attempts at a time; the later runs use the fastest (file $OUT/concurrency)
 # Start both in tmux. They wait for the lock /data/msc/gpu.lock, which the SFT also uses, and until no other program uses the card.
 # Needs the SFT environment (ops/sft_run.sh prep) and, except for rl_only, the finished SFT model of the same seed (test: seed 42).
 # The same command continues after a stop.
@@ -21,10 +22,12 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 MODE=${1:-}
-case "$MODE" in test|train|base) ;; *) sed -n '3,23p' "$0"; exit 2 ;; esac
+case "$MODE" in test|train|base|speed) ;; *) sed -n '3,25p' "$0"; exit 2 ;; esac
 export B=${B:-/data/msc}
 OUT=${OUT:-$B/rl} SFT=${SFT:-$B/sft} POOL=${POOL:-$B/fill/pool_0}
-SEED=${SEED:-42} POLL=${POLL:-2} CONCURRENCY=${CONCURRENCY:-48}
+SEED=${SEED:-42} POLL=${POLL:-2} CONCURRENCY=${CONCURRENCY:-$(cat "$OUT/concurrency" 2>/dev/null || echo 48)}
+WITHIN=0.01      # rule for the checkpoint, see best() in ops/lib/sft_stats.py
+[ "$MODE" = speed ] && CONDITION=sft_rl SEED=42
 [ "$MODE" = test ] && CONDITION=sft_rl SEED=42
 [ "$MODE" = base ] && CONDITION=rl_only SEED=0
 CONDITION=${CONDITION:?name the condition, for example CONDITION=sft_rl}
@@ -111,7 +114,11 @@ for p in $(pgrep -f "^[^ ]*python[^ ]* [^ ]*vllm[^ ]* serve ($STUDENT|$OUT/)[^ ]
   say "ending a server that an earlier RL run left behind (process $p)"; g=$(ps -o pgid= -p "$p" | tr -d ' ')
   kill -TERM -- "-$g" 2>/dev/null; sleep 5; kill -KILL -- "-$g" 2>/dev/null
 done
-VLLM_PID="" LOOP_PID=""
+VLLM_PID="" LOOP_PID="" SMI_PID=""
+if command -v nvidia-smi >/dev/null; then      # the load over the whole run, one line every 10 s
+  nvidia-smi --query-gpu=timestamp,utilization.gpu,power.draw,memory.used --format=csv,noheader,nounits -l 10 >>"$OUT/gpu_$NAME.csv" 2>/dev/null 8>&- 9>&- &
+  SMI_PID=$!
+fi
 stop_all() {
   if [ -n "$LOOP_PID" ]; then kill -TERM "$LOOP_PID" 2>/dev/null; wait "$LOOP_PID" 2>/dev/null; LOOP_PID=""; fi      # it stops its server itself
   [ -n "$VLLM_PID" ] || return 0
@@ -119,7 +126,8 @@ stop_all() {
   for _ in $(seq 30); do kill -0 "$VLLM_PID" 2>/dev/null || break; sleep 2; done
   kill -KILL -- "-$VLLM_PID" 2>/dev/null; VLLM_PID=""
 }
-trap stop_all EXIT
+trap 'stop_all; [ -z "$SMI_PID" ] || kill "$SMI_PID" 2>/dev/null' EXIT
+gpu_note() { [ ! -s "$OUT/gpu_$NAME.csv" ] || "$TAU2PY" ops/lib/rl_stats.py load "$OUT/gpu_$NAME.csv" 2>>"$LOG" | tee -a "$SUM"; }
 trap 'exit 143' TERM HUP INT
 rl() {        # rl CONDITION MODEL FOLDER [flags]; the vLLM of the loop sleeps during the updates
   local rc; gpu_free
@@ -159,20 +167,24 @@ if [ "$MODE" = base ]; then
     dev_run "$STUDENT" base "$OUT/base/dev_ep0.jsonl" ${DEV_FLAGS:-} || fail "the dev run failed; the same command repeats it"
     stop_all; touch "$OUT/base/dev_ep0.jsonl.done"
   fi
-  dev_stats "$OUT/base/dev_ep0.jsonl"
+  dev_stats "$OUT/base/dev_ep0.jsonl"; gpu_note
   note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"; exit 0
 fi
 
 # --- the model the RL starts from --------------------------------------------------------------------
 if [ "$FROM" = base ]; then START=$STUDENT; else
   START=$OUT/start_${FROM}_s$SEED
-  say "merging the SFT model $(readlink "$SELECTED") of seed $SEED"
+  # the SFT scripts that are already queued choose by task success alone; here the rule of 29 Dec applies to the SFT too
+  by_rule=$("$PY" ops/lib/sft_stats.py best --within "$WITHIN" "$SFT/${FROM}_s$SEED"/dev_ep*.jsonl 2>>"$LOG") || stop_here "no results of the SFT epochs on dev in $SFT/${FROM}_s$SEED"
+  [ "$(readlink "$SELECTED")" = "${by_rule#dev_}" ] || note "NOTE: the SFT script chose $(readlink "$SELECTED"), the rule with the reward within 1 point chooses ${by_rule#dev_}, which is used"
+  SELECTED=$SFT/${FROM}_s$SEED/run/${by_rule#dev_}; [ -s "$SELECTED/adapter_config.json" ] || stop_here "missing: $SELECTED"
+  say "merging the SFT model $(basename "$SELECTED") of seed $SEED"
   merge "$SELECTED/" "$START" || fail "the SFT model could not be merged"
   # the SFT must not have been repeated since the merge
   sum=$(sha256sum "$SELECTED/adapter_model.safetensors" | cut -c1-16)
   [ -f "$START/adapter_sha" ] || echo "$sum" >"$START/adapter_sha"
   [ "$(cat "$START/adapter_sha")" = "$sum" ] || stop_here "$START was made from another SFT model; move it and the runs that used it away"
-  note "starting model: SFT $(readlink "$SELECTED"), adapter $sum"
+  note "starting model: SFT $(basename "$SELECTED"), adapter $sum"
 fi
 
 # --- test ------------------------------------------------------------------------------------------
@@ -205,6 +217,21 @@ if [ "$MODE" = test ]; then
   note "TEST PASSED $(date '+%d %b %H:%M'), $((($(date +%s) - t_all) / 60)) minutes on the GPU"; say "TEST PASSED, send back $SUM"; exit 0
 fi
 
+# --- speed -----------------------------------------------------------------------------------------
+if [ "$MODE" = speed ]; then
+  T=$OUT/speed; rm -rf "$T" "$OUT/concurrency"; runs=()
+  for n in ${SPEEDS:-48 96 128}; do
+    say "one RL step with $n attempts at a time"
+    CONCURRENCY=$n; rl sft_rl "$START" "$T/at_$n" --steps 1 || { [ ${#runs[@]} -gt 0 ] || fail "the step failed"; note "$n attempts at a time failed, not used"; continue; }
+    runs+=("$T/at_$n")
+  done
+  out=$("$TAU2PY" ops/lib/rl_stats.py speed "${runs[@]}" 2>>"$LOG") || fail "the times are not usable"
+  note "$(sed '$d' <<<"$out")"
+  for n in "${runs[@]}"; do note "  ${n##*_}: $(grep -o 'Running: [0-9]* reqs.*KV cache usage: [0-9.]*%' "$n/vllm.log" | sort -t: -k4 -n | tail -1)"; done
+  tail -1 <<<"$out" >"$OUT/concurrency"; note "used from now on: $(cat "$OUT/concurrency") attempts at a time"
+  gpu_note; note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"; exit 0
+fi
+
 # --- train -----------------------------------------------------------------------------------------
 [ -z "${STEPS:-}" ] || [ $((STEPS % $("$TAU2PY" -c 'from training_pipeline.rl_core import load; print(load("rl_only")[0]["save_every"])'))) = 0 ] || stop_here "STEPS=$STEPS: the last step has to be a saved one"
 R=$OUT/$NAME; mkdir -p "$R"; echo "$COMMIT" >>"$R/commits.txt"
@@ -225,9 +252,10 @@ for a in "$R"/run/steps/*/adapter; do
   rm -rf "$R/merged_ep$n"        # 8 GB; serving/merge_adapter.py makes it again from $START and the adapter
 done
 note "ep = after this many steps"; dev_stats "$R"/dev_ep*.jsonl
-best=$("$PY" ops/lib/sft_stats.py best "$R"/dev_ep*.jsonl) || stop_here "no step could be chosen"
+best=$("$PY" ops/lib/sft_stats.py best --within "$WITHIN" "$R"/dev_ep*.jsonl) || stop_here "no step could be chosen"
 ln -sfn "steps/$(printf %04d "${best#dev_ep}")/adapter" "$R/run/selected"
-[ "$FROM" = base ] && before=$OUT/base/dev_ep0.jsonl || before=$SFT/${FROM}_s$SEED/dev_$(readlink "$SELECTED").jsonl
+[ "$FROM" = base ] && before=$OUT/base/dev_ep0.jsonl || before=$SFT/${FROM}_s$SEED/dev_$(basename "$SELECTED").jsonl
 if [ -s "$before" ]; then stats compare "$POOL" "$before" "$R/$best.jsonl"; else note "no comparison with the starting model, missing: $before"; fi
-note "chosen: step ${best#dev_ep}, the highest task success on dev; adapter: $R/run/selected (on top of $START)"
+note "chosen: step ${best#dev_ep}, the highest reward among the steps at most 1 point below the best task success on dev; adapter: $R/run/selected (on top of $START)"
+gpu_note
 note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"
