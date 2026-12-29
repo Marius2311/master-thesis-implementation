@@ -63,7 +63,7 @@ unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE TRANSFORMERS_CACHE AGENT_SETUP
 for f in "$TAU2PY" "$VLLM_BIN" "$PY"; do [ -x "$f" ] || stop_here "missing: $f"; done
 [ -n "${SFT_PY:-}" ] || cmp -s requirements/sft.lock.txt "$SFT/venv/ok" || stop_here "the SFT environment is not the one of this version: bash ops/sft_run.sh prep"
 for f in tasks.json answer_keys.json split_tasks.json db.json; do [ -s "$POOL/$f" ] || stop_here "missing: $POOL/$f"; done
-free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge 25 ] || stop_here "only $free GB free in $OUT, 25 needed"      # two merged models of 8 GB and about 3 GB of the run
+free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge 25 ] || stop_here "only $free GB free in $OUT, 25 needed"      # a starting model of 8 GB, about 3 GB of the run, and a reserve
 # The test counts for a later commit too, as long as nothing changed that runs on the GPU or decides about its memory. Free to change: number of
 # steps, tickets per step, order of the tickets, texts, evaluation of the numbers (all tested on the CPU).
 same_on_gpu() {
@@ -158,6 +158,24 @@ dev_run() {   # dev_run MODEL NAME OUTPUT [flags]: one attempt per dev task, exa
 stats() { "$TAU2PY" ops/lib/rl_stats.py "$@" 2>>"$LOG" | tee -a "$SUM" || { tail -3 "$LOG"; stop_here "rl_stats.py $1: $(tail -1 "$LOG")"; }; }
 dev_stats() { "$PY" ops/lib/sft_stats.py dev "$POOL" "$@" 2>>"$LOG" | tee -a "$SUM" || stop_here "the numbers on dev are not usable: $(tail -1 "$LOG")"; }
 fail() { tail -5 "$LOG"; stop_here "$1: $(grep -v '^ *$' "$LOG" | tail -1 | cut -c1-300)"; }
+# An RL adapter is never merged for an evaluation: the weights of the starting model lie on the grid of bfloat16, and rounding to it again undoes most of
+# a small update (docs/rl-training.md, section 4). It is loaded next to the starting model instead, with the calls of training_pipeline/rl_loop.py.
+serve_start() {     # the server of serve(), which also takes adapters
+  gpu_free
+  VLLM_ALLOW_RUNTIME_LORA_UPDATING=True VLLM_WORKER_MULTIPROC_METHOD=spawn setsid "$VLLM_BIN" serve "$START" --dtype bfloat16 --served-model-name "$START" --max-model-len 32768 \
+    --gpu-memory-utilization 0.85 --max-num-seqs "$CONCURRENCY" --host 127.0.0.1 --port "$PORT" --enable-lora --max-lora-rank "$RANK" >>"$OUT/vllm_$NAME.log" 2>&1 </dev/null 8>&- 9>&- &
+  VLLM_PID=$!
+  for _ in $(seq 180); do
+    curl -sf -m 10 "localhost:$PORT/health" >/dev/null 2>&1 && return 0
+    kill -0 "$VLLM_PID" 2>/dev/null || break; sleep "${SERVE_POLL:-5}"
+  done
+  tail -5 "$OUT/vllm_$NAME.log"; return 1
+}
+adapter() {   # adapter load NAME FOLDER | adapter unload NAME: every adapter has a name of its own, because vLLM keeps computed prompts per name
+  local body="{\"lora_name\": \"$2\"${3:+, \"lora_path\": \"$(readlink -f "${3:-.}")\"}}"
+  curl -sf -m 600 -H 'Content-Type: application/json' -d "$body" "localhost:$PORT/v1/$1_lora_adapter" >>"$LOG" 2>&1
+}
+RANK=$("$TAU2PY" -c 'from training_pipeline.rl_core import load; print(load("rl_only")[0]["lora"]["r"])' 2>>"$LOG") || stop_here "config/rl.yaml cannot be read"
 
 # --- base ------------------------------------------------------------------------------------------
 if [ "$MODE" = base ]; then
@@ -203,17 +221,15 @@ if [ "$MODE" = test ]; then
   say "3/5 one full step without SFT"
   rl rl_only "$STUDENT" "$T/rl_only" --steps 1 || fail "3/5 the training failed"
   stats steps "$T/rl_only"; note "3/5 passed"
-  say "4/5 merging and serving the trained model"
-  merge "$T/sft_rl/steps/0003/adapter" "$T/merged" || fail "4/5 the merge failed"
-  serve "$T/merged" || stop_here "4/5 vLLM cannot serve the merged model"
+  say "4/5 serving the trained model"
+  serve_start && adapter load rl-test "$T/sft_rl/steps/0003/adapter" || stop_here "4/5 vLLM cannot serve the trained model"
   note "4/5 passed"
   say "5/5 48 dev tasks"
-  t0=$(date +%s); dev_run "$T/merged" rl-test "$T/dev_ep3.jsonl" --stratify --n-tasks 48 || fail "5/5 the run on dev failed"
+  t0=$(date +%s); dev_run rl-test rl-test "$T/dev_ep3.jsonl" --stratify --n-tasks 48 || fail "5/5 the run on dev failed"
   t1=$(date +%s); stop_all
   dev_stats "$T/dev_ep3.jsonl"; note "5/5 passed"
   stats estimate "$T/sft_rl" "$T/rl_only" --dev-seconds "$((t1 - t0))" --dev-runs 48 --pool "$POOL"
   note "messages about the server: $(grep -c 'server is restarted for every step' "$LOG") times without sleeping, $(grep -c 'are repeated after a failure' "$LOG") failures"
-  rm -rf "$T/merged"
   echo "$COMMIT" >"$OUT/test_passed"
   note "TEST PASSED $(date '+%d %b %H:%M'), $((($(date +%s) - t_all) / 60)) minutes on the GPU"; say "TEST PASSED, send back $SUM"; exit 0
 fi
@@ -246,12 +262,12 @@ for a in "$R"/run/steps/*/adapter; do
   n=$((10#$(basename "$(dirname "$a")"))); [ $((n % every)) = 0 ] || continue
   [ -f "$R/dev_ep$n.jsonl.done" ] && continue
   say "the model after step $n on all dev tasks"
-  merge "$a" "$R/merged_ep$n" || fail "merging step $n failed"
-  serve "$R/merged_ep$n" || stop_here "vLLM cannot serve step $n"
-  dev_run "$R/merged_ep$n" "$NAME-step$n" "$R/dev_ep$n.jsonl" ${DEV_FLAGS:-} || fail "the dev run of step $n failed; the same command repeats it"
-  stop_all; touch "$R/dev_ep$n.jsonl.done"
-  rm -rf "$R/merged_ep$n"        # 8 GB; serving/merge_adapter.py makes it again from $START and the adapter
+  [ -n "$VLLM_PID" ] || serve_start || stop_here "vLLM cannot serve $START"
+  adapter load "$NAME-step$n" "$a" || stop_here "vLLM cannot load the adapter of step $n"
+  dev_run "$NAME-step$n" "$NAME-step$n" "$R/dev_ep$n.jsonl" ${DEV_FLAGS:-} || fail "the dev run of step $n failed; the same command repeats it"
+  touch "$R/dev_ep$n.jsonl.done"; adapter unload "$NAME-step$n" || stop_all      # a new server for the next one
 done
+stop_all
 note "ep = after this many steps"; dev_stats "$R"/dev_ep*.jsonl
 best=$("$PY" ops/lib/sft_stats.py best --within "$WITHIN" "$R"/dev_ep*.jsonl) || stop_here "no step could be chosen"
 ln -sfn "steps/$(printf %04d "${best#dev_ep}")/adapter" "$R/run/selected"
