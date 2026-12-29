@@ -108,7 +108,7 @@ $R --split sft_extra_clean --output react_extra.jsonl
 python data_pipeline/build_react_sft.py --main MAIN/sft --input react_main.jsonl react_extra.jsonl --data POOL --out OUT
 ```
 
-`--solve-only` repeats a task until one run solves it and never looks at plans or checks. `ops/lib/setup_flags.py config/agent_setup.json --react` prints the flags: the frozen sampling and `--harness react`. The model then sees the same domain part of the prompt and neither the format nor the rule about the plan (tested). The launch script is still missing.
+`--solve-only` repeats a task until one run solves it and never looks at plans or checks. `ops/lib/setup_flags.py config/agent_setup.json --react` prints the flags: the frozen sampling and `--harness react`. The model then sees the same domain part of the prompt and neither the format nor the rule about the plan (tested). **Launch script:** `ops/teacher_runs.sh react_twins` and then `react_clean`, started by `ops/rl_queue.sh`; it finds the tickets in the data the main model was trained on, and the pool that holds all of them with the same text. `ops/teacher_runs.sh outcome_only` makes the missing free runs of ablation A1 (§3) and proves that the main set does not change by building it again.
 
 ## 7. Trial, checks and full run in one command
 

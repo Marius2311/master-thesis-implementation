@@ -11,7 +11,7 @@ LoRA training of the primary student (Qwen3-4B) on the demonstrations of `docs/t
 | real training and all epochs on dev | `tmux new -d -s sft "SEED=42 bash ops/sft_run.sh train > /data/msc/sft_train.log 2>&1"` | yes |
 
 - `test` and `train` take the lock `/data/msc/gpu.lock`, which `ops/fill_gaps.sh` respects too, wait for the end of `ops/night_run.sh`, and wait while another program uses the card.
-- `train` refuses to start until `test` has passed with the same commit. It works on its own copy of the data.
+- `train` refuses to start until `test` has passed with the same commit, or with an earlier one if the training and the way it is started are the same. It works on its own copy of the data.
 - The same command continues after a stop (`tmux kill-session -t sft`) or a crash, at most 50 steps back.
 - Results: `/data/msc/sft/summary_*.txt`; adapters of all epochs: `/data/msc/sft/full_s42/run/ep{1,2,3}`.
 
@@ -48,7 +48,7 @@ NEFTune (alpha 5) was removed on 28 Dec 2026, before the first real training: no
 
 ## 3. Choice of the checkpoint
 
-On dev, never on test. After the training every epoch runs once on all dev tasks with the frozen setup, without retries. Rule, decided by Marius on 26 Dec 2026, before the first run on dev: the epoch with the highest task success, the earlier one if two are equal, the same rule for every condition. The script prints task success, format validity, check score and reward of all epochs and links the chosen adapter as `run/selected`.
+On dev, never on test. After the training every epoch runs once on all dev tasks with the frozen setup, without retries. Rule, decided by Marius on 26 Dec 2026, before the first run on dev: the epoch with the highest task success, the earlier one if two are equal, the same rule for every condition. The script prints task success, format validity, check score and reward of all epochs and links the chosen adapter as `run/selected`. **Changed by Marius on 29 Dec 2026:** epochs at most 1 point below the best count as equal, then the highest mean reward on dev decides; see `docs/rl-training.md`, section 3 (variants whose reward is the outcome alone: task success only).
 
 ## 4. What was tested where
 

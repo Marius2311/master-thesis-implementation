@@ -7,13 +7,12 @@ GRPO training of the primary student (Qwen3-4B) in the environment of the custom
 | Step | Command |
 |---|---|
 | GPU test | `tmux new -d -s rltest "bash ops/rl_run.sh test > /data/msc/rl_test.log 2>&1"` |
-| all runs one after the other, after the SFT | `tmux new -d -s rlqueue "STEPS=<n> bash ops/rl_queue.sh > /data/msc/rl_queue.log 2>&1"` |
+| **everything that is left**, one after the other, after the SFT (section 5) | `tmux new -d -s rlqueue "STEPS=<n> bash ops/rl_queue.sh > /data/msc/rl_queue.log 2>&1"` |
 | one real run | `tmux new -d -s rl "CONDITION=sft_rl SEED=42 bash ops/rl_run.sh train > /data/msc/rl_train.log 2>&1"` |
 
 - Both need the environment of the SFT (`ops/sft_run.sh prep`) and, except for `rl_only`, the finished SFT model of the same seed. The test uses seed 42.
 - Both take the lock `/data/msc/gpu.lock` and look for it every 2 s; the queued SFT runs look every 30 s, so a waiting RL test most likely goes in between two of them. Not guaranteed.
-- `ops/rl_queue.sh` waits until the tmux sessions of the SFT have ended. It first measures the untrained model on dev (`rl_run.sh base`), continues a stopped run once, then goes on with the next. `touch /data/msc/rl/skip_rl_only` leaves out the RL-only runs that have not started. State: `/data/msc/rl/queue.txt`.
-- Before that, `rl_run.sh speed` runs the same step with 48, 96 and 128 attempts at a time (about 40 minutes); all later runs use the fastest if it is at least 10% faster than 48. This changes only the speed: the attempts are the same up to rounding. The load of the card is recorded every 10 s in `/data/msc/rl/gpu_*.csv` and summarized in each summary.
+- `rl_run.sh speed` runs the same step with 48, 72, 96 and 128 attempts at a time (about 40 minutes); all later runs use the fastest if it is at least 10% faster than 48. This changes only the speed: the attempts are the same up to rounding. The load of the card is recorded every 10 s in `/data/msc/rl/gpu_*.csv` and summarized in each summary.
 - Each summary compares the chosen step with the model the run started from on the same dev tasks (paired bootstrap, 95% interval).
 - `train` is refused until `test` has passed. A test of an earlier commit counts if nothing changed that runs on the GPU or decides about its memory; the number of steps, the tickets per step and their order may change. The same command continues after a stop: complete steps and finished attempts are kept.
 - Results: `/data/msc/rl/summary_*.txt`; attempts of every step: `/data/msc/rl/<condition>_s<seed>/run/steps/<step>/episodes.jsonl`; the chosen adapter: `run/selected`, on top of `/data/msc/rl/start_<variant>_s<seed>` (rl_only: on top of the untrained model).
@@ -47,7 +46,7 @@ Decisions inside:
 | `react_twins`, `react_clean` | SFT on ReAct demonstrations | outcome; `react_clean` replaces every manipulated ticket by a clean one |
 
 - **Decided by Marius (2026-12-29):** the same RL tickets for all conditions; the checkpoint with the highest task success on dev; SFT + RL starts from the selected SFT epoch of the same seed; own loop instead of verl; three seeds for `rl_only` and `sft_rl`, one for each ablation.
-- **Decided by Marius (2026-12-29, before the first RL result):** 64 update steps. The checkpoint: task success on dev first; among all checkpoints at most 1 point below the best one, the highest mean reward on dev. The same rule for SFT and RL; the queued SFT scripts still choose by task success alone, so `ops/rl_run.sh` applies the rule again to the SFT epochs and says so if the result differs.
+- **Decided by Marius (2026-12-29, before the first RL result):** 64 update steps. The checkpoint: task success on dev first; among all checkpoints at most 1 point below the best one, the highest mean reward on dev. The same rule for SFT and RL; the queued SFT scripts still choose by task success alone, so `ops/rl_run.sh` applies the rule again to the SFT epochs and says so if the result differs. Where the reward is the outcome alone (`outcome_only`, `react_*`), the mean reward is the task success, so it alone decides and neither format nor checks have an influence.
 - **Decided by Marius (2026-12-29):** every ticket equally often. A run that prefers half-solved tickets may follow at the very end as an outlook; nothing is built for it.
 - The order of the tickets depends only on the seed. Templates, and within them the kinds of deviation, are spread evenly, so a run that uses only a part of the tickets still covers the templates in proportion (idea from Marius's question of 29 Dec 2026). Twins are always in the same step. 64 steps x 16 = 1,024 of the 1,218 tickets are used once and none twice.
 
@@ -111,3 +110,24 @@ Read in the source of verl 0.8.0 (wheel from PyPI) on 29 Dec 2026. The gradient 
 - Uniform drawing: CurES (2510.01037, ICLR 2026) writes that prevailing approaches often rely on uniform sampling, although it argues for a better one; other papers on sampling (2602.01970, 2611.39369) use uniform sampling as their baseline. "Common" is supported, "the standard" is stronger than what was found.
 - Groups in which all eight attempts get the same reward teach nothing. The check score already makes this rarer than a pure outcome reward, because attempts with the same outcome can differ in their checks. The summary reports the share of groups with a signal.
 - An advantage per step instead of per attempt exists as a research topic (for example 2505.11821), but it changes the method and is not used here.
+
+## 5. The whole chain (`ops/rl_queue.sh`)
+
+Asked for by Marius on 29 Dec 2026: one command for everything after the SFT seeds, core runs first. Order:
+
+| Part | What | Script |
+|---|---|---|
+| `speed`, `base` | attempts at a time; the untrained model on dev | `ops/rl_run.sh` |
+| `trial` | every part of the later stages once in small, so that a fault shows days before it matters. A failure stops nothing | `ops/chain_trial.sh` |
+| `sft_rl`, `rl_only` | seeds 42, 43, 44 in turn | `ops/rl_run.sh` |
+| `teacher`, `sft`, RL of `react_twins` | the 27B solves the tickets of the main set without plans and checks; SFT with the settings of the main SFT; RL with the outcome as reward | `ops/teacher_runs.sh`, `ops/sft_run.sh`, `ops/rl_run.sh` |
+| `no_self_caused` | ablation, starts from the main SFT model | `ops/rl_run.sh` |
+| `teacher`, `sft`, RL of `outcome_only` | ablation; further free runs only for the tickets without a solved one | the same three |
+| `teacher`, `sft`, RL of `react_clean` | ReAct without deviations (asked for by Marius, 29 Dec 2026): the runs of `react_twins` on the clean tickets and further clean tickets instead of those with a deviation | the same three |
+
+- **Fewer seeds of RL only** (`rl_stats.py rl_only`, on dev, fixed before the first RL result): no second seed if the first one is not reliably better than the untrained model (95% interval of the difference in task success; proposed by Claude, no objection); no third seed if both finished ones are more than 20 points below SFT + RL with the same seed (limit set by Marius: a closer model could still be interesting on the public benchmarks). If a number is missing, the seed runs. The numbers and the decision stand in `queue.txt` and belong in the thesis. `touch /data/msc/rl/force_rl_only` and the start command again run the seeds all the same.
+- **Independent parts.** A part that stops is continued once, then the next one follows; what is not finished is tried once more at the end. A part whose data or model is missing is skipped. No core run uses anything of a later part.
+- **Continue** after a stop or a reboot with the same command, also with a later commit: finished parts are skipped. The GPU tests of SFT and RL count for a later commit as long as the training and the way it is started are the same (`same_training`, `same_on_gpu`).
+- **Tables** (`compare.txt`): each further model next to the full method, SFT with SFT and SFT + RL with SFT + RL of the same seed, separately for dev tickets with a deviation and for their twins; `react_clean` also next to `react_twins`.
+- **Never run on the GPU before the chain itself:** more than 48 attempts at a time, the 27B with `--solve-only`, SFT and RL with the ReAct prompt, SFT on the outcome-only set, the queue. `trial` covers all but the first, the last and the outcome-only SFT.
+- `react_clean` may lack up to 5% of the replacements if the 27B solves too few further clean tickets; `manifest.json` counts them.

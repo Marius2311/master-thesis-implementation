@@ -10,7 +10,7 @@
 #                                CONDITION: rl_only | sft_rl | outcome_only | no_self_caused | react_twins | react_clean (config/rl.yaml)
 #                                STEPS: number of updates, default in config/rl.yaml
 #   bash ops/rl_run.sh base      the untrained model on all dev tasks, the reference of RL without SFT
-#   bash ops/rl_run.sh speed     the same RL step with 48, 96 and 128 attempts at a time; the later runs use the fastest (file $OUT/concurrency)
+#   bash ops/rl_run.sh speed     the same RL step with 48, 72, 96 and 128 attempts at a time; the later runs use the fastest (file $OUT/concurrency)
 # Start both in tmux. They wait for the lock /data/msc/gpu.lock, which the SFT also uses, and until no other program uses the card.
 # Needs the SFT environment (ops/sft_run.sh prep) and, except for rl_only, the finished SFT model of the same seed (test: seed 42).
 # The same command continues after a stop.
@@ -26,11 +26,12 @@ case "$MODE" in test|train|base|speed) ;; *) sed -n '3,25p' "$0"; exit 2 ;; esac
 export B=${B:-/data/msc}
 OUT=${OUT:-$B/rl} SFT=${SFT:-$B/sft} POOL=${POOL:-$B/fill/pool_0}
 SEED=${SEED:-42} POLL=${POLL:-2} CONCURRENCY=${CONCURRENCY:-$(cat "$OUT/concurrency" 2>/dev/null || echo 48)}
-WITHIN=0.01      # rule for the checkpoint, see best() in ops/lib/sft_stats.py
 [ "$MODE" = speed ] && CONDITION=sft_rl SEED=42
 [ "$MODE" = test ] && CONDITION=sft_rl SEED=42
 [ "$MODE" = base ] && CONDITION=rl_only SEED=0
 CONDITION=${CONDITION:?name the condition, for example CONDITION=sft_rl}
+# rule for the checkpoint, see pick() in ops/lib/sft_stats.py: where the reward is the outcome alone, task success alone decides
+case "$CONDITION" in react_*|outcome_only) WITHIN=0 ;; *) WITHIN=0.01 ;; esac
 PY=${SFT_PY:-$SFT/venv/bin/python}
 TAU2PY=${TAU2PY:-$B/pool2_boosted/venv-tau2/bin/python} VLLM_BIN=${VLLM_BIN:-$B/wp0_smoke/venv-vllm/bin/vllm}
 export PYTHONPATH=$PWD LOGURU_LEVEL=ERROR PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
@@ -176,7 +177,7 @@ if [ "$FROM" = base ]; then START=$STUDENT; else
   START=$OUT/start_${FROM}_s$SEED
   # the SFT scripts that are already queued choose by task success alone; here the rule of 29 Dec applies to the SFT too
   by_rule=$("$PY" ops/lib/sft_stats.py best --within "$WITHIN" "$SFT/${FROM}_s$SEED"/dev_ep*.jsonl 2>>"$LOG") || stop_here "no results of the SFT epochs on dev in $SFT/${FROM}_s$SEED"
-  [ "$(readlink "$SELECTED")" = "${by_rule#dev_}" ] || note "NOTE: the SFT script chose $(readlink "$SELECTED"), the rule with the reward within 1 point chooses ${by_rule#dev_}, which is used"
+  [ "$(readlink "$SELECTED")" = "${by_rule#dev_}" ] || note "NOTE: the SFT script chose $(readlink "$SELECTED"), the rule of 29 Dec 2026 chooses ${by_rule#dev_}, which is used"
   SELECTED=$SFT/${FROM}_s$SEED/run/${by_rule#dev_}; [ -s "$SELECTED/adapter_config.json" ] || stop_here "missing: $SELECTED"
   say "merging the SFT model $(basename "$SELECTED") of seed $SEED"
   merge "$SELECTED/" "$START" || fail "the SFT model could not be merged"
@@ -220,7 +221,7 @@ fi
 # --- speed -----------------------------------------------------------------------------------------
 if [ "$MODE" = speed ]; then
   T=$OUT/speed; rm -rf "$T" "$OUT/concurrency"; runs=()
-  for n in ${SPEEDS:-48 96 128}; do
+  for n in ${SPEEDS:-48 72 96 128}; do
     say "one RL step with $n attempts at a time"
     CONCURRENCY=$n; rl sft_rl "$START" "$T/at_$n" --steps 1 || { [ ${#runs[@]} -gt 0 ] || fail "the step failed"; note "$n attempts at a time failed, not used"; continue; }
     runs+=("$T/at_$n")
@@ -233,7 +234,7 @@ if [ "$MODE" = speed ]; then
 fi
 
 # --- train -----------------------------------------------------------------------------------------
-[ -z "${STEPS:-}" ] || [ $((STEPS % $("$TAU2PY" -c 'from training_pipeline.rl_core import load; print(load("rl_only")[0]["save_every"])'))) = 0 ] || stop_here "STEPS=$STEPS: the last step has to be a saved one"
+[ -z "${STEPS:-}" ] || [ -n "${LOOP_FLAGS:-}" ] || [ $((STEPS % $("$TAU2PY" -c 'from training_pipeline.rl_core import load; print(load("rl_only")[0]["save_every"])'))) = 0 ] || stop_here "STEPS=$STEPS: the last step has to be a saved one"
 R=$OUT/$NAME; mkdir -p "$R"; echo "$COMMIT" >>"$R/commits.txt"
 if [ ! -f "$R/run/done" ]; then
   say "training: $CONDITION, seed $SEED (progress: tail -f $LOG)"
@@ -256,6 +257,7 @@ best=$("$PY" ops/lib/sft_stats.py best --within "$WITHIN" "$R"/dev_ep*.jsonl) ||
 ln -sfn "steps/$(printf %04d "${best#dev_ep}")/adapter" "$R/run/selected"
 [ "$FROM" = base ] && before=$OUT/base/dev_ep0.jsonl || before=$SFT/${FROM}_s$SEED/dev_$(basename "$SELECTED").jsonl
 if [ -s "$before" ]; then stats compare "$POOL" "$before" "$R/$best.jsonl"; else note "no comparison with the starting model, missing: $before"; fi
-note "chosen: step ${best#dev_ep}, the highest reward among the steps at most 1 point below the best task success on dev; adapter: $R/run/selected (on top of $START)"
+[ "$WITHIN" = 0 ] && rule="the highest task success on dev" || rule="the highest reward among the steps at most 1 point below the best task success on dev"
+note "chosen: step ${best#dev_ep}, $rule; adapter: $R/run/selected (on top of $START)"
 gpu_note
 note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"
