@@ -31,6 +31,7 @@ from pathlib import Path
 from agent_format.harness import training_views
 from data_pipeline.build_sft_variants import _in_val, select, to_messages
 from data_pipeline.common import write_jsonl
+from data_pipeline.follow_up_runs import check_texts, tickets
 
 VARIANTS = ("react_twins", "react_clean")
 
@@ -126,7 +127,8 @@ def main():
     records = [r for p in args.input for r in lines(p)]
     if off := {r["task_id"] for r in records} - set(splits["sft_train"]) - set(splits.get("sft_spare", ())) - set(splits["sft_extra_clean"]):
         raise SystemExit(f"{len(off)} records are neither from sft_train nor from sft_extra_clean, e.g. {sorted(off)[0]}")
-    main_ids = {r["_meta"]["task_id"] for part in ("train", "val") for r in lines(Path(args.main) / f"full_{part}.jsonl")}
+    seen = tickets(Path(args.main))
+    main_ids = set(seen)
 
     from sdg_pipeline.db_bahn.rollout import openai_tools
     from sdg_pipeline.db_bahn.tau2_domain import get_environment
@@ -134,6 +136,7 @@ def main():
                           args.val_share, tuple(args.variants), args.partial, args.may_miss)
     for v, parts in out.items():
         for part, rows in parts.items():
+            check_texts(seen, rows)
             write_jsonl(rows, Path(args.out) / f"{v}_{part}.jsonl")
     (Path(args.out) / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(manifest, indent=2, ensure_ascii=False))

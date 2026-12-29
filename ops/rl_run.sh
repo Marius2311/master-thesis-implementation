@@ -63,7 +63,7 @@ unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE TRANSFORMERS_CACHE AGENT_SETUP
 for f in "$TAU2PY" "$VLLM_BIN" "$PY"; do [ -x "$f" ] || stop_here "missing: $f"; done
 [ -n "${SFT_PY:-}" ] || cmp -s requirements/sft.lock.txt "$SFT/venv/ok" || stop_here "the SFT environment is not the one of this version: bash ops/sft_run.sh prep"
 for f in tasks.json answer_keys.json split_tasks.json db.json; do [ -s "$POOL/$f" ] || stop_here "missing: $POOL/$f"; done
-free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge 50 ] || stop_here "only $free GB free in $OUT, 50 needed"
+free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge 25 ] || stop_here "only $free GB free in $OUT, 25 needed"      # two merged models of 8 GB and about 3 GB of the run
 # The test counts for a later commit too, as long as nothing changed that runs on the GPU or decides about its memory. Free to change: number of
 # steps, tickets per step, order of the tickets, texts, evaluation of the numbers (all tested on the CPU).
 same_on_gpu() {
