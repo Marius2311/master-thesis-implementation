@@ -5,6 +5,7 @@ Short tables for ops/rl_run.sh:
     rl_stats.py steps RUN                 reward, solved, format, signal, KL, memory and time over the steps of a run
     rl_stats.py memory RUN                result of rl_loop.py --stress
     rl_stats.py served RUN                do the attempts of step 2 and later come from the updated model? Fails if not
+    rl_stats.py compare POOL BEFORE AFTER two runs on the same dev tasks: difference with a 95% interval (paired, twins kept together)
     rl_stats.py estimate RUN RUN --dev-seconds S --dev-runs N --pool POOL        hours of one real run, from the first step of each test run
 """
 
@@ -55,6 +56,27 @@ def served(run: Path) -> None:
             sys.exit("the server does not clearly use the updated model")
 
 
+def compare(pool: Path, before: Path, after: Path, draws: int = 10_000) -> None:
+    """Bootstrap as in the evaluation of the thesis. The step was chosen on the same tasks, so the gain is slightly too high."""
+    from sdg_pipeline.db_bahn.seed_worldstate import rng
+    keys = json.loads((pool / "answer_keys.json").read_text(encoding="utf-8"))
+    read = lambda f: {r["task_id"]: r["score"] for r in map(json.loads, open(f, encoding="utf-8")) if r.get("score")}      # noqa: E731
+    a, b = read(before), read(after)
+    both = sorted(a.keys() & b.keys())
+    units: dict[str, list[str]] = {}
+    for t in both:
+        units.setdefault(keys[t].get("pair_id") or t, []).append(t)
+    print(f"  compared with the starting model on {len(both)} dev tasks:")
+    for name, k in (("solved", "score"), ("format-valid", "format_valid"), ("check score", "check_score"), ("reward", "combined_reward")):
+        d = [(sum((b[t].get(k) or 0) - (a[t].get(k) or 0) for t in u), len(u)) for u in units.values()]
+        r, means = rng(42, "rl_compare", k), []
+        for _ in range(draws):
+            s = r.choices(d, k=len(d))
+            means.append(sum(x for x, _ in s) / sum(n for _, n in s))
+        means.sort()
+        print(f"    {name}: {100 * sum(x for x, _ in d) / len(both):+.1f} points [{100 * means[int(0.025 * draws)]:+.1f}, {100 * means[int(0.975 * draws) - 1]:+.1f}]")
+
+
 def estimate(a: argparse.Namespace) -> None:
     s = load("sft_rl")[0]
     n_dev = len(json.loads((a.pool / "split_tasks.json").read_text(encoding="utf-8"))["dev"])
@@ -69,6 +91,8 @@ def estimate(a: argparse.Namespace) -> None:
 if __name__ == "__main__":
     if sys.argv[1] in ("steps", "memory", "served"):
         {"steps": steps, "memory": memory, "served": served}[sys.argv[1]](Path(sys.argv[2]))
+    elif sys.argv[1] == "compare":
+        compare(*map(Path, sys.argv[2:5]))
     else:
         ap = argparse.ArgumentParser()
         ap.add_argument("runs", type=Path, nargs="+")

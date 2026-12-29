@@ -7,10 +7,13 @@ GRPO training of the primary student (Qwen3-4B) in the environment of the custom
 | Step | Command |
 |---|---|
 | GPU test | `tmux new -d -s rltest "bash ops/rl_run.sh test > /data/msc/rl_test.log 2>&1"` |
+| all runs one after the other, after the SFT | `tmux new -d -s rlqueue "STEPS=<n> bash ops/rl_queue.sh > /data/msc/rl_queue.log 2>&1"` |
 | one real run | `tmux new -d -s rl "CONDITION=sft_rl SEED=42 bash ops/rl_run.sh train > /data/msc/rl_train.log 2>&1"` |
 
 - Both need the environment of the SFT (`ops/sft_run.sh prep`) and, except for `rl_only`, the finished SFT model of the same seed. The test uses seed 42.
 - Both take the lock `/data/msc/gpu.lock` and look for it every 2 s; the queued SFT runs look every 30 s, so a waiting RL test most likely goes in between two of them. Not guaranteed.
+- `ops/rl_queue.sh` waits until the tmux sessions of the SFT have ended. It first measures the untrained model on dev (`rl_run.sh base`), continues a stopped run once, then goes on with the next. `touch /data/msc/rl/skip_rl_only` leaves out the RL-only runs that have not started. State: `/data/msc/rl/queue.txt`.
+- Each summary compares the chosen step with the model the run started from on the same dev tasks (paired bootstrap, 95% interval).
 - `train` is refused until `test` has passed. A test of an earlier commit counts if nothing changed that runs on the GPU or decides about its memory; the number of steps, the tickets per step and their order may change. The same command continues after a stop: complete steps and finished attempts are kept.
 - Results: `/data/msc/rl/summary_*.txt`; attempts of every step: `/data/msc/rl/<condition>_s<seed>/run/steps/<step>/episodes.jsonl`; the chosen adapter: `run/selected`, on top of `/data/msc/rl/start_<variant>_s<seed>` (rl_only: on top of the untrained model).
 

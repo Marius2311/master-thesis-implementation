@@ -7,6 +7,8 @@
 #   CONDITION=sft_rl SEED=42 bash ops/rl_run.sh train
 #                                the real training, then every saved model on the dev tasks. Refused until the test has passed, with this commit or
 #                                with one that runs the same on the GPU (same_on_gpu below)
+#                                STEPS: number of updates, default in config/rl.yaml
+#   bash ops/rl_run.sh base      the untrained model on all dev tasks, the reference of RL without SFT
 #                                CONDITION: rl_only | sft_rl | outcome_only | no_self_caused | react_twins | react_clean (config/rl.yaml)
 # Start both in tmux. They wait for the lock /data/msc/gpu.lock, which the SFT also uses, and until no other program uses the card.
 # Needs the SFT environment (ops/sft_run.sh prep) and, except for rl_only, the finished SFT model of the same seed (test: seed 42).
@@ -19,11 +21,12 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 MODE=${1:-}
-case "$MODE" in test|train) ;; *) sed -n '3,21p' "$0"; exit 2 ;; esac
+case "$MODE" in test|train|base) ;; *) sed -n '3,23p' "$0"; exit 2 ;; esac
 export B=${B:-/data/msc}
 OUT=${OUT:-$B/rl} SFT=${SFT:-$B/sft} POOL=${POOL:-$B/fill/pool_0}
 SEED=${SEED:-42} POLL=${POLL:-2} CONCURRENCY=${CONCURRENCY:-48}
 [ "$MODE" = test ] && CONDITION=sft_rl SEED=42
+[ "$MODE" = base ] && CONDITION=rl_only SEED=0
 CONDITION=${CONDITION:?name the condition, for example CONDITION=sft_rl}
 PY=${SFT_PY:-$SFT/venv/bin/python}
 TAU2PY=${TAU2PY:-$B/pool2_boosted/venv-tau2/bin/python} VLLM_BIN=${VLLM_BIN:-$B/wp0_smoke/venv-vllm/bin/vllm}
@@ -102,6 +105,12 @@ export VLLM_USE_FLASHINFER_SAMPLER="$HW_VLLM_USE_FLASHINFER_SAMPLER"
 export PATH="$(dirname "$VLLM_BIN"):$CUDA_HOME/bin:$PATH"
 for p in ${PORT:-8000 8017 8034 8051}; do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || { PORT=$p; break; }; done
 
+# a run that was killed hard leaves its server behind, which would block the card for ever; whoever holds the lock may remove it
+for p in $(pgrep -f "^[^ ]*python[^ ]* [^ ]*vllm[^ ]* serve ($STUDENT|$OUT/)[^ ]* --dtype bfloat16"); do
+  [ "$(ps -o uid= -p "$p" | tr -d ' ')" = "$(id -u)" ] || continue
+  say "ending a server that an earlier RL run left behind (process $p)"; g=$(ps -o pgid= -p "$p" | tr -d ' ')
+  kill -TERM -- "-$g" 2>/dev/null; sleep 5; kill -KILL -- "-$g" 2>/dev/null
+done
 VLLM_PID="" LOOP_PID=""
 stop_all() {
   if [ -n "$LOOP_PID" ]; then kill -TERM "$LOOP_PID" 2>/dev/null; wait "$LOOP_PID" 2>/dev/null; LOOP_PID=""; fi      # it stops its server itself
@@ -140,6 +149,19 @@ dev_run() {   # dev_run MODEL NAME OUTPUT [flags]: one attempt per dev task, exa
 stats() { "$TAU2PY" ops/lib/rl_stats.py "$@" 2>>"$LOG" | tee -a "$SUM" || { tail -3 "$LOG"; stop_here "rl_stats.py $1: $(tail -1 "$LOG")"; }; }
 dev_stats() { "$PY" ops/lib/sft_stats.py dev "$POOL" "$@" 2>>"$LOG" | tee -a "$SUM" || stop_here "the numbers on dev are not usable: $(tail -1 "$LOG")"; }
 fail() { tail -5 "$LOG"; stop_here "$1: $(grep -v '^ *$' "$LOG" | tail -1 | cut -c1-300)"; }
+
+# --- base ------------------------------------------------------------------------------------------
+if [ "$MODE" = base ]; then
+  mkdir -p "$OUT/base"
+  if [ ! -f "$OUT/base/dev_ep0.jsonl.done" ]; then
+    say "the untrained model on all dev tasks"
+    serve "$STUDENT" || stop_here "vLLM cannot serve the untrained model"
+    dev_run "$STUDENT" base "$OUT/base/dev_ep0.jsonl" ${DEV_FLAGS:-} || fail "the dev run failed; the same command repeats it"
+    stop_all; touch "$OUT/base/dev_ep0.jsonl.done"
+  fi
+  dev_stats "$OUT/base/dev_ep0.jsonl"
+  note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"; exit 0
+fi
 
 # --- the model the RL starts from --------------------------------------------------------------------
 if [ "$FROM" = base ]; then START=$STUDENT; else
@@ -184,10 +206,11 @@ if [ "$MODE" = test ]; then
 fi
 
 # --- train -----------------------------------------------------------------------------------------
+[ -z "${STEPS:-}" ] || [ $((STEPS % $("$TAU2PY" -c 'from training_pipeline.rl_core import load; print(load("rl_only")[0]["save_every"])'))) = 0 ] || stop_here "STEPS=$STEPS: the last step has to be a saved one"
 R=$OUT/$NAME; mkdir -p "$R"; echo "$COMMIT" >>"$R/commits.txt"
 if [ ! -f "$R/run/done" ]; then
   say "training: $CONDITION, seed $SEED (progress: tail -f $LOG)"
-  rl "$CONDITION" "$START" "$R/run" || fail "the training stopped; the same command continues"
+  rl "$CONDITION" "$START" "$R/run" ${STEPS:+--steps "$STEPS"} || fail "the training stopped; the same command continues"
 fi
 stats steps "$R/run"
 every=$("$TAU2PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["settings"]["save_every"])' "$R/run/run.json") || stop_here "missing: $R/run/run.json"
@@ -204,5 +227,7 @@ done
 note "ep = after this many steps"; dev_stats "$R"/dev_ep*.jsonl
 best=$("$PY" ops/lib/sft_stats.py best "$R"/dev_ep*.jsonl) || stop_here "no step could be chosen"
 ln -sfn "steps/$(printf %04d "${best#dev_ep}")/adapter" "$R/run/selected"
+[ "$FROM" = base ] && before=$OUT/base/dev_ep0.jsonl || before=$SFT/${FROM}_s$SEED/dev_$(readlink "$SELECTED").jsonl
+if [ -s "$before" ]; then stats compare "$POOL" "$before" "$R/$best.jsonl"; else note "no comparison with the starting model, missing: $before"; fi
 note "chosen: step ${best#dev_ep}, the highest task success on dev; adapter: $R/run/selected (on top of $START)"
 note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"
