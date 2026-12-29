@@ -85,3 +85,5 @@ jobs:
         run: python -m pytest -q tests/test_collator_multiturn.py tests/test_grpo_conf_loss.py
       - name: pytest (SFT training end to end with a tiny model)
         run: python -m pytest -q tests/test_train_traj.py
+      - name: pytest (one RL update with a tiny model)
+        run: python -m pytest -q tests/test_rl_update.py

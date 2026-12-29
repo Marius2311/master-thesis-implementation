@@ -1,0 +1,108 @@
+# RL training (WP6, second part)
+
+GRPO training of the primary student (Qwen3-4B) in the environment of the custom domain. Settings and conditions: `config/rl.yaml`. Code: `training_pipeline/rl_core.py` (tickets, reward, token sequences), `rl_loop.py` (attempts and order of the steps), `rl_update.py` (one update). The one command for the H100: `ops/rl_run.sh`.
+
+## 1. Commands on the H100
+
+| Step | Command |
+|---|---|
+| GPU test | `tmux new -d -s rltest "bash ops/rl_run.sh test > /data/msc/rl_test.log 2>&1"` |
+| one real run | `tmux new -d -s rl "CONDITION=sft_rl SEED=42 bash ops/rl_run.sh train > /data/msc/rl_train.log 2>&1"` |
+
+- Both need the environment of the SFT (`ops/sft_run.sh prep`) and, except for `rl_only`, the finished SFT model of the same seed. The test uses seed 42.
+- Both take the lock `/data/msc/gpu.lock` and look for it every 2 s; the queued SFT runs look every 30 s, so a waiting RL test most likely goes in between two of them. Not guaranteed.
+- `train` is refused until `test` has passed with the same commit. The same command continues after a stop: complete steps and finished attempts are kept.
+- Results: `/data/msc/rl/summary_*.txt`; attempts of every step: `/data/msc/rl/<condition>_s<seed>/run/steps/<step>/episodes.jsonl`; the chosen adapter: `run/selected`, on top of `/data/msc/rl/start_<variant>_s<seed>` (rl_only: on top of the untrained model).
+
+## 2. One step
+
+1. The current model attempts 16 tickets (8 twin pairs) eight times each, with the harness, prompt and limits of the evaluation (`run_rollout`, one attempt, no retries, "Please continue." included). Only the sampling is wider (temperature 1.0).
+2. The reward of the condition is computed by the verifier. Advantage = reward minus the mean of the eight attempts.
+3. The server sleeps and one update of the LoRA adapter is computed in a process of its own. If sleeping fails or memory runs out, the server is stopped and started again for every step instead (slower, same result).
+4. The server loads the new adapter under a new name, because vLLM keeps computed prompts per name.
+
+Decisions inside:
+- **Exact tokens.** The server returns the token ids it read and wrote; nothing is tokenized again. An attempt is one sequence as long as each prompt continues the one before; where the chat template shows the past differently, a new sequence begins and no token is trained twice.
+- **What is trained:** only tokens the model wrote. A call that was altered by the harness (unplanned action) gives no loss, as in the SFT.
+- **No importance ratio, no clipping.** There is exactly one update per set of attempts, so the attempts always come from the model that is updated.
+- **No division by the standard deviation and none by the length of the attempt** (Dr. GRPO, 2503.20783): every trained token of the step has the same weight.
+- **Equal rewards in a group:** no signal, so the group is not computed, and it adds no KL term either.
+- **KL penalty** against the model the RL started from (adapter switched off), per token.
+- **Check of every step:** the probabilities of the server and of the training must agree (`gap`); above 0.2 on average the run stops.
+- **A failure of the server is never a bad attempt.** Such attempts are repeated. A full context (HTTP 400 after the first turn) is one, as in the evaluation.
+- `top_p` 0.95 and `top_k` 20 cut off unlikely tokens in the attempts, while the loss uses the full distribution. This is the provisional value of the thesis; several papers sample without a cut (section 4).
+
+## 3. Conditions
+
+| Name | Starts from | Reward |
+|---|---|---|
+| `rl_only` | untrained | outcome and checks (`combined_reward`) |
+| `sft_rl` | SFT `full`, same seed | outcome and checks |
+| `outcome_only` | SFT `outcome_only`, same seed | outcome |
+| `no_self_caused` | SFT `full`, same seed | outcome and checks, self-caused deviations not scored |
+| `react_twins`, `react_clean` | SFT on ReAct demonstrations | outcome; `react_clean` replaces every manipulated ticket by a clean one |
+
+- **Decided by Marius (2026-12-29):** the same RL tickets for all conditions; the checkpoint with the highest task success on dev; SFT + RL starts from the selected SFT epoch of the same seed; own loop instead of verl; three seeds for `rl_only` and `sft_rl`, one for each ablation.
+- **Decided by Marius (2026-12-29):** every ticket equally often. A run that prefers half-solved tickets may follow at the very end as an outlook; nothing is built for it.
+- The order of the tickets depends only on the seed. Twins are always in the same step. 40 steps x 16 = 640 ticket visits of 1,218, so about half of the tickets are used once and none twice.
+
+## 4. Settings and sources
+
+The values are the provisional ones of the thesis table and were compared with published recipes afterwards (29 Dec 2026), so the thesis can say "in line with", not "taken from".
+
+| Source | Model, task | Trained | Learning rate | Tickets x attempts, steps | KL | Sampling |
+|---|---|---|---|---|---|---|
+| **ours** | Qwen3-4B, tool use | LoRA 16 / 32 | 2e-5 | 16 x 8, 40 | 0.01 | T 1.0, top-p 0.95, top-k 20 |
+| 2610.24294, A.2, A.6 | Qwen3.5-4B and 2B, tau2 retail | LoRA 32 | 3e-5 | 8 x 8, 80 | 0.005 | not stated |
+| 2610.28409, F.6 | Qwen3.5-4B, multi-turn agent, Dr. GRPO | all weights | 3e-6 | 32 x 8, 80 | none | T 1.0, no cut |
+| 2605.17877 | Qwen2.5-7B, multi-turn agent | LoRA 16 | 3e-7 | group of 4, 500 | 0.01 | not checked |
+| 2611.06483 | Qwen3-4B and 8B | not checked | 1e-6 | group of 16 | 0.001 | T 1.0, no cut |
+| 2609.17848, A.3 | Qwen3 0.6B-32B, tool calls | not stated for RL | 1e-6 | 256 x 8, 2 epochs | 0.001 | not checked |
+| 2503.20783, G | math | all weights | 1e-6 | group of 8 | none | T 1.0, no cut |
+
+- Closest match: 2610.24294, with LoRA on a 4B model and the same kind of task. Both use 5,120 attempts in total (80 x 64 and 40 x 128). It also saves candidates at fixed steps and chooses one on validation tasks.
+- LoRA needs about ten times the learning rate of full training, and a rank as low as 1 matches full training in RL (Schulman et al. 2025, "LoRA Without Regret", a blog article, not peer-reviewed). This puts 2e-5 between ten times 1e-6 and ten times 3e-6.
+- **Against our values:** 2605.17877 uses a rate 67 times lower, for many more steps. 40 steps are fewer than in all of these papers, so a run may end before the reward stops rising; the reward over the steps in the summary shows it.
+- These numbers were read with an automatic page reader, not by hand. Check them in the PDFs before they are cited.
+
+## 5. What was tested where
+
+| Part | CPU | GPU |
+|---|---|---|
+| Gradient equals the usual formula, good attempts become more likely and bad ones less, restart is identical | yes, tiny model (`tests/test_rl_update.py`) | - |
+| Tickets, rewards, token sequences | yes (`tests/test_rl_loop.py`) | - |
+| Whole loop: restart, crash of the server, failed sleep, out of memory, wrong probabilities | yes, simulated server | **no** |
+| `ops/rl_run.sh` test and train | rehearsed with stand-ins | **no** |
+| Memory for 32,768 tokens next to the sleeping server, speed | - | **no**, part of the test |
+| Sleeping, waking and loading adapters in vLLM 0.33 | read in its source only | **no**, part of the test |
+| Whether the model learns with these settings | - | shows only in a real run |
+
+The older verl code (`training_pipeline/grpo_*.py`, `config/grpo_db_bahn.yaml`, `ops/grpo_*.sh`) is not used any more. It was built for a Docker image, which the H100 cannot run, and verl 0.8 allows vLLM only up to 0.12.
+
+## 6. Comparison with verl 0.8
+
+Read in the source of verl 0.8.0 (wheel from PyPI) on 29 Dec 2026. The gradient of our update was compared with the one from verl's own functions (`compute_grpo_outcome_advantage`, `compute_policy_loss_vanilla`, `kl_penalty`, `agg_loss`) on a tiny model with two groups: relative difference 5e-8 with the settings below, so the loss is the same.
+
+| Part | verl | Here |
+|---|---|---|
+| Advantage | reward minus group mean, by default divided by the standard deviation (`norm_adv_by_std_in_grpo`) | without the division (Dr. GRPO), an option verl offers too |
+| Clipping | ratio clipped at 0.2 | left out: verl's default is one pass over the attempts, and with a single update the ratio is exactly 1. It would matter with several updates per set of attempts |
+| Mean over tokens | `token-mean` over all trained tokens | the same |
+| KL | `low_var_kl`, off by default, coefficient 0.001 if on | the same formula, 0.01. **Difference:** groups with equal rewards add no KL term, which saves their computing time (0.6% of the gradient in the comparison) |
+| Entropy bonus | 0 by default | none |
+| Optimizer | AdamW, weight decay 0.01, clipping 1.0 | AdamW, no weight decay (as in the SFT), clipping 1.0 |
+| Masking | tool results get no loss | the same. The altered calls get none either; in verl this would have needed an own agent loop |
+| Tokens | keeps the tokens of the server, renders tool results itself | keeps the tokens of the server, prompts come from the server's chat template as in the evaluation |
+| Attempts that are cut off | trained with the reward they got | the same |
+| Server | vLLM sleeps during the update; adapter or merged weights are loaded | the same, adapter loaded; every adapter under a new name |
+| Order of the data | shuffled, every prompt once per epoch | the same, but twins stay together |
+
+**What could cost time:** the trainer starts anew in every step (loading the model, estimated at well under a minute; the GPU test measures the whole update), and sequences are computed one after the other instead of packed. For attempts of about 10,000 tokens packing brings little. Features for several GPUs (sharding, attempts and updates at the same time) are missing and would not help on one card.
+
+**What could cost quality:** nothing found in the loss. What verl has and this loop does not: years of use by others. Therefore the check of the probabilities in every step, the tests against the usual formula, and the proof in the GPU test that the updated model is really served.
+
+## 7. Tickets equally often, one reward per attempt
+
+- Uniform drawing: CurES (2510.01037, ICLR 2026) writes that prevailing approaches often rely on uniform sampling, although it argues for a better one; other papers on sampling (2602.01970, 2611.39369) use uniform sampling as their baseline. "Common" is supported, "the standard" is stronger than what was found.
+- Groups in which all eight attempts get the same reward teach nothing. The check score already makes this rarer than a pure outcome reward, because attempts with the same outcome can differ in their checks. The summary reports the share of groups with a signal.
+- An advantage per step instead of per attempt exists as a research topic (for example 2505.11821), but it changes the method and is not used here.
