@@ -95,6 +95,8 @@ one() {       # one RUN -> 2: something it needs is missing
       *) CONDITION=$c SEED=$s timeout --foreground -k 300 "$LIMIT" bash ops/rl_run.sh train 7>&- ;;
     esac
     if finished "$r"; then
+      # the start models: 8 GB each, made again from the SFT adapter in a minute (ops/rl_run.sh); keeping all of them would fill the disk before the end
+      case "$r" in teacher:*|sft:*|speed|base|trial) ;; *) rm -rf "${OUT:?}"/start_*_s[0-9]* ;; esac
       log "$name: finished, $(($(df --output=avail "$OUT" | tail -1) / 1048576)) GB free"
       case "$r" in sft:*) versus "$SFT/full_s$s" "$SFT/${c}_s$s" ;; rl_only:*|react_*:*|outcome_only:*|no_self_caused:*) [ ! -e "$OUT/sft_rl_s$s/run/selected" ] || versus "$OUT/sft_rl_s$s" "$OUT/$name" ;; esac
       # with and without tickets that carry a deviation: what the deviations alone add

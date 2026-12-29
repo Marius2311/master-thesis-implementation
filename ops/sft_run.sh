@@ -51,7 +51,8 @@ STUDENT=${STUDENT:-$(snapshot)}
 export HF_HOME=$OUT/cache/hf       # the one of the shell there cannot be written to
 unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE TRANSFORMERS_CACHE AGENT_SETUP
 for f in "$TAU2PY" "$VLLM_BIN"; do [ -x "$f" ] || stop_here "missing: $f"; done
-free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge 50 ] || stop_here "only $free GB free in $OUT, 50 needed"
+need=50; [ "$MODE" != train ] || need=20      # a merged model of 8 GB and about 3 GB of the run
+free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge "$need" ] || stop_here "only $free GB free in $OUT, $need needed"
 
 # --- prep: CPU only --------------------------------------------------------------------------------
 if [ "$MODE" = prep ]; then
