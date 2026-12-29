@@ -76,7 +76,7 @@ def load_rows(paths: list[str], keys: dict, decisions: dict[str, str], final_eva
         for r in records:
             if r["task_id"] not in keys:
                 raise SystemExit(f"{path}: {r['task_id']} is not in the answer keys; use the pool the run was made with")
-            if r.get("split") == "test" and not final_eval:
+            if str(r.get("split")).startswith("test") and not final_eval:
                 raise SystemExit(f"{path} holds test tasks: they are used once, in the final evaluation (--final-eval)")
             if "generation" in r and not training_data:
                 raise SystemExit(f"{path} holds training-data rollouts (retries with the answer key), which do not "
@@ -100,7 +100,7 @@ def load_plan_test(paths: list[str], keys: dict, decisions: dict[str, str], fina
     for r in (json.loads(line) for path in paths for line in open(path, encoding="utf-8") if line.strip()):
         if not r.get("plan_test"):
             raise SystemExit("--plan-test needs the output of evaluation/metrics/plan_test.py")
-        if r.get("split") == "test" and not final_eval:
+        if str(r.get("split")).startswith("test") and not final_eval:
             raise SystemExit("the planning test holds test tasks: only with --final-eval")
         key = keys[r["task_id"]]
         twin = twins.get(key.get("pair_id")) if key.get("twin_role") == "manipulated" else None

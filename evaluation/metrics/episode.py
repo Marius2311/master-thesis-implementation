@@ -29,7 +29,8 @@ from sdg_pipeline.db_bahn.choices import resolve
 # Verdicts that follow from what is not there: nobody has to read a plan to see them, so they need no validation
 OBVIOUS = ("no_plan", "plan_after_action", "beyond_plan", "no_revision")
 REACHED = ("detected", "late", "missed")
-FAMILIES = {"t_goal": "goal only", "t_info": "information", "t_action": "change", "t_long": "long", "t_refusal": "refusal"}
+FAMILIES = {"t_goal": "goal only", "t_info": "information", "t_action": "change", "t_long": "long", "t_refusal": "refusal",
+            "t_new": "new templates"}
 
 # The first point at which the target behaviour broke down, in the order used for ties within one turn
 CAUSES = ("stopped_after_plan", "no_plan", "wrong_plan", "missed_deviation", "missing_revision", "failed_revision", "unnecessary_revision",

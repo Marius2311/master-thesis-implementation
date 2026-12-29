@@ -1,0 +1,82 @@
+# New ticket templates: the generalization test inside the domain (`test_new`)
+
+**Status: draft, waiting for Marius's OK (29 Dec 2026).** The templates are frozen after his OK and before any trained model is run on them.
+
+The normal test uses new tickets, but the same 57 templates as the training. A good result there could partly come from recognising the kind of ticket. `test_new` asks for combinations of steps that no training template has, in the same world and with the same tools, rules, prompt and answer format. Code: `gen_templates_new.py` (templates), `gen_new_test.py` (builds the group), `evaluation/template_distance.py` (distance and difficulty), `tests/test_new_templates.py`.
+
+## 1. Rules
+
+- **Test only.** No training, no dev task, no choice of a checkpoint or setting uses these tickets.
+- **Only the combination is new.** Every single step occurs in training. A failure then comes from the combination, not from an unknown tool or rule. Two answer words are new and stated in the ticket itself ("too few technicians"; "day off" is a word of the tool).
+- **Deviations use the trained recipes only.** The held-out recipes stay in the normal test, so that the two kinds of novelty are not mixed. Compare with the tickets of the normal test that have a trained recipe or none.
+- **The frozen pool does not change.** `gen_new_test.py` reads it and writes a copy with the extra split. It stops unless removing `test_new` gives the original bytes.
+
+## 2. Templates
+
+300 tasks = 10 templates × 15 pairs; every ticket exists without and with a deviation. Distance: share of the tool sequence that has to be edited to get the nearest training ticket (0 = same sequence, average of the 15 undisturbed tickets).
+
+| Template | What is new | Nearest training template | Distance |
+|---|---|---|---|
+| `t_new_sick_person` (goal only) | known is a person, not the train they leave behind | `t_goal_driver` | 0.23 |
+| `t_new_driver_of_other_train` | the person is only known as the driver of another train, that one only by its route | `t_action_replacement` | 0.17 |
+| `t_new_smaller_crew` | compare two crews, staff the smaller one, report its delay | `t_goal_staffing` | 0.15 |
+| `t_new_most_open_orders` | compare three vehicles, then schedule and find the driver | `t_long_depot_balance` | 0.20 |
+| `t_new_order_and_technician` | an order starts only if enough technicians are on duty | `t_action_batch_list` | 0.25 |
+| `t_new_missed_connection_repair` | missed connection, its cause, then the repair | `t_goal_late_trains` | 0.21 |
+| `t_new_station_faults` | late trains of a station, repair where a fault is the cause | `t_goal_late_trains` | 0.20 |
+| `t_new_free_on_day` | compare three people on another day | `t_info_employee` | 0.50 |
+| `t_new_fault_and_onward` (goal only) | one fault, two consequences: vehicle and passengers | `t_goal_fault_and_driver` | 0.33 |
+| `t_new_status_of_late_train` (goal only) | find the late train first, then its status report | `t_goal_status` | 0.20 |
+
+In the normal test, every undisturbed ticket has the tool sequence of some training ticket (distance 0.00). In `test_new` none has (average 0.24). The distance sees only the order of the tools, not the wording or which value goes where. The new tickets are related to the training on purpose; they are not another domain.
+
+## 3. Answer keys
+
+- Every answer of the 150 undisturbed tickets is worked out a second time from the ticket text and the raw tables, without the templates and tools. This includes the full list of right people where several are.
+- The reference solution of all 300 tasks passes the real grader and the real agent loop. Leaving out any required fact, or the change, fails.
+- Every deviation passes `check_labels`, as in the pool.
+- **Known limit of the pool, avoided here:** `search_trains` finds a train only by its first and last station. In "how do the passengers get on to X" an earlier train that only passes through both stations therefore stays hidden. `t_new_fault_and_onward` leaves such tickets out. The frozen pool has some in `t_goal_onward` (test: 2 of 19 undisturbed tickets; `t_long_connection_rescue` asks for trains that *start* at the station, so it is not affected).
+
+## 4. Difficulty
+
+| Undisturbed tickets, average | Normal test | `test_new` |
+|---|---|---|
+| calls of the reference solution | 4.9 | 5.6 |
+| different tools | 3.6 | 4.2 |
+| longest chain of dependent steps | 2.7 | 3.0 |
+| conditions | 1.1 | 1.5 |
+| facts in the answer | 2.9 | 3.7 |
+| goal-only tickets | 35% | 30% |
+
+The new tickets are somewhat longer. A lower score alone therefore does not prove memorisation. The untrained 4B, the 27B and the 122B solve both groups too: they never saw any template, so their difference between the groups measures the difficulty.
+
+## 5. How to read the result
+
+1. **Main number:** gain of a trained model over the untrained 4B, on the normal test and on `test_new`. If the gain stays about the same, the model learned to plan; if it shrinks clearly, part of the normal result is recognition of templates.
+2. **Between methods:** the same comparison between SFT, RL, SFT + RL and the ReAct models. Which of them loses less?
+3. Always reported as a group of its own, with deviation and check scores as in the normal test, never added to the 1,178 tasks.
+
+If the untrained 4B solves almost nothing in one group, use the 27B as well: a model near 0% cannot show a difference in difficulty.
+
+**How many tickets.** Simulation with 4 runs per task and a success rate of 85% on the normal test. The spread between tickets and between templates is assumed, not measured. A drop is found in at least 80% of the cases from this size on:
+
+| Tasks | About these 300 tickets | About new templates in general |
+|---|---|---|
+| 200 | about 8 points | about 12 to 15 points or more |
+| **300** | **about 7 points** | **about 10 to 15 points** |
+| 400 | about 6 points | about 10 to 15 points |
+
+More tickets per template hardly help for the general statement; only more templates would. 15 pairs are therefore enough. `t_new_status_of_late_train` could not give many more (38 suitable tickets in this world).
+
+**Time.** 300 tasks are a quarter of the normal test, so every model needs about 25% more test time: about 40 minutes for a 4B with four runs (estimated from dev: 935 tasks in 30 minutes).
+
+## 6. Use
+
+```bash
+PYTHONPATH=. python sdg_pipeline/db_bahn/gen_new_test.py --pool POOL --out NEW_POOL
+DB_BAHN_DATA=NEW_POOL PYTHONPATH=. python sdg_pipeline/db_bahn/rollout.py --split test_new --k 4 ...     # same options as for `test`
+```
+
+Results go in their own file and are reported on their own; `evaluation/metrics/report.py` accepts them only with `--final-eval`, like the test. The step in the final evaluation script is still to be written. sha256 of the draft group (tasks and answer keys): `3bcbe42628f72bf3738fbfea2baf8d3029804d3e2d2940e27e3def71ccf223dd`.
+
+**Not tested yet:** no model has solved these tickets. Before a trained model runs, the 27B should solve a few other tickets of the same templates, only to find unclear wording or a wrong key.
