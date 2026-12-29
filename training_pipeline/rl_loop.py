@@ -27,7 +27,6 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -165,6 +164,7 @@ class Loop:
         self.aids = parse_aids("react") if self.c.get("react") else frozen_aids()
         self.server = Server(a, self.s)
         self.lock = threading.Lock()
+        self.updating = None
 
     def check_run(self) -> None:
         """A restart must continue the same run."""
@@ -221,7 +221,11 @@ class Loop:
                 def work(x):
                     if broken.is_set():
                         return
-                    e = self.attempt(step, *x, model)
+                    try:
+                        e = self.attempt(step, *x, model)
+                    except BaseException:
+                        broken.set()      # an error of the program: the other attempts need not be finished first
+                        raise
                     if server_failed(e):
                         print(f"step {step}, {x[0]}: {e['finish']}", flush=True)
                         return broken.set()
@@ -259,7 +263,7 @@ class Loop:
         for _ in range(2):
             before = log.stat().st_size if log.exists() else 0
             with open(log, "ab") as f:
-                rc = subprocess.run(cmd, stdout=f, stderr=f, stdin=subprocess.DEVNULL).returncode
+                rc = self.child(cmd, f)
             if rc == 0 and (folder / "update.json").exists():
                 break
             with open(log, "rb") as f:
@@ -273,6 +277,19 @@ class Loop:
         return {**res, "informative_groups": informative / (len(episodes) // n), "sequences_per_attempt": n_all / len(episodes),
                 "trained_tokens": tokens, "forward_tokens": total_len, "longest": max((len(x["ids"]) for x in seqs), default=0)}
 
+    def child(self, cmd: list[str], log) -> int:
+        self.updating = subprocess.Popen(cmd, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+        rc = self.updating.wait()
+        self.updating = None
+        return rc
+
+    def quit(self, *_) -> None:
+        """A stop from outside: at once, without waiting for the running attempts. Everything finished is already on disk."""
+        if self.updating:
+            self.updating.kill()
+        self.server.stop()
+        os._exit(143)
+
     def stress(self, tokens: int) -> dict:
         """GPU test: the memory of an update with an attempt of this length, next to the sleeping server."""
         self.server.ready(None, 0)
@@ -282,7 +299,7 @@ class Loop:
         cmd = [self.a.train_python, "training_pipeline/rl_update.py", "--model", str(self.a.model), "--stress", str(tokens), "--out", str(out)]
         slept = self.server.proc is not None
         with open(self.a.out / "update.log", "ab") as f:
-            ok = subprocess.run(cmd + ["--cpu"] * self.a.cpu, stdout=f, stderr=f, stdin=subprocess.DEVNULL).returncode == 0
+            ok = self.child(cmd + ["--cpu"] * self.a.cpu, f) == 0
         res = {**(json.loads(out.read_text()) if ok else {}), "ok": ok, "tokens": tokens, "server_slept": slept}
         write(out, res)
         return res
@@ -357,9 +374,9 @@ def main() -> None:
     ap.add_argument("--cpu", action="store_true", help="tests only")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    signal.signal(signal.SIGHUP, lambda *_: sys.exit(143))
     loop = Loop(a)
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, loop.quit)
     try:
         if a.stress:
             print(json.dumps(loop.stress(a.stress)))

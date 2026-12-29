@@ -10,6 +10,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -160,14 +161,17 @@ def run(tmp_path, data_dir):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
 
+    cmd = [sys.executable, "training_pipeline/rl_loop.py", "--condition", "sft_rl", "--seed", "42", "--model", "start-model", "--out", str(tmp_path / "run"),
+           "--vllm", str(vllm), "--train-python", str(py), "--port", str(port), "--poll", "0.2", "--concurrency", "8", "--steps", "3", "--save-every", "3",
+           "--tickets-per-step", "2"]
+
     def go(*flags, python=str(py), model="start-model", ok=True, **env):
-        r = subprocess.run([sys.executable, "training_pipeline/rl_loop.py", "--condition", "sft_rl", "--seed", "42", "--model", str(model), "--out",
-                            str(tmp_path / "run"), "--vllm", str(vllm), "--train-python", python, "--port", str(port), "--poll", "0.2", "--concurrency", "8",
-                            "--steps", "3", "--save-every", "3", "--tickets-per-step", "2", *flags], cwd=REPO, capture_output=True, text=True, timeout=300,
+        r = subprocess.run([*cmd, "--model", str(model), "--train-python", python, *flags], cwd=REPO, capture_output=True, text=True, timeout=300,
                            env={**os.environ, "PYTHONPATH": str(REPO), "DB_BAHN_DATA": str(data_dir), "FAKE_EVENTS": str(tmp_path / "events"), **env})
         assert (r.returncode == 0) == ok, r.stdout + r.stderr
         return r.stdout + r.stderr
     go.dir, go.events = tmp_path / "run", lambda: (tmp_path / "events").read_text().split("\n")[:-1]
+    go.cmd, go.port = cmd, port
     go.oom = tmp_path / "oom"
     return go
 
@@ -196,6 +200,24 @@ def test_a_crash_of_the_server_repeats_only_the_lost_attempts(run, tmp_path):
     for i in (1, 2, 3):
         eps = [json.loads(x) for x in (run.dir / f"steps/000{i}/episodes.jsonl").read_text().splitlines()]
         assert len(eps) == 16 and not any(e["finish"].startswith("teacher_error") for e in eps)
+
+
+def test_a_stop_from_outside_takes_effect_at_once_and_loses_nothing(run, data_dir, tmp_path):
+    env = {**os.environ, "PYTHONPATH": str(REPO), "DB_BAHN_DATA": str(data_dir), "FAKE_EVENTS": str(tmp_path / "events")}
+    p = subprocess.Popen([*run.cmd, "--concurrency", "2"], cwd=REPO, env=env)
+    raw = run.dir / "steps/0001/attempts.jsonl"
+    while not (raw.exists() and raw.stat().st_size) and p.poll() is None:
+        time.sleep(0.1)
+    t0 = time.time()
+    p.terminate()
+    assert p.wait(30) == 143 and time.time() - t0 < 5
+    first = raw.read_text().splitlines()[0]
+    with socket.socket() as s:
+        assert s.connect_ex(("127.0.0.1", run.port)) != 0      # the server is gone too
+    run("--stop-after", "1")
+    e = json.loads(first)
+    e.pop("turns")
+    assert e in [json.loads(x) for x in (run.dir / "steps/0001/episodes.jsonl").read_text().splitlines()]
 
 
 def test_without_sleeping_and_after_out_of_memory_the_server_is_restarted(run):
