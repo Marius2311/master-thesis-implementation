@@ -69,8 +69,8 @@ def test_ordinary_react_training_sees_no_deviation_and_the_same_clean_tickets(sp
 def test_learning_rate():
     s, _ = load("sft_rl")
     assert learning_rate(s, 1) == s["learning_rate"] / 4 and learning_rate(s, 4) == s["learning_rate"]
-    assert learning_rate(s, 40) == pytest.approx(0.1 * s["learning_rate"])
-    rates = [learning_rate(s, i) for i in range(4, 41)]
+    assert learning_rate(s, s["steps"]) == pytest.approx(0.1 * s["learning_rate"])
+    rates = [learning_rate(s, i) for i in range(4, s["steps"] + 1)]
     assert rates == sorted(rates, reverse=True)
 
 
