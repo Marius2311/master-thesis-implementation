@@ -168,6 +168,8 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0, seed_key: tuple | None 
         if cfg.get("seed") is not None:
             from sdg_pipeline.db_bahn.seed_worldstate import rng
             payload["seed"] = rng(cfg["seed"], "request", *(seed_key or ()), len(call.usage)).randrange(2 ** 31)
+        if cfg.get("record_tokens"):      # RL (training_pipeline/rl_loop.py): the exact tokens the model read and wrote
+            payload.update(return_token_ids=True, logprobs=True)
         r = client.post(url, json=payload, headers=headers)
         if r.status_code >= 400:  # include the body — vLLM puts the actual reason there
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
@@ -175,6 +177,10 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0, seed_key: tuple | None 
         usage = data.get("usage") or {}
         call.usage.append((usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0))
         call.candidates = [read_choice(c) for c in data["choices"]]
+        if cfg.get("record_tokens"):
+            c = data["choices"][0]
+            call.tokens.append({"prompt": data["prompt_token_ids"], "output": c["token_ids"],
+                                "logprobs": [x["logprob"] for x in c["logprobs"]["content"]]})
         return call.candidates[0]
 
     def read_choice(choice: dict) -> tuple[str, list[dict], str]:
@@ -192,6 +198,7 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0, seed_key: tuple | None 
 
     call.candidates = []   # all samples of the last request (more than one only with cfg["n"], --harness vote)
     call.usage = []   # (prompt, completion) tokens per request; one closure serves one rollout
+    call.tokens = []  # cfg["record_tokens"]: one entry per request
     return call
 
 

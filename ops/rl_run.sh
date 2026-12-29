@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# =============================================================================
+# ops/rl_run.sh — RL (GRPO) of the primary student on the H100: short GPU test, real training, evaluation on dev (docs/rl-training.md)
+#
+#   bash ops/rl_run.sh test      the GPU test: memory of the longest possible attempt, 3 small steps after SFT with a stop and restart, proof that
+#                                the server really uses the updated model, 1 full step without SFT, merge, 48 dev tasks, estimate of the hours
+#   CONDITION=sft_rl SEED=42 bash ops/rl_run.sh train
+#                                the real training, then every saved model on the dev tasks. Refused until the test has passed with this commit
+#                                CONDITION: rl_only | sft_rl | outcome_only | no_self_caused | react_twins | react_clean (config/rl.yaml)
+# Start both in tmux. They wait for the lock /data/msc/gpu.lock, which the SFT also uses, and until no other program uses the card.
+# Needs the SFT environment (ops/sft_run.sh prep) and, except for rl_only, the finished SFT model of the same seed (test: seed 42).
+# The same command continues after a stop.
+#   cat /data/msc/rl/status.txt            what it does right now
+#   cat /data/msc/rl/summary_test.txt      send this back (train: summary_<condition>_s<seed>.txt)
+# Env: POOL (tickets and dev tasks; $B/fill/pool_0), OUT ($B/rl), SFT ($B/sft), PORT, POLL (seconds between two looks at the lock)
+# The saved model is chosen on dev, never on test.
+# =============================================================================
+set -uo pipefail
+cd "$(dirname "$0")/.."
+MODE=${1:-}
+case "$MODE" in test|train) ;; *) sed -n '3,20p' "$0"; exit 2 ;; esac
+export B=${B:-/data/msc}
+OUT=${OUT:-$B/rl} SFT=${SFT:-$B/sft} POOL=${POOL:-$B/fill/pool_0}
+SEED=${SEED:-42} POLL=${POLL:-2} CONCURRENCY=${CONCURRENCY:-48}
+[ "$MODE" = test ] && CONDITION=sft_rl SEED=42
+CONDITION=${CONDITION:?name the condition, for example CONDITION=sft_rl}
+PY=${SFT_PY:-$SFT/venv/bin/python}
+TAU2PY=${TAU2PY:-$B/pool2_boosted/venv-tau2/bin/python} VLLM_BIN=${VLLM_BIN:-$B/wp0_smoke/venv-vllm/bin/vllm}
+export PYTHONPATH=$PWD LOGURU_LEVEL=ERROR PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
+export XDG_CACHE_HOME=$OUT/cache TMPDIR=$OUT/tmp
+export no_proxy="localhost,127.0.0.1${no_proxy:+,$no_proxy}"; export NO_PROXY=$no_proxy
+mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" || exit 1
+NAME=$MODE; [ "$MODE" = train ] && NAME=${CONDITION}_s$SEED
+SUM=$OUT/summary_$NAME.txt LOG=$OUT/$NAME.log
+exec 9>"$OUT/.lock_$NAME"
+flock -n 9 || { echo "already active, see $OUT/status.txt"; exit 1; }
+status() { echo "$(date '+%d %b %H:%M') $NAME: $*" >"$OUT/status.txt"; }
+say() { echo "== $(date '+%d %b %H:%M') $*" | tee -a "$LOG"; status "$*"; }
+note() { echo "$*" | tee -a "$SUM"; }
+stop_here() { say "STOPPED: $*"; note "STOPPED: $* (details: $LOG)"; exit 1; }
+[ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "this clone holds uncommitted changes, so its version could not be named"; exit 1; }
+COMMIT=$(git rev-parse HEAD)
+{ echo "RL $NAME, commit $COMMIT"; echo "started or continued $(date '+%d %b %H:%M')"; } >"$SUM"
+snapshot() {
+  local c d
+  for c in "${HF_HOME:-}" /data/slm/cache/hf "$B/cache/hf"; do
+    for d in "$c"/hub/models--Qwen--Qwen3-4B/snapshots/*/; do [ -r "$d/config.json" ] && { echo "$d"; return; }; done; done
+}
+STUDENT=${STUDENT:-$(snapshot)}
+
+# --- checks before the GPU is waited for -------------------------------------------------------------
+[ -r "$STUDENT/config.json" ] || stop_here "Qwen3-4B was not found in the model caches"
+export HF_HOME=$OUT/cache/hf
+unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE TRANSFORMERS_CACHE AGENT_SETUP
+for f in "$TAU2PY" "$VLLM_BIN" "$PY"; do [ -x "$f" ] || stop_here "missing: $f"; done
+[ -n "${SFT_PY:-}" ] || cmp -s requirements/sft.lock.txt "$SFT/venv/ok" || stop_here "the SFT environment is not the one of this version: bash ops/sft_run.sh prep"
+for f in tasks.json answer_keys.json split_tasks.json db.json; do [ -s "$POOL/$f" ] || stop_here "missing: $POOL/$f"; done
+free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge 50 ] || stop_here "only $free GB free in $OUT, 50 needed"
+[ "$MODE" = test ] || [ "$(cat "$OUT/test_passed" 2>/dev/null)" = "$COMMIT" ] || stop_here "the GPU test has not passed with commit $COMMIT: bash ops/rl_run.sh test"
+export DB_BAHN_DATA=$POOL
+FROM=$("$TAU2PY" -c 'import sys; from training_pipeline.rl_core import load; print(load(sys.argv[1])[1]["start"])' "$CONDITION" 2>>"$LOG") || stop_here "unknown condition: $CONDITION"
+setup() { local f; f=$("$TAU2PY" ops/lib/setup_flags.py config/agent_setup.json $([[ $CONDITION != react_* ]] || echo --react) 2>>"$LOG") || return 1; read -ra FLAGS <<<"$f"; }
+setup || stop_here "the frozen setup cannot be used: $(tail -1 "$LOG")"
+if [ "$MODE" = test ]; then
+  say "testing the update on the CPU with a tiny model (about a minute, needs no GPU)"
+  CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=2 nice "$PY" -m pytest -q -p no:cacheprovider tests/test_rl_update.py >>"$LOG" 2>&1 || { tail -20 "$LOG"; stop_here "the CPU tests failed"; }
+  note "CPU tests passed: $(tail -1 "$LOG")"
+fi
+SELECTED=$SFT/${FROM}_s$SEED/run/selected
+exec 8>"$B/gpu.lock"
+while :; do      # without the SFT model the lock is not taken, because the SFT needs it to finish
+  if [ "$FROM" != base ] && [ ! -e "$SELECTED/adapter_config.json" ]; then status "WAITING for the SFT model $SELECTED"
+  elif flock -n 8; then break; else status "waiting for the lock $B/gpu.lock"; fi
+  sleep "$POLL"
+done
+gpu_free() { local used; command -v nvidia-smi >/dev/null || return 0; while used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1); [ "${used:-0}" -ge 2000 ]; do status "WAITING for the GPU, another program uses $used MiB"; sleep 5; done; }
+HW_PYTHON="$TAU2PY" HW_PROFILE=h100 source ops/lib/hw_profile.sh || exit 1
+export HW_PROFILE=h100 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda} PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export VLLM_USE_FLASHINFER_SAMPLER="$HW_VLLM_USE_FLASHINFER_SAMPLER"
+export PATH="$(dirname "$VLLM_BIN"):$CUDA_HOME/bin:$PATH"
+for p in ${PORT:-8000 8017 8034 8051}; do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || { PORT=$p; break; }; done
+
+VLLM_PID="" LOOP_PID=""
+stop_all() {
+  if [ -n "$LOOP_PID" ]; then kill -TERM "$LOOP_PID" 2>/dev/null; wait "$LOOP_PID" 2>/dev/null; LOOP_PID=""; fi      # it stops its server itself
+  [ -n "$VLLM_PID" ] || return 0
+  kill -TERM -- "-$VLLM_PID" 2>/dev/null
+  for _ in $(seq 30); do kill -0 "$VLLM_PID" 2>/dev/null || break; sleep 2; done
+  kill -KILL -- "-$VLLM_PID" 2>/dev/null; VLLM_PID=""
+}
+trap stop_all EXIT
+trap 'exit 143' TERM HUP INT
+rl() {        # rl CONDITION MODEL FOLDER [flags]; the vLLM of the loop sleeps during the updates
+  local rc; gpu_free
+  "$TAU2PY" training_pipeline/rl_loop.py --condition "$1" --seed "$SEED" --model "$2" --out "$3" --vllm "$VLLM_BIN" --train-python "$PY" \
+    --port "$PORT" --concurrency "$CONCURRENCY" ${LOOP_FLAGS:-} "${@:4}" >>"$LOG" 2>&1 8>&- 9>&- &
+  LOOP_PID=$!; wait "$LOOP_PID"; rc=$?; LOOP_PID=""; return $rc
+}
+serve() {     # the same server flags as ops/sft_run.sh
+  gpu_free
+  VLLM_WORKER_MULTIPROC_METHOD=spawn setsid "$VLLM_BIN" serve "$1" --dtype bfloat16 --served-model-name "$1" --max-model-len 32768 \
+    --gpu-memory-utilization 0.85 --max-num-seqs "$CONCURRENCY" --host 127.0.0.1 --port "$PORT" >>"$OUT/vllm_$NAME.log" 2>&1 </dev/null 8>&- 9>&- &
+  VLLM_PID=$!
+  for _ in $(seq 180); do
+    curl -sf -m 10 "localhost:$PORT/health" >/dev/null 2>&1 && return 0
+    kill -0 "$VLLM_PID" 2>/dev/null || break; sleep "${SERVE_POLL:-5}"
+  done
+  tail -5 "$OUT/vllm_$NAME.log"; return 1
+}
+merge() { [ -f "$2/merged_ok" ] || { gpu_free; rm -rf "$2"; "$PY" serving/merge_adapter.py --adapter-path "$1" --output-path "$2" --hw-profile h100 >>"$LOG" 2>&1 8>&- 9>&- && touch "$2/merged_ok"; }; }
+dev_run() {   # dev_run MODEL NAME OUTPUT [flags]: one attempt per dev task, exactly as in ops/sft_run.sh
+  rm -f "$3"
+  "$TAU2PY" sdg_pipeline/db_bahn/rollout.py --config config/pipeline_config.yaml --model "$1" --teacher-name "$2" --native-tools --tool-parser client \
+    --api-base "http://localhost:$PORT/v1" --k 1 --max-regen 0 --max-turns 20 "${FLAGS[@]}" --max-tokens-per-turn 3072 --concurrency "$CONCURRENCY" \
+    --rollout-timeout-s 1800 --request-timeout-s 1800 --split dev --output "$3" "${@:4}" >>"$LOG" 2>&1 || return 1
+  ! grep -q '"finish_reason": "\(teacher_\)\?error:[^"]*\(Connect\|Timeout\|HTTP 5\|Disconnected\)' "$3"
+}
+stats() { "$TAU2PY" ops/lib/rl_stats.py "$@" 2>>"$LOG" | tee -a "$SUM" || { tail -3 "$LOG"; stop_here "rl_stats.py $1: $(tail -1 "$LOG")"; }; }
+dev_stats() { "$PY" ops/lib/sft_stats.py dev "$POOL" "$@" 2>>"$LOG" | tee -a "$SUM" || stop_here "the numbers on dev are not usable: $(tail -1 "$LOG")"; }
+fail() { tail -5 "$LOG"; stop_here "$1: $(grep -v '^ *$' "$LOG" | tail -1 | cut -c1-300)"; }
+
+# --- the model the RL starts from --------------------------------------------------------------------
+if [ "$FROM" = base ]; then START=$STUDENT; else
+  START=$OUT/start_${FROM}_s$SEED
+  say "merging the SFT model $(readlink "$SELECTED") of seed $SEED"
+  merge "$SELECTED/" "$START" || fail "the SFT model could not be merged"
+  # the SFT must not have been repeated since the merge
+  sum=$(sha256sum "$SELECTED/adapter_model.safetensors" | cut -c1-16)
+  [ -f "$START/adapter_sha" ] || echo "$sum" >"$START/adapter_sha"
+  [ "$(cat "$START/adapter_sha")" = "$sum" ] || stop_here "$START was made from another SFT model; move it and the runs that used it away"
+  note "starting model: SFT $(readlink "$SELECTED"), adapter $sum"
+fi
+
+# --- test ------------------------------------------------------------------------------------------
+if [ "$MODE" = test ]; then
+  T=$OUT/test; rm -rf "$T" "$OUT/test_passed"; mkdir -p "$T"; t_all=$(date +%s)
+  say "1/5 memory of an attempt with ${STRESS_LEN:-32768} tokens, the longest possible length"
+  rl sft_rl "$START" "$T/memory" --stress "${STRESS_LEN:-32768}" || fail "1/5 the server does not start or cannot be used"
+  stats memory "$T/memory"; note "1/5 passed"
+  say "2/5 three small steps after SFT with a high learning rate, stopped after the second and continued"
+  small=(--steps 3 --save-every 3 --tickets-per-step 8 --learning-rate "${TEST_LR:-2e-3}" --warmup-steps 1)
+  rl sft_rl "$START" "$T/sft_rl" "${small[@]}" --stop-after 2 && [ ! -e "$T/sft_rl/done" ] || fail "2/5 the training failed"
+  rl sft_rl "$START" "$T/sft_rl" "${small[@]}" && [ -e "$T/sft_rl/done" ] || fail "2/5 the restart failed"
+  stats steps "$T/sft_rl"; stats served "$T/sft_rl"
+  note "2/5 passed (after step 1 the numbers say nothing about learning, the rate is 100 times the real one)"
+  say "3/5 one full step without SFT"
+  rl rl_only "$STUDENT" "$T/rl_only" --steps 1 || fail "3/5 the training failed"
+  stats steps "$T/rl_only"; note "3/5 passed"
+  say "4/5 merging and serving the trained model"
+  merge "$T/sft_rl/steps/0003/adapter" "$T/merged" || fail "4/5 the merge failed"
+  serve "$T/merged" || stop_here "4/5 vLLM cannot serve the merged model"
+  note "4/5 passed"
+  say "5/5 48 dev tasks"
+  t0=$(date +%s); dev_run "$T/merged" rl-test "$T/dev_ep3.jsonl" --stratify --n-tasks 48 || fail "5/5 the run on dev failed"
+  t1=$(date +%s); stop_all
+  dev_stats "$T/dev_ep3.jsonl"; note "5/5 passed"
+  stats estimate "$T/sft_rl" "$T/rl_only" --dev-seconds "$((t1 - t0))" --dev-runs 48 --pool "$POOL"
+  note "messages about the server: $(grep -c 'server is restarted for every step' "$LOG") times without sleeping, $(grep -c 'are repeated after a failure' "$LOG") failures"
+  rm -rf "$T/merged"
+  echo "$COMMIT" >"$OUT/test_passed"
+  note "TEST PASSED $(date '+%d %b %H:%M'), $((($(date +%s) - t_all) / 60)) minutes on the GPU"; say "TEST PASSED, send back $SUM"; exit 0
+fi
+
+# --- train -----------------------------------------------------------------------------------------
+R=$OUT/$NAME; mkdir -p "$R"; echo "$COMMIT" >>"$R/commits.txt"
+if [ ! -f "$R/run/done" ]; then
+  say "training: $CONDITION, seed $SEED (progress: tail -f $LOG)"
+  rl "$CONDITION" "$START" "$R/run" || fail "the training stopped; the same command continues"
+fi
+stats steps "$R/run"
+every=$("$TAU2PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["settings"]["save_every"])' "$R/run/run.json") || stop_here "missing: $R/run/run.json"
+for a in "$R"/run/steps/*/adapter; do
+  n=$((10#$(basename "$(dirname "$a")"))); [ $((n % every)) = 0 ] || continue
+  [ -f "$R/dev_ep$n.jsonl.done" ] && continue
+  say "the model after step $n on all dev tasks"
+  merge "$a" "$R/merged_ep$n" || fail "merging step $n failed"
+  serve "$R/merged_ep$n" || stop_here "vLLM cannot serve step $n"
+  dev_run "$R/merged_ep$n" "$NAME-step$n" "$R/dev_ep$n.jsonl" ${DEV_FLAGS:-} || fail "the dev run of step $n failed; the same command repeats it"
+  stop_all; touch "$R/dev_ep$n.jsonl.done"
+  rm -rf "$R/merged_ep$n"        # 8 GB; serving/merge_adapter.py makes it again from $START and the adapter
+done
+note "ep = after this many steps"; dev_stats "$R"/dev_ep*.jsonl
+best=$("$PY" ops/lib/sft_stats.py best "$R"/dev_ep*.jsonl) || stop_here "no step could be chosen"
+ln -sfn "steps/$(printf %04d "${best#dev_ep}")/adapter" "$R/run/selected"
+note "chosen: step ${best#dev_ep}, the highest task success on dev; adapter: $R/run/selected (on top of $START)"
+note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"
