@@ -1,6 +1,6 @@
 # New ticket templates: the generalization test inside the domain (`test_new`)
 
-**Status: draft, waiting for Marius's OK (29 Dec 2026).** The templates are frozen after his OK and before any trained model is run on them.
+**Status: templates and example tickets approved by Marius (29 Dec 2026). The hash is frozen after the 27B check (section 7) and before any trained model is run on them.**
 
 The normal test uses new tickets, but the same 57 templates as the training. A good result there could partly come from recognising the kind of ticket. `test_new` asks for combinations of steps that no training template has, in the same world and with the same tools, rules, prompt and answer format. Code: `gen_templates_new.py` (templates), `gen_new_test.py` (builds the group), `evaluation/template_distance.py` (distance and difficulty), `tests/test_new_templates.py`.
 
@@ -79,4 +79,21 @@ DB_BAHN_DATA=NEW_POOL PYTHONPATH=. python sdg_pipeline/db_bahn/rollout.py --spli
 
 Results go in their own file and are reported on their own; `evaluation/metrics/report.py` accepts them only with `--final-eval`, like the test. The step in the final evaluation script is still to be written. sha256 of the draft group (tasks and answer keys): `3bcbe42628f72bf3738fbfea2baf8d3029804d3e2d2940e27e3def71ccf223dd`.
 
-**Not tested yet:** no model has solved these tickets. Before a trained model runs, the 27B should solve a few other tickets of the same templates, only to find unclear wording or a wrong key.
+**Not tested yet:** no model has solved these tickets.
+
+## 7. The 27B check before the freeze
+
+An unclear sentence or a wrong answer key would look like a weakness of every model. The untrained 27B therefore tries 100 **other** tickets of the same ten templates first (`new_pilot`: 5 pairs per template, own seed, no ticket shared with `test_new`), once each, with the frozen setup.
+
+```bash
+bash ops/new_templates_check.sh      # waits for the lock of the trainings, result in /data/msc/new_templates/summary.txt
+```
+
+**Fixed before the result is known:**
+
+- Every failure on a ticket without a deviation is read by hand. Failures with a deviation are read where the ticket without it was solved.
+- A template is changed only if its ticket can be read in more than one way or its answer key is wrong. Never because it is hard, and never to reach a certain success rate.
+- After a change, `test_new` is built again and the changed templates are checked again. Then the hash is written down here as frozen.
+- The 27B is one of the compared models. It only sees tickets outside `test_new`, no trained model takes part, and its score on `new_pilot` is not reported as a result.
+
+sha256 of `new_pilot`: `bf4cb970c77fd22de636b1af2565c1e0619fea5182d08b42469d61853b0ca9b8`.

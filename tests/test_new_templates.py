@@ -36,6 +36,15 @@ def new(data_dir, tasks, keys):
 
 
 @pytest.fixture(scope="module")
+def pilot(data_dir, tmp_path_factory):
+    """The other tickets that an untrained model solves before the group is frozen; built next to the group, which must have its hash."""
+    out = tmp_path_factory.mktemp("pilot")
+    gn.pilot(data_dir / "db.json", yaml.safe_load(gt.CONFIG.read_text(encoding="utf-8")), out)
+    tasks, keys = (json.loads((out / f"{n}.json").read_text(encoding="utf-8")) for n in ("tasks", "answer_keys"))
+    return {t["id"]: (t, keys[t["id"]]) for t in tasks}
+
+
+@pytest.fixture(scope="module")
 def raw(data_dir):
     return json.loads((data_dir / "db.json").read_text(encoding="utf-8"))
 
@@ -227,8 +236,14 @@ def _change(c):
             "set_maintenance_status": lambda: ("set_maintenance_status", a["order_id"], a["status"])}[c["name"]]()
 
 
-def test_every_answer_follows_from_the_raw_tables(new, raw):
-    seen = Counter()
+def test_the_pilot_shares_no_ticket_with_the_test(new, pilot):
+    assert len(pilot) == 2 * gn.PILOT_PAIRS * len(N.POOLS) and not set(pilot) & set(new)
+    assert not {t["ticket"] for t, _ in pilot.values()} & {t["ticket"] for t, _ in new.values()}
+
+
+@pytest.mark.parametrize("group", ["new", "pilot"])
+def test_every_answer_follows_from_the_raw_tables(group, raw, request):
+    new, seen = request.getfixturevalue(group), Counter()
     for i, (t, k) in sorted(new.items()):
         if k["twin_role"] == "manipulated":
             continue

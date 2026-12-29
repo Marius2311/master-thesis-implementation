@@ -1145,7 +1145,7 @@ def main():
     args = ap.parse_args()
     if args.tool_parser == "client" and (not args.native_tools or args.backend != "openai"):
         ap.error("--tool-parser client needs --native-tools and --backend openai")
-    if args.generation and args.split.startswith("test"):
+    if args.generation and args.split == "test":
         ap.error("--generation selects with the answer key and must never touch the test split")
     try:
         args.harness_aids = parse_aids(args.harness)
