@@ -89,18 +89,17 @@ def dev(pool: Path, files: list[str]) -> None:
               f"format-valid {mean('format_valid'):.1%}, mean check score {mean('check_score'):.3f}, mean reward {mean('combined_reward'):.3f}")
 
 
-def best(files: list[str], within: float = 0.0) -> None:
+def pick(files: list, within: float = 0.0) -> str:
     """The rule for the checkpoint, the same for every condition, fixed before the first run on dev (Methodology, model selection).
     within = 0.01 was decided by Marius on 29 Dec 2026, before the first RL result: a smaller difference in task success is chance, so format
-    and checks decide, which the mean reward contains."""
+    and checks decide, which the mean reward contains. For a condition whose reward is the outcome alone, the mean reward IS the task success:
+    within = 0, and neither format nor checks influence the choice."""
     solved = {Path(f).stem: sum((r.get("score") or {}).get("score") == 1.0 for r in rows(f)) / len(rows(f)) for f in files}
     order = sorted(solved, key=lambda n: int(n.rsplit("ep", 1)[1]))
-    if within:
-        reward = {Path(f).stem: sum((r.get("score") or {}).get("combined_reward") or 0 for r in rows(f)) / len(rows(f)) for f in files}
-        order = [n for n in order if solved[n] >= max(solved.values()) - within - 1e-9]
-        print(max(order, key=reward.get))
-    else:
-        print(max(order, key=solved.get))
+    if not within:
+        return max(order, key=solved.get)
+    reward = {Path(f).stem: sum((r.get("score") or {}).get("combined_reward") or 0 for r in rows(f)) / len(rows(f)) for f in files}
+    return max((n for n in order if solved[n] >= max(solved.values()) - within - 1e-9), key=reward.get)
 
 
 def estimate(a: argparse.Namespace) -> None:
@@ -125,8 +124,8 @@ if __name__ == "__main__":
     elif sys.argv[1] in ("layers", "faster", "batch"):
         {"layers": layers, "faster": faster, "batch": batch}[sys.argv[1]](Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1] == "best":
-        within = float(sys.argv[3]) if sys.argv[2] == "--within" else 0.0
-        best(sys.argv[4 if within else 2:], within)
+        named = sys.argv[2] == "--within"
+        print(pick(sys.argv[4 if named else 2:], float(sys.argv[3]) if named else 0.0))
     elif sys.argv[1] == "dev":
         dev(Path(sys.argv[2]), sys.argv[3:])
     else:
