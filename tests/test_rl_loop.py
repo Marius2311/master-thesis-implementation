@@ -40,6 +40,18 @@ def test_twins_share_a_step_and_no_ticket_repeats_early(splits, keys):
     assert len(first) == len(set(first)) and set(first) <= set(splits["rl_train"])
 
 
+def test_every_part_of_a_run_covers_the_templates_in_proportion(splits, keys):
+    total = Counter(keys[t]["template"] for t in splits["rl_train"])
+    n = sum(total.values())
+    for seed in (42, 43, 44):
+        plan = ticket_plan(splits, keys, n // 16, 16, seed)
+        for steps in (n // 64, n // 32, n // 16):
+            used = Counter(keys[t]["template"] for p in plan[:steps] for t in p)
+            assert all(abs(used[k] - total[k] * steps * 16 / n) <= 4 for k in total)      # two pairs
+        half = {keys[t]["template"] for p in plan[:n // 32] for t in p}
+        assert {k for k in total if total[k] >= 6} <= half
+
+
 def test_plan_depends_on_the_seed_and_not_on_the_length(splits, keys):
     a = ticket_plan(splits, keys, 40, 16, 42)
     assert a[:8] == ticket_plan(splits, keys, 8, 16, 42) and a != ticket_plan(splits, keys, 40, 16, 43)

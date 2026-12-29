@@ -5,7 +5,8 @@
 #   bash ops/rl_run.sh test      the GPU test: memory of the longest possible attempt, 3 small steps after SFT with a stop and restart, proof that
 #                                the server really uses the updated model, 1 full step without SFT, merge, 48 dev tasks, estimate of the hours
 #   CONDITION=sft_rl SEED=42 bash ops/rl_run.sh train
-#                                the real training, then every saved model on the dev tasks. Refused until the test has passed with this commit
+#                                the real training, then every saved model on the dev tasks. Refused until the test has passed, with this commit or
+#                                with one that runs the same on the GPU (same_on_gpu below)
 #                                CONDITION: rl_only | sft_rl | outcome_only | no_self_caused | react_twins | react_clean (config/rl.yaml)
 # Start both in tmux. They wait for the lock /data/msc/gpu.lock, which the SFT also uses, and until no other program uses the card.
 # Needs the SFT environment (ops/sft_run.sh prep) and, except for rl_only, the finished SFT model of the same seed (test: seed 42).
@@ -18,7 +19,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 MODE=${1:-}
-case "$MODE" in test|train) ;; *) sed -n '3,20p' "$0"; exit 2 ;; esac
+case "$MODE" in test|train) ;; *) sed -n '3,21p' "$0"; exit 2 ;; esac
 export B=${B:-/data/msc}
 OUT=${OUT:-$B/rl} SFT=${SFT:-$B/sft} POOL=${POOL:-$B/fill/pool_0}
 SEED=${SEED:-42} POLL=${POLL:-2} CONCURRENCY=${CONCURRENCY:-48}
@@ -56,7 +57,28 @@ for f in "$TAU2PY" "$VLLM_BIN" "$PY"; do [ -x "$f" ] || stop_here "missing: $f";
 [ -n "${SFT_PY:-}" ] || cmp -s requirements/sft.lock.txt "$SFT/venv/ok" || stop_here "the SFT environment is not the one of this version: bash ops/sft_run.sh prep"
 for f in tasks.json answer_keys.json split_tasks.json db.json; do [ -s "$POOL/$f" ] || stop_here "missing: $POOL/$f"; done
 free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge 50 ] || stop_here "only $free GB free in $OUT, 50 needed"
-[ "$MODE" = test ] || [ "$(cat "$OUT/test_passed" 2>/dev/null)" = "$COMMIT" ] || stop_here "the GPU test has not passed with commit $COMMIT: bash ops/rl_run.sh test"
+# The test counts for a later commit too, as long as nothing changed that runs on the GPU or decides about its memory. Free to change: number of
+# steps, tickets per step, order of the tickets, texts, evaluation of the numbers (all tested on the CPU).
+same_on_gpu() {
+  local old=$1
+  git cat-file -e "$old^{commit}" 2>/dev/null || { echo "the tested commit $old is not in this clone"; return 1; }
+  git diff --quiet "$old" HEAD -- training_pipeline/rl_update.py training_pipeline/rl_loop.py sdg_pipeline/db_bahn/rollout.py sdg_pipeline/db_bahn/tau2_domain agent_format \
+    serving/merge_adapter.py requirements ops/lib/hw_profile.sh training_pipeline/hw_profile.py config/hardware config/pipeline_config.yaml config/agent_setup.json \
+    || { echo "changed since the test: $(git diff --name-only "$old" HEAD | tr '\n' ' ')"; return 1; }
+  # the functions that start the programs, and the environment they get
+  part() { sed -n -e '/^rl() {/,/^dev_stats()/p' -e '/^HW_PYTHON=/,/^export PATH=/p' -e '/^export PYTHONPATH=/p'; }
+  [ "$(git show "$old:ops/rl_run.sh" | part)" = "$(git show HEAD:ops/rl_run.sh | part)" ] || { echo "ops/rl_run.sh starts the programs differently since the test"; return 1; }
+  "$TAU2PY" - <(git show "$old:config/rl.yaml") config/rl.yaml <<'PY' || { echo "config/rl.yaml: a setting changed that needs a new test"; return 1; }
+import sys, yaml
+a, b = (yaml.safe_load(open(f, encoding="utf-8"))["settings"] for f in sys.argv[1:])
+free = {"steps", "save_every", "tickets_per_step", "learning_rate", "warmup_steps", "min_lr_ratio", "kl_coef"}
+sys.exit(any(a.get(k) != b.get(k) for k in (a.keys() | b.keys()) - free))
+PY
+}
+if [ "$MODE" = train ]; then
+  tested=$(cat "$OUT/test_passed" 2>/dev/null) || stop_here "the GPU test has not passed yet: bash ops/rl_run.sh test"
+  [ "$tested" = "$COMMIT" ] || why=$(same_on_gpu "$tested") || stop_here "the GPU test of $tested does not count for commit $COMMIT ($why): bash ops/rl_run.sh test"
+fi
 export DB_BAHN_DATA=$POOL
 FROM=$("$TAU2PY" -c 'import sys; from training_pipeline.rl_core import load; print(load(sys.argv[1])[1]["start"])' "$CONDITION" 2>>"$LOG") || stop_here "unknown condition: $CONDITION"
 setup() { local f; f=$("$TAU2PY" ops/lib/setup_flags.py config/agent_setup.json $([[ $CONDITION != react_* ]] || echo --react) 2>>"$LOG") || return 1; read -ra FLAGS <<<"$f"; }

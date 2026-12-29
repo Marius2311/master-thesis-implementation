@@ -11,7 +11,7 @@ GRPO training of the primary student (Qwen3-4B) in the environment of the custom
 
 - Both need the environment of the SFT (`ops/sft_run.sh prep`) and, except for `rl_only`, the finished SFT model of the same seed. The test uses seed 42.
 - Both take the lock `/data/msc/gpu.lock` and look for it every 2 s; the queued SFT runs look every 30 s, so a waiting RL test most likely goes in between two of them. Not guaranteed.
-- `train` is refused until `test` has passed with the same commit. The same command continues after a stop: complete steps and finished attempts are kept.
+- `train` is refused until `test` has passed. A test of an earlier commit counts if nothing changed that runs on the GPU or decides about its memory; the number of steps, the tickets per step and their order may change. The same command continues after a stop: complete steps and finished attempts are kept.
 - Results: `/data/msc/rl/summary_*.txt`; attempts of every step: `/data/msc/rl/<condition>_s<seed>/run/steps/<step>/episodes.jsonl`; the chosen adapter: `run/selected`, on top of `/data/msc/rl/start_<variant>_s<seed>` (rl_only: on top of the untrained model).
 
 ## 2. One step
@@ -44,7 +44,7 @@ Decisions inside:
 
 - **Decided by Marius (2026-12-29):** the same RL tickets for all conditions; the checkpoint with the highest task success on dev; SFT + RL starts from the selected SFT epoch of the same seed; own loop instead of verl; three seeds for `rl_only` and `sft_rl`, one for each ablation.
 - **Decided by Marius (2026-12-29):** every ticket equally often. A run that prefers half-solved tickets may follow at the very end as an outlook; nothing is built for it.
-- The order of the tickets depends only on the seed. Twins are always in the same step. 40 steps x 16 = 640 ticket visits of 1,218, so about half of the tickets are used once and none twice.
+- The order of the tickets depends only on the seed. Templates, and within them the kinds of deviation, are spread evenly, so a run that uses only a part of the tickets still covers the templates in proportion (idea from Marius's question of 29 Dec 2026). Twins are always in the same step. 40 steps x 16 = 640 ticket visits of 1,218, so about half of the tickets are used once and none twice.
 
 ## 4. Settings and sources
 

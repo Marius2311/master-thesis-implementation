@@ -40,9 +40,25 @@ def learning_rate(s: dict, step: int) -> float:
 
 
 # --- tickets --------------------------------------------------------------------------------------------------------
+def spread(units: list, kinds: list, r) -> list:
+    """A random order in which every kind comes evenly: each part of the list holds a kind in proportion to its size in the whole. `kinds`
+    names the features of a unit, the first one counts most; the units of one kind are spread by the next feature in the same way."""
+    if not kinds:
+        return r.sample(units, len(units))
+    groups: dict[str, list] = {}
+    for u in units:
+        groups.setdefault(kinds[0](u), []).append(u)
+    placed = []
+    for name in sorted(groups):
+        start = r.random()
+        placed += [((i + start) / len(groups[name]), r.random(), u) for i, u in enumerate(spread(groups[name], kinds[1:], r))]
+    return [u for *_, u in sorted(placed, key=lambda x: x[:2])]
+
+
 def ticket_plan(splits: dict, keys: dict, n_steps: int, per_step: int, seed: int, clean_tickets: bool = False) -> list[list[str]]:
     """The tickets of every step. Twins are always in the same step, so that both kinds of wrong checks keep their equal weight, and no
-    ticket comes a second time before all have been used. The order depends only on the seed: every condition sees the same tickets.
+    ticket comes a second time before all have been used. Templates, and within them the kinds of deviation, are spread evenly, so that a run
+    that uses only a part of the tickets still trains on every template in proportion. The order depends only on the seed: every condition sees the same tickets.
     clean_tickets (ordinary ReAct training): each manipulated ticket is replaced by a further clean one, at the same place."""
     from sdg_pipeline.db_bahn.seed_worldstate import rng
     ids = sorted(splits["rl_train"])
@@ -60,11 +76,16 @@ def ticket_plan(splits: dict, keys: dict, n_steps: int, per_step: int, seed: int
     units = [groups[g] for g in pairs] + [groups[a] + groups[b] for a, b in zip(singles[::2], singles[1::2])]
     if per_step % 2 or per_step // 2 > len(units):
         raise SystemExit(f"{per_step} tickets per step cannot be filled with whole pairs from {len(ids)} tickets")
+
+    def template(unit):
+        return keys[unit[0]]["template"]
+
+    def recipe(unit):
+        return next((str(d.get("recipe")) for t in unit for d in keys[t].get("deviations") or []), "")
     plan, queue, round_ = [], [], 0
     while len(plan) < n_steps:
         if len(queue) < per_step // 2:      # the few units left at the end of a round are not used in it
-            queue = list(units)
-            rng(seed, "rl_tickets", round_).shuffle(queue)
+            queue = spread(units, [template, recipe], rng(seed, "rl_tickets", round_))
             round_ += 1
         plan.append([swap.get(t, t) for u in queue[:per_step // 2] for t in u])
         queue = queue[per_step // 2:]
