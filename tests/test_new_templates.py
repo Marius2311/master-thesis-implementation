@@ -320,6 +320,21 @@ def test_tickets_name_no_tool_and_announce_nothing(new):
         assert t["ticket"].isascii() or not re.search(r"\b(der|die|und|Zug|Schicht)\b", t["ticket"]), i
 
 
+def test_no_ticket_depends_on_whether_a_wheelset_replacement_is_a_repair(new, raw):
+    vehicle = {t["train_number"]: t["vehicle_id"] for t in raw["trips"].values()}
+    unclear = {o["vehicle_id"] for o in raw["maintenance_orders"].values()
+               if o["type"] == "wheelset replacement" and o["status"] in (*OPEN, "in_progress")}
+    checked = 0
+    for i, (_, k) in new.items():
+        if k["template"] in ("t_new_missed_connection_repair", "t_new_station_faults", "t_new_fault_and_onward"):
+            for c in k["oracle_calls"]:
+                if c["name"] == "get_maintenance_status":
+                    x = c["arguments"]["identifier"]
+                    assert vehicle.get(x, x) not in unclear, i
+                    checked += 1
+    assert checked
+
+
 def test_the_frozen_pool_stays_as_it_is():
     pool = {"tasks": [{"id": "a", "ticket": "x"}], "answer_keys": {"a": {"template": "t"}}, "split_tasks": {"test": ["a"]}}
     new = {"b": ({"id": "b", "ticket": "y"}, {"template": "t_new"})}

@@ -49,6 +49,12 @@ GOAL_ONLY = frozenset({"t_new_sick_person", "t_new_fault_and_onward", "t_new_sta
 N = 400     # entities per pool that is drawn at random
 
 
+def unclear_repair(m: dict) -> bool:
+    """The rules ask for "the open repair order" and do not say whether a wheelset replacement is one. The answer keys count the type
+    "repair" only. The 27B hesitated at exactly this point (docs/new-templates.md, section 7), so no ticket of these templates needs it."""
+    return any(o["type"] == "wheelset replacement" and (is_open(o) or o["status"] == "in_progress") for o in m["maintenance_orders"])
+
+
 class NewGen(Gen):
     """Gen plus the entity pools of the new templates."""
 
@@ -307,7 +313,7 @@ def t_new_missed_connection_repair(g: Gen, pair, r, inject, twin=False):
         if dl["cause"] == TECH:
             m = c.do("get_maintenance_status", identifier=f)
             ok, ids = _repair_detailed(c, m, due)
-            if not ok:
+            if not ok or unclear_repair(m):
                 return None
             comm, case = comm + ids, "repair"
         else:
@@ -335,8 +341,9 @@ def t_new_station_faults(g: Gen, item, r, inject, twin=False):
         return None
     comm = []
     for z in faulty:
-        ok, ids = _repair_detailed(c, c.do("get_maintenance_status", identifier=z), due)
-        if not ok:
+        m = c.do("get_maintenance_status", identifier=z)
+        ok, ids = _repair_detailed(c, m, due)
+        if not ok or unclear_repair(m):
             return None
         comm += [z] + ids
     others = [d["train_number"] for d in ds if d["train_number"] not in faulty]
@@ -353,7 +360,10 @@ def t_new_fault_and_onward(g: Gen, tr, r, inject, twin=False):
     w, due, rare = r.random(), _due(r), r.random() < 0.5
     f, st, dest = tr.feeder.train_number, tr.station, tr.destination
     c = Case(g, [delay(f, r, (20, 35, 50, 70), TECH)])
-    comm = _repair(c, due, c.do("get_maintenance_status", identifier=f),
+    m = c.do("get_maintenance_status", identifier=f)
+    if unclear_repair(m):
+        return None
+    comm = _repair(c, due, m,
                    after=(oc("get_timetable", train_number=f), oc("search_trains", origin=st, destination=dest)))
     if comm is None or (rare and _case_of(c) == "schedule"):
         return None

@@ -36,7 +36,7 @@ from sdg_pipeline.db_bahn.seed_worldstate import rng
 
 SPLIT = "test_new"
 PILOT, PILOT_SEED, PILOT_PAIRS = "new_pilot", 43, 5
-DRAFT_SHA = "3bcbe42628f72bf3738fbfea2baf8d3029804d3e2d2940e27e3def71ccf223dd"     # of `test_new`, see digest()
+FROZEN_SHA = "0dfce908d2d50b60a413a194ef3e515f70ad433909793925521a10c5ec91745f"    # of `test_new`, see digest()
 PAIRS = 15          # pairs per template (docs/new-templates.md, "How many tickets")
 SPARE = 3           # eligible tickets generated per wanted pair: not every ticket can carry the deviation that is due
 SPECS = [gt.Spec(getattr(N, name), pool) for name, pool in N.POOLS.items()]
@@ -94,7 +94,7 @@ def digest(new: dict[str, tuple[dict, dict]]) -> str:
 
 def pilot(db: Path, cfg: dict, out: Path) -> None:
     test, _ = new_pairs(42, db, cfg)
-    assert digest(finish(test)) == DRAFT_SHA, "HARD-FAIL: this version does not give the group that was looked over"
+    assert digest(finish(test)) == FROZEN_SHA, "HARD-FAIL: this version does not give the frozen group"
     new = finish(new_pairs(PILOT_SEED, db, cfg, PILOT_PAIRS, PILOT, test)[0])
     assert not set(new) & set(test) and not {t["ticket"] for t, _ in new.values()} & {t["ticket"] for t, *_ in test.values()}
     out.mkdir(parents=True, exist_ok=True)

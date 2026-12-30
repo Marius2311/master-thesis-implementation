@@ -1,6 +1,6 @@
 # New ticket templates: the generalization test inside the domain (`test_new`)
 
-**Status: templates and example tickets approved by Marius (29 Dec 2026). The hash is frozen after the 27B check (section 7) and before any trained model is run on them.**
+**Status: approved by Marius (29 Dec 2026), checked with the 27B and frozen (30 Dec 2026, section 7).** No trained model has seen the tickets.
 
 The normal test uses new tickets, but the same 57 templates as the training. A good result there could partly come from recognising the kind of ticket. `test_new` asks for combinations of steps that no training template has, in the same world and with the same tools, rules, prompt and answer format. Code: `gen_templates_new.py` (templates), `gen_new_test.py` (builds the group), `evaluation/template_distance.py` (distance and difficulty), `tests/test_new_templates.py`.
 
@@ -22,10 +22,10 @@ The normal test uses new tickets, but the same 57 templates as the training. A g
 | `t_new_smaller_crew` | compare two crews, staff the smaller one, report its delay | `t_goal_staffing` | 0.15 |
 | `t_new_most_open_orders` | compare three vehicles, then schedule and find the driver | `t_long_depot_balance` | 0.20 |
 | `t_new_order_and_technician` | an order starts only if enough technicians are on duty | `t_action_batch_list` | 0.25 |
-| `t_new_missed_connection_repair` | missed connection, its cause, then the repair | `t_goal_late_trains` | 0.21 |
+| `t_new_missed_connection_repair` | missed connection, its cause, then the repair | `t_goal_late_trains` | 0.24 |
 | `t_new_station_faults` | late trains of a station, repair where a fault is the cause | `t_goal_late_trains` | 0.20 |
 | `t_new_free_on_day` | compare three people on another day | `t_info_employee` | 0.50 |
-| `t_new_fault_and_onward` (goal only) | one fault, two consequences: vehicle and passengers | `t_goal_fault_and_driver` | 0.33 |
+| `t_new_fault_and_onward` (goal only) | one fault, two consequences: vehicle and passengers | `t_goal_fault_and_driver` | 0.31 |
 | `t_new_status_of_late_train` (goal only) | find the late train first, then its status report | `t_goal_status` | 0.20 |
 
 In the normal test, every undisturbed ticket has the tool sequence of some training ticket (distance 0.00). In `test_new` none has (average 0.24). The distance sees only the order of the tools, not the wording or which value goes where. The new tickets are related to the training on purpose; they are not another domain.
@@ -41,11 +41,11 @@ In the normal test, every undisturbed ticket has the tool sequence of some train
 
 | Undisturbed tickets, average | Normal test | `test_new` |
 |---|---|---|
-| calls of the reference solution | 4.9 | 5.6 |
-| different tools | 3.6 | 4.2 |
+| calls of the reference solution | 4.9 | 5.5 |
+| different tools | 3.6 | 4.1 |
 | longest chain of dependent steps | 2.7 | 3.0 |
 | conditions | 1.1 | 1.5 |
-| facts in the answer | 2.9 | 3.7 |
+| facts in the answer | 2.9 | 3.8 |
 | goal-only tickets | 35% | 30% |
 
 The new tickets are somewhat longer. A lower score alone therefore does not prove memorisation. The untrained 4B, the 27B and the 122B solve both groups too: they never saw any template, so their difference between the groups measures the difficulty.
@@ -77,9 +77,9 @@ PYTHONPATH=. python sdg_pipeline/db_bahn/gen_new_test.py --pool POOL --out NEW_P
 DB_BAHN_DATA=NEW_POOL PYTHONPATH=. python sdg_pipeline/db_bahn/rollout.py --split test_new --k 4 ...     # same options as for `test`
 ```
 
-Results go in their own file and are reported on their own; `evaluation/metrics/report.py` accepts them only with `--final-eval`, like the test. The step in the final evaluation script is still to be written. sha256 of the draft group (tasks and answer keys): `3bcbe42628f72bf3738fbfea2baf8d3029804d3e2d2940e27e3def71ccf223dd`.
+Results go in their own file and are reported on their own; `evaluation/metrics/report.py` accepts them only with `--final-eval`, like the test. The step in the final evaluation script is still to be written. sha256 of the frozen group (tasks and answer keys): `0dfce908d2d50b60a413a194ef3e515f70ad433909793925521a10c5ec91745f`.
 
-**Not tested yet:** no model has solved these tickets.
+**Not tested yet:** no model has solved these 300 tickets, only the 100 others of section 7.
 
 ## 7. The 27B check before the freeze
 
@@ -96,4 +96,19 @@ bash ops/new_templates_check.sh      # waits for the lock of the trainings, resu
 - After a change, `test_new` is built again and the changed templates are checked again. Then the hash is written down here as frozen.
 - The 27B is one of the compared models. It only sees tickets outside `test_new`, no trained model takes part, and its score on `new_pilot` is not reported as a result.
 
-sha256 of `new_pilot`: `bf4cb970c77fd22de636b1af2565c1e0619fea5182d08b42469d61853b0ca9b8`.
+sha256 of the `new_pilot` that was run: `bf4cb970c77fd22de636b1af2565c1e0619fea5182d08b42469d61853b0ca9b8`.
+
+**Result (30 Dec 2026, commit 7812ce6): 78 of 100 solved,** 44 of 50 without a deviation and 34 of 50 with one. All 22 failures were read against ticket, rules and key (from the shortened runs of `summary.txt`). No key is wrong.
+
+| Cause | Runs |
+|---|---|
+| Cut off at 3,072 tokens in one turn, no sign of an unclear ticket | 13 |
+| Cut off after weighing or misreading whether a wheelset replacement is a repair | 2 |
+| Wheelset order carried out instead of scheduling a repair (missed deviation as well) | 1 |
+| Mistake of the model: missed deviation, change not repeated after it was not saved, wrong calculation of a shift | 6 |
+
+**The unclear point.** The rules ask for "the open repair order". The world also has the type "wheelset replacement", and no rule says whether that is a repair; the keys count only the type "repair". `unclear_repair` now leaves out every vehicle with an open or running wheelset replacement in the three templates concerned. No wording changed. In the draft, 22 of 300 tasks were affected. The choice of tickets and deviations is drawn in turns over all templates, so part of the other tickets changed as well. A second run of the 27B is not needed: 20 of the 30 pilot tasks of these three templates had no such vehicle, and it solved 18 of them (the other two were cut off).
+
+**The same point in the frozen pool** (not changed, the models are trained on it): 33 of 1,178 test tasks, 54 of 935 dev tasks, 343 of 7,961 SFT tasks. The key always reads it the same way, so trained models learn the reading and untrained ones have to guess it. The final evaluation should therefore also be computed without these 33 test tasks.
+
+**Not tested by this group:** in `t_new_order_and_technician` enough technicians are on duty in all 15 pairs, so the answer "too few technicians" does not occur.
