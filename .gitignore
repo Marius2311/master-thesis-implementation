@@ -85,6 +85,7 @@ docs/*
 !docs/check-scoring.md
 !docs/metrics.md
 !docs/training-data.md
+!docs/new-templates.md
 
 # Docker
 docker/*.tar

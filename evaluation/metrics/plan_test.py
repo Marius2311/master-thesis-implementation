@@ -63,7 +63,7 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=3072, help="as per turn in a normal run")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
-    if args.split == "test" and not args.final_eval:
+    if args.split.startswith("test") and not args.final_eval:
         ap.error("the test split is used once, in the final evaluation (--final-eval)")
     os.environ["DB_BAHN_DATA"] = str(args.data.resolve())       # before the domain is imported
     from data_pipeline.common import load_config
