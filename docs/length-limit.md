@@ -4,23 +4,24 @@ All runs so far allow 3,072 tokens per message (teacher, RL attempts, dev). Mari
 
 ## The measurement
 
-`ops/length_limit_check.sh`: the SFT model of seed 42 solves all dev tickets once with **16,384** tokens per message. Everything else is `dev_run` of `ops/sft_run.sh`. `evaluation/length_limit.py run` adds the tokens of every single message to the records; `rollout.py` is not changed, because the GPU test of the RL counts only while it stays the same.
+`ops/length_limit_check.sh`: SFT and SFT + RL, both seed 42, solve all dev tickets once with **16,384** tokens per message. Everything else is the dev run of `ops/rl_run.sh`. The RL adapter is loaded next to the merged SFT model and never merged itself; both use the same server. `evaluation/length_limit.py run` adds the tokens of every single message to the records; `rollout.py` is not changed, because the GPU test of the RL counts only while it stays the same.
+
+**When:** after the first RL run (decided by Marius, 30 Dec 2026). The script can be started at any time. It queues for the card while `sft_rl_s42` holds it, so it gets the gap right after that run. If that run stops without a result, it gives the card back and waits on.
 
 **One run answers all limits.** The limit does not change how a message is sampled, it only ends it. With a lower limit, the same attempt would be identical up to the first message that is longer and would end there, unsolved. `report` applies this for 3,072 to 16,384 (`tests/test_length_limit.py` compares it with attempts really made with the lower limit).
 
 - No second run with 3,072 is needed as a control. The stored one is only compared as a check that nothing else differs.
 - The difference between two limits contains no noise between runs: if 6% of the attempts are longer than 3,072 and half of them get solved, the gain is 3.0 points with a 95% interval of about +/- 1.1. Two separate runs would give about +/- 3 at most.
-- It is one training seed. The interval covers the choice of the tickets and not other seeds.
+- SFT + RL against SFT at one limit are two separate runs, so that difference holds chance (about +/- 3 points at most). How much the difference **changes** with the limit is read off the same attempts and does not hold it.
+- It is one training seed per model. The interval covers the choice of the tickets and not other seeds.
 
 **The context stays at 32,768.** vLLM 0.33.0 shortens the limit of a message to what is left of the context and refuses nothing (`get_max_tokens`, read in the source). A higher limit therefore takes no room from the conversation. The report counts the attempts that filled the context.
 
-## Rule for the value (proposed, fixed before the result is known, to be confirmed by Marius)
+## The value is not decided by this check
 
-1. If 16,384 solves less than 1 point more than 3,072, the test stays at 3,072.
-2. Otherwise the smallest of 3,072, 4,096, 6,144, 8,192, 12,288 and 16,384 that is at most 0.5 points below 16,384.
-3. The same limit for every model, fixed before any test result. No test ticket is used here.
+Marius, 30 Dec 2026: the check shows the effects, he decides afterwards. No automatic rule (an earlier draft of this file had one). Still fixed: the same limit for every model, decided before any test result, and no test ticket is used here.
 
-## What follows for the final evaluation
+## Suggestions for the final evaluation
 
 - **Report both limits.** The test runs should store the tokens per message as here. Then the result at 3,072, the limit of the training, comes from the same runs without more GPU time.
 - **SFT against SFT + RL.** RL is trained and its checkpoint is chosen at 3,072, where a cut-off attempt is unsolved. Part of its gain can be that it learns to stay short. With a higher limit this part moves from task success to the tokens. Both numbers together separate "solves more" from "needs less".

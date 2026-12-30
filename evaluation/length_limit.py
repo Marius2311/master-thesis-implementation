@@ -8,7 +8,7 @@ What the limit of tokens per message costs a model on dev (docs/length-limit.md)
                                           Standard library only, reads and prints
     length_limit.py run -- FLAGS          sdg_pipeline/db_bahn/rollout.py with the same FLAGS; each record also gets the tokens of every single
                                           request (usage.per_request), which rollout.py itself only stores as a sum
-    length_limit.py report --pool POOL --runs RUNS.jsonl [--stored RUNS.jsonl]
+    length_limit.py report --pool POOL --runs RUNS.jsonl [--stored RUNS.jsonl] [--rl RUNS.jsonl --rl-stored RUNS.jsonl]
                                           the same attempts under every limit up to the one they were made with
 
 Why one run is enough for all limits: the limit does not change how a message is sampled, it only ends it. An attempt made with a high limit
@@ -192,6 +192,29 @@ def report(pool: Path, runs: Path, stored: Path | None) -> list[str]:
     return out
 
 
+def both(pool: Path, sft: Path, rl: Path) -> list[str]:
+    """SFT + RL against SFT under every limit. Two separate runs, so each difference holds chance; how much it CHANGES with the limit does not
+    depend on a second run, because every limit is read off the same attempts."""
+    from ops.lib.rl_stats import interval, paired
+    load = lambda name: json.loads((pool / name).read_text(encoding="utf-8"))      # noqa: E731
+    keys, tasks = load("answer_keys.json"), {t["id"]: t for t in load("tasks.json")}
+    a, b = ({r["task_id"]: r for r in rows(f) if not SERVER.search(str(r["finish_reason"]))} for f in (sft, rl))
+    ids = sorted(a.keys() & b.keys())
+    units, top = paired(ids, keys), a[ids[0]]["gen_params"]["max_tokens"]
+    mean = lambda xs: sum(xs) / len(xs)      # noqa: E731
+    show = lambda g: f"{100 * g[0]:+.1f} [{100 * g[1]:+.1f}, {100 * g[2]:+.1f}]"      # noqa: E731
+    out = [f"SFT + RL against SFT on the same {len(ids)} dev tickets:", "   limit  solved SFT -> SFT + RL       difference in points   cut off          tokens/ticket    change of the difference against 3,072"]
+    first = None
+    for x in [x for x in LIMITS if x < top] + [top]:
+        u, v = ({t: under(d[t], x, tasks[t], keys[t]) for t in ids} for d in (a, b))
+        gap = {t: {"g": v[t]["score"]["score"] - u[t]["score"]["score"]} for t in ids}
+        first = first or gap
+        s, r = (mean([w[t]["score"]["score"] for t in ids]) for w in (u, v))
+        out.append(f"  {x:6,}  {s:6.1%} -> {r:6.1%}  {show(interval(units, {t: {} for t in ids}, gap, 'g')):>32}   {mean([u[t]['cut'] for t in ids]):5.1%} -> {mean([v[t]['cut'] for t in ids]):5.1%}"
+                   f"  {mean([u[t]['tokens'] for t in ids]):6.0f} -> {mean([v[t]['tokens'] for t in ids]):6.0f}" + ("" if gap is first else f"   {show(interval(units, first, gap, 'g'))}"))
+    return out
+
+
 def main() -> None:
     if sys.argv[1:2] == ["run"]:
         return run([x for x in sys.argv[2:] if x != "--"])
@@ -205,11 +228,16 @@ def main() -> None:
     p.add_argument("--pool", type=Path, required=True)
     p.add_argument("--runs", type=Path, required=True)
     p.add_argument("--stored", type=Path)
+    p.add_argument("--rl", type=Path, help="the same for the model after RL; adds the comparison of both")
+    p.add_argument("--rl-stored", type=Path)
     a = ap.parse_args()
     if a.part == "look":
         look(a.pool, a.files, a.examples)
     else:
-        print("\n".join(report(a.pool, a.runs, a.stored)))
+        out = report(a.pool, a.runs, a.stored)
+        if a.rl:
+            out = ["", "######## SFT", *out, "", "######## SFT + RL", *report(a.pool, a.rl, a.rl_stored), "", "######## BOTH", *both(a.pool, a.runs, a.rl)]
+        print("\n".join(out))
 
 
 if __name__ == "__main__":
