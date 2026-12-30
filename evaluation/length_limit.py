@@ -23,12 +23,14 @@ import re
 import statistics
 import sys
 from collections import Counter
+from functools import cache
 from pathlib import Path
 
 LIMITS = (3072, 4096, 6144, 8192, 12288, 16384)
 SERVER = re.compile(r"error:.*(Connect|Timeout|HTTP 5|Disconnected)")
 
 
+@cache      # the comparison of both models uses the same records, with what `under` stored in them
 def rows(path) -> list[dict]:
     with open(path, encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
@@ -124,7 +126,14 @@ def run(flags: list[str]) -> None:
 
 # --- report ------------------------------------------------------------------------------------------
 def under(rec: dict, limit: int, task: dict, key: dict) -> dict:
-    """The attempt as it would have ended with this limit."""
+    """The attempt as it would have ended with this limit. Scoring takes about a second, so every result is kept."""
+    known = rec.setdefault("_under", {})
+    if limit not in known:
+        known[limit] = _under(rec, limit, task, key)
+    return known[limit]
+
+
+def _under(rec: dict, limit: int, task: dict, key: dict) -> dict:
     from evaluation.trajectory_reward import score_trajectory
     from sdg_pipeline.db_bahn.rollout import read_turn
     used = [c for _, c in (rec.get("usage") or {}).get("per_request") or []]
@@ -149,7 +158,7 @@ def report(pool: Path, runs: Path, stored: Path | None) -> list[str]:
     if any(r["split"] != "dev" for r in recs):
         sys.exit(f"{runs} holds tasks that are not from dev")
     lost = [r for r in recs if SERVER.search(str(r["finish_reason"]))]
-    recs = [r for r in recs if r not in lost]
+    recs = [r for r in recs if not SERVER.search(str(r["finish_reason"]))]
     top = recs[0]["gen_params"]["max_tokens"]
     ids, units = [r["task_id"] for r in recs], paired([r["task_id"] for r in recs], keys)
     mean = lambda xs: sum(xs) / max(1, len(xs))      # noqa: E731
