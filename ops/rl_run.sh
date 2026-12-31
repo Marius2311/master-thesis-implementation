@@ -10,6 +10,8 @@
 #                                CONDITION: rl_only | sft_rl | outcome_only | no_self_caused | react_twins | react_clean (config/rl.yaml)
 #                                STEPS: number of updates, default in config/rl.yaml
 #   bash ops/rl_run.sh base      the untrained model on all dev tasks, the reference of RL without SFT
+#   bash ops/rl_run.sh repair    repeats the attempts of all finished dev runs (untrained, SFT, RL) that were lost through a failed request, and only those,
+#                                then chooses again by the unchanged rule (docs/rl-training.md, section 9). Without lost attempts it needs no GPU time
 #   bash ops/rl_run.sh speed     the same RL step with 48, 72, 96 and 128 attempts at a time; the later runs use the fastest (file $OUT/concurrency)
 # Start both in tmux. They wait for the lock /data/msc/gpu.lock, which the SFT also uses, and until no other program uses the card.
 # Needs the SFT environment (ops/sft_run.sh prep) and, except for rl_only, the finished SFT model of the same seed (test: seed 42).
@@ -22,13 +24,13 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 MODE=${1:-}
-case "$MODE" in test|train|base|speed) ;; *) sed -n '3,25p' "$0"; exit 2 ;; esac
+case "$MODE" in test|train|base|speed|repair) ;; *) sed -n '3,27p' "$0"; exit 2 ;; esac
 export B=${B:-/data/msc}
 OUT=${OUT:-$B/rl} SFT=${SFT:-$B/sft} POOL=${POOL:-$B/fill/pool_0}
 SEED=${SEED:-42} POLL=${POLL:-2} CONCURRENCY=${CONCURRENCY:-$(cat "$OUT/concurrency" 2>/dev/null || echo 48)}
 [ "$MODE" = speed ] && CONDITION=sft_rl SEED=42
 [ "$MODE" = test ] && CONDITION=sft_rl SEED=42
-[ "$MODE" = base ] && CONDITION=rl_only SEED=0
+[ "$MODE" = base ] || [ "$MODE" = repair ] && CONDITION=rl_only SEED=0
 CONDITION=${CONDITION:?name the condition, for example CONDITION=sft_rl}
 # rule for the checkpoint, see pick() in ops/lib/sft_stats.py: where the reward is the outcome alone, task success alone decides
 case "$CONDITION" in react_*|outcome_only) WITHIN=0 ;; *) WITHIN=0.01 ;; esac
@@ -69,9 +71,12 @@ free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge 25 ] ||
 same_on_gpu() {
   local old=$1
   git cat-file -e "$old^{commit}" 2>/dev/null || { echo "the tested commit $old is not in this clone"; return 1; }
-  git diff --quiet "$old" HEAD -- training_pipeline/rl_update.py training_pipeline/rl_loop.py sdg_pipeline/db_bahn/rollout.py sdg_pipeline/db_bahn/tau2_domain agent_format \
+  git diff --quiet "$old" HEAD -- training_pipeline/rl_update.py training_pipeline/rl_loop.py sdg_pipeline/db_bahn/tau2_domain agent_format \
     serving/merge_adapter.py requirements ops/lib/hw_profile.sh training_pipeline/hw_profile.py config/hardware config/pipeline_config.yaml config/agent_setup.json \
     || { echo "changed since the test: $(git diff --name-only "$old" HEAD | tr '\n' ' ')"; return 1; }
+  # rollout.py is the same as well, except for one line: since 31 Dec 2026 every request has a connection of its own (section 9)
+  one_line() { sed 's/^    client = httpx\.Client(timeout=timeout, limits=httpx\.Limits(max_keepalive_connections=0)) .*$/    client = httpx.Client(timeout=timeout)/'; }
+  [ "$(git show "$old:sdg_pipeline/db_bahn/rollout.py" | one_line)" = "$(git show HEAD:sdg_pipeline/db_bahn/rollout.py | one_line)" ] || { echo "changed since the test: sdg_pipeline/db_bahn/rollout.py"; return 1; }
   # the functions that start the programs, and the environment they get
   part() { sed -n -e '/^rl() {/,/^dev_stats()/p' -e '/^HW_PYTHON=/,/^export PATH=/p' -e '/^export PYTHONPATH=/p'; }
   [ "$(git show "$old:ops/rl_run.sh" | part)" = "$(git show HEAD:ops/rl_run.sh | part)" ] || { echo "ops/rl_run.sh starts the programs differently since the test"; return 1; }
@@ -157,6 +162,7 @@ dev_run() {   # dev_run MODEL NAME OUTPUT [flags]: one attempt per dev task, exa
 }
 stats() { "$TAU2PY" ops/lib/rl_stats.py "$@" 2>>"$LOG" | tee -a "$SUM" || { tail -3 "$LOG"; stop_here "rl_stats.py $1: $(tail -1 "$LOG")"; }; }
 dev_stats() { "$PY" ops/lib/sft_stats.py dev "$POOL" "$@" 2>>"$LOG" | tee -a "$SUM" || stop_here "the numbers on dev are not usable: $(tail -1 "$LOG")"; }
+source ops/lib/mend.sh
 fail() { tail -5 "$LOG"; stop_here "$1: $(grep -v '^ *$' "$LOG" | tail -1 | cut -c1-300)"; }
 # An RL adapter is never merged for an evaluation: the weights of the starting model lie on the grid of bfloat16, and rounding to it again undoes most of
 # a small update (docs/rl-training.md, section 4). It is loaded next to the starting model instead, with the calls of training_pipeline/rl_loop.py.
@@ -184,10 +190,84 @@ if [ "$MODE" = base ]; then
     say "the untrained model on all dev tasks"
     serve "$STUDENT" || stop_here "vLLM cannot serve the untrained model"
     dev_run "$STUDENT" base "$OUT/base/dev_ep0.jsonl" ${DEV_FLAGS:-} || fail "the dev run failed; the same command repeats it"
+    mend "$STUDENT" base "$OUT/base/dev_ep0.jsonl" || fail "attempts were lost for good; the same command repeats the dev run"
     stop_all; touch "$OUT/base/dev_ep0.jsonl.done"
   fi
   dev_stats "$OUT/base/dev_ep0.jsonl"; gpu_note
   note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"; exit 0
+fi
+
+# --- repair -----------------------------------------------------------------------------------------
+# Every file is repaired with the model it came from, served as it was then: the SFT epochs merged, the RL steps as adapters on their starting model.
+if [ "$MODE" = repair ]; then
+  T=$OUT/repair; mkdir -p "$T"; files=() todo=0
+  for f in "$OUT"/base/dev_ep0.jsonl "$SFT"/full_s[0-9]*/dev_ep*.jsonl "$OUT"/sft_rl_s[0-9]*/dev_ep*.jsonl "$OUT"/rl_only_s[0-9]*/dev_ep*.jsonl; do
+    [ -f "$f.done" ] || continue
+    n=$("$TAU2PY" ops/lib/lost_attempts.py ids "$f" "$T/ids" 2>>"$LOG") || fail "$f cannot be read"
+    files+=("$f"); todo=$((todo + n)); note "  $(basename "$(dirname "$f")")/$(basename "$f" .jsonl): $n lost"
+  done
+  [ ${#files[@]} -gt 0 ] || stop_here "no finished dev run was found"
+  note "$todo lost attempts in ${#files[@]} dev runs"
+  has_lost() { [ "$("$TAU2PY" ops/lib/lost_attempts.py ids "$1" "$T/ids" 2>>"$LOG")" != 0 ]; }      # also when it cannot be counted; mend then stops
+  broken() { fail "$1 could not be repaired; the same command continues"; }
+  begins_with() {       # the SFT epoch an RL run started from, as its summary names it, checked with the adapter itself
+    local line ep; line=$(grep '^starting model: SFT ep' "$OUT/summary_$(basename "$1").txt" 2>/dev/null | tail -1); ep=$(sed 's/^starting model: SFT \(ep[0-9]*\),.*/\1/' <<<"$line")
+    [ -n "$ep" ] && [ "${line##* }" = "$(sha256sum "$SFT/full_s${1##*_s}/run/$ep/adapter_model.safetensors" | cut -c1-16)" ] && echo "$ep"
+  }
+  for f in "${files[@]}"; do
+    d=$(dirname "$f") ep=$(basename "$f" .jsonl); ep=${ep#dev_}; run=$(basename "$d")
+    case "$d" in "$OUT"/base|"$SFT"/*) ;; *) continue ;; esac
+    has_lost "$f" || continue
+    say "$run, $ep"; model=$STUDENT label=base
+    if [ "$run" != base ]; then
+      model=$T/merged label=$run-$ep
+      rm -rf "$OUT/repair/merged"; merge "$d/run/$ep" "$model" || fail "$run $ep could not be merged"
+    fi
+    serve "$model" || stop_here "vLLM cannot serve $run $ep"
+    mend "$model" "$label" "$f" || broken "$run $ep"
+    stop_all; rm -rf "$OUT/repair/merged"
+  done
+  for d in "$OUT"/sft_rl_s[0-9]* "$OUT"/rl_only_s[0-9]*; do
+    [ -d "$d" ] || continue
+    run=$(basename "$d") START=$STUDENT
+    for f in "${files[@]}"; do
+      [ "$(dirname "$f")" = "$d" ] && has_lost "$f" || continue
+      n=${f##*/dev_ep}; n=${n%.jsonl}
+      if [ -z "$VLLM_PID" ]; then
+        if [[ $run = sft_rl_* ]]; then
+          ep=$(begins_with "$d") || stop_here "the SFT model that $run started from is not known or has changed"
+          START=$T/merged; rm -rf "$OUT/repair/merged"; say "merging the starting model of $run (SFT $ep)"
+          merge "$SFT/full_s${run##*_s}/run/$ep" "$START" || fail "the starting model of $run could not be merged"
+        fi
+        serve_start || stop_here "vLLM cannot serve the starting model of $run"
+      fi
+      say "$run, step $n"
+      adapter load "$run-step$n" "$d/run/steps/$(printf %04d "$n")/adapter" || stop_here "vLLM cannot load the adapter of $run, step $n"
+      mend "$run-step$n" "$run-step$n" "$f" || broken "$run step $n"
+      adapter unload "$run-step$n" || stop_all
+    done
+    stop_all; rm -rf "$OUT/repair/merged"
+  done
+  say "numbers and choice again"
+  for d in "$SFT"/full_s[0-9]* "$OUT"/sft_rl_s[0-9]* "$OUT"/rl_only_s[0-9]*; do
+    [ -e "$d/run/selected" ] || continue        # not finished: it chooses by itself later
+    run=$(basename "$d"); note "$run"; dev_stats "$d"/dev_ep*.jsonl
+    best=$("$PY" ops/lib/sft_stats.py best --within "$WITHIN" "$d"/dev_ep*.jsonl 2>>"$LOG") || stop_here "no choice for $run"
+    ep=${best#dev_} link=${best#dev_}; [[ $run = full_* ]] || link=steps/$(printf %04d "${ep#ep}")/adapter
+    was=$(readlink "$d/run/selected")
+    if [ "$was" = "$link" ]; then note "  chosen as before: $ep"; else
+      ln -sfn "$link" "$d/run/selected"; note "  NOTE: the choice changed from $was to $link"; fi
+    if [[ $run = full_* ]] && [ -d "$OUT/sft_rl_s${run##*_s}" ]; then      # no_self_caused has to start from the same epoch as sft_rl
+      from=$(begins_with "$OUT/sft_rl_s${run##*_s}") || from="an unknown epoch"
+      [ "$from" = "$ep" ] || note "  NOTE: sft_rl_s${run##*_s} started from $from, not from $ep; ask before no_self_caused starts"
+    fi
+    before=$OUT/base/dev_ep0.jsonl
+    if [[ $run = sft_rl_* ]]; then ep=$(begins_with "$d") || stop_here "the SFT model that $run started from is not known or has changed"; before=$SFT/full_s${run##*_s}/dev_$ep.jsonl; fi
+    [[ $run = full_* ]] || [ ! -s "$before" ] || stats compare "$POOL" "$before" "$d/$best.jsonl"
+    old=$OUT/summary_$run.txt; [[ $run != full_* ]] || old=$SFT/summary_$run.txt
+    [ ! -s "$old" ] || grep -q 'summary_repair' "$old" || echo "NOTE: the numbers on dev above are from before the repair; the valid ones are in $SUM" >>"$old"
+  done
+  gpu_note; note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"; exit 0
 fi
 
 # --- the model the RL starts from --------------------------------------------------------------------
@@ -265,6 +345,7 @@ for a in "$R"/run/steps/*/adapter; do
   [ -n "$VLLM_PID" ] || serve_start || stop_here "vLLM cannot serve $START"
   adapter load "$NAME-step$n" "$a" || stop_here "vLLM cannot load the adapter of step $n"
   dev_run "$NAME-step$n" "$NAME-step$n" "$R/dev_ep$n.jsonl" ${DEV_FLAGS:-} || fail "the dev run of step $n failed; the same command repeats it"
+  mend "$NAME-step$n" "$NAME-step$n" "$R/dev_ep$n.jsonl" || fail "attempts of step $n were lost for good; the same command repeats the dev run"
   touch "$R/dev_ep$n.jsonl.done"; adapter unload "$NAME-step$n" || stop_all      # a new server for the next one
 done
 stop_all

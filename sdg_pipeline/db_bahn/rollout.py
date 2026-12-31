@@ -127,7 +127,7 @@ def make_teacher_call(cfg: dict, timeout: float = 600.0, seed_key: tuple | None 
     """seed_key (with cfg["seed"]): every request gets its own seed derived from it, so that two settings draw the same
     random numbers for the same task, sample and turn (paired comparison)."""
     import httpx
-    client = httpx.Client(timeout=timeout)
+    client = httpx.Client(timeout=timeout, limits=httpx.Limits(max_keepalive_connections=0))   # docs/rl-training.md, section 9
     url = cfg["api_base"].rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {cfg['api_key']}"}
     native = bool(cfg.get("native_tools"))

@@ -153,6 +153,7 @@ dev_run() {   # dev_run MODEL NAME OUTPUT [flags]: one attempt per dev task, as 
 }
 stats() { "$PY" ops/lib/sft_stats.py "$@" 2>>"$LOG" | tee -a "$SUM" || { tail -5 "$LOG"; stop_here "the numbers of $2 are not usable"; }; }
 
+source ops/lib/mend.sh
 # --- test ------------------------------------------------------------------------------------------
 if [ "$MODE" = test ]; then
   T=$OUT/test; rm -rf "$T" "$OUT/test_passed"; mkdir -p "$T"
@@ -227,6 +228,7 @@ for ep in $(seq "$EPOCHS"); do
   merge "$R/run/ep$ep" "$R/merged_ep$ep" || { tail -5 "$LOG"; stop_here "merging epoch $ep failed"; }
   serve "$R/merged_ep$ep" || stop_here "vLLM cannot serve epoch $ep"
   dev_run "$R/merged_ep$ep" "$NAME-ep$ep" "$R/dev_ep$ep.jsonl" ${DEV_FLAGS:-} || { tail -5 "$LOG"; stop_here "the dev run of epoch $ep failed; the same command repeats it"; }
+  mend "$R/merged_ep$ep" "$NAME-ep$ep" "$R/dev_ep$ep.jsonl" || { tail -5 "$LOG"; stop_here "attempts of epoch $ep were lost for good; the same command repeats the dev run"; }
   stop_vllm; touch "$R/dev_ep$ep.jsonl.done"
   rm -rf "$R/merged_ep$ep"        # 8 GB; serving/merge_adapter.py makes it again from the adapter
 done

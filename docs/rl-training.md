@@ -7,7 +7,7 @@ GRPO training of the primary student (Qwen3-4B) in the environment of the custom
 | Step | Command |
 |---|---|
 | GPU test | `tmux new -d -s rltest "bash ops/rl_run.sh test > /data/msc/rl_test.log 2>&1"` |
-| **everything that is left**, one after the other, after the SFT (section 5) | `tmux new -d -s rlqueue "STEPS=<n> bash ops/rl_queue.sh > /data/msc/rl_queue.log 2>&1"` |
+| **everything that is left**, one after the other, after the SFT (section 8) | `tmux new -d -s rlqueue "STEPS=<n> bash ops/rl_queue.sh > /data/msc/rl_queue.log 2>&1"` |
 | one real run | `tmux new -d -s rl "CONDITION=sft_rl SEED=42 bash ops/rl_run.sh train > /data/msc/rl_train.log 2>&1"` |
 
 - Both need the environment of the SFT (`ops/sft_run.sh prep`) and, except for `rl_only`, the finished SFT model of the same seed. The test uses seed 42.
@@ -112,7 +112,7 @@ Read in the source of verl 0.8.0 (wheel from PyPI) on 29 Dec 2026. The gradient 
 - Groups in which all eight attempts get the same reward teach nothing. The check score already makes this rarer than a pure outcome reward, because attempts with the same outcome can differ in their checks. The summary reports the share of groups with a signal.
 - An advantage per step instead of per attempt exists as a research topic (for example 2505.11821), but it changes the method and is not used here.
 
-## 5. The whole chain (`ops/rl_queue.sh`)
+## 8. The whole chain (`ops/rl_queue.sh`)
 
 Asked for by Marius on 29 Dec 2026: one command for everything after the SFT seeds, core runs first. Order:
 
@@ -121,6 +121,7 @@ Asked for by Marius on 29 Dec 2026: one command for everything after the SFT see
 | `speed`, `base` | attempts at a time; the untrained model on dev | `ops/rl_run.sh` |
 | `trial` | every part of the later stages once in small, so that a fault shows days before it matters. A failure stops nothing | `ops/chain_trial.sh` |
 | `sft_rl`, `rl_only` | seeds 42, 43, 44 in turn | `ops/rl_run.sh` |
+| `repair` | after the first seed of both: attempts lost on dev through a failed request (section 9) | `ops/rl_run.sh repair` |
 | `teacher`, `sft`, RL of `react_twins` | the 27B solves the tickets of the main set without plans and checks; SFT with the settings of the main SFT; RL with the outcome as reward | `ops/teacher_runs.sh`, `ops/sft_run.sh`, `ops/rl_run.sh` |
 | `no_self_caused` | ablation, starts from the main SFT model | `ops/rl_run.sh` |
 | `teacher`, `sft`, RL of `outcome_only` | ablation; further free runs only for the tickets without a solved one | the same three |
@@ -129,6 +130,27 @@ Asked for by Marius on 29 Dec 2026: one command for everything after the SFT see
 - **Fewer seeds of RL only** (`rl_stats.py rl_only`, on dev, fixed before the first RL result): no second seed if the first one is not reliably better than the untrained model (95% interval of the difference in task success; proposed by Claude, no objection); no third seed if both finished ones are more than 20 points below SFT + RL with the same seed (limit set by Marius: a closer model could still be interesting on the public benchmarks). If a number is missing, the seed runs. The numbers and the decision stand in `queue.txt` and belong in the thesis. `touch /data/msc/rl/force_rl_only` and the start command again run the seeds all the same.
 - **Independent parts.** A part that stops is continued once, then the next one follows; what is not finished is tried once more at the end. A part whose data or model is missing is skipped. No core run uses anything of a later part.
 - **Continue** after a stop or a reboot with the same command, also with a later commit: finished parts are skipped. The GPU tests of SFT and RL count for a later commit as long as the training and the way it is started are the same (`same_training`, `same_on_gpu`).
+- **Another version while a part is running:** `TAKEOVER=1 STEPS=64 bash ops/rl_queue.sh` from a new clone. The active queue finishes its part and leaves out all others (skip files, listed in `handover.txt`); the new one then removes these files and goes on. After a reboot start only the new one again.
 - **Tables** (`compare.txt`): each further model next to the full method, SFT with SFT and SFT + RL with SFT + RL of the same seed, separately for dev tickets with a deviation and for their twins; `react_clean` also next to `react_twins`.
 - **Never run on the GPU before the chain itself:** more than 48 attempts at a time, the 27B with `--solve-only`, SFT and RL with the ReAct prompt, SFT on the outcome-only set, the dev runs with a loaded adapter and the server settings of the evaluation, the queue. `trial` covers all but the first, the last and the outcome-only SFT.
 - `react_clean` may lack up to 5% of the replacements if the 27B solves too few further clean tickets; `manifest.json` counts them.
+
+## 9. Attempts lost through a failed request
+
+**Found on 31 Dec 2026:** in every full dev run 1 to 18 of the 935 attempts had ended with `Server disconnected without sending a response` and counted as unsolved. The server had not crashed.
+
+**Cause.** The server closes a kept connection after 5 s without a request (default of vLLM). `rollout.py` kept one connection per attempt. With 48 attempts in one Python process, a thread sometimes gets no computing time for seconds (stalls of up to 6 s measured), so the pause between two requests of an attempt was short in the program and longer than 5 s for the server. A request sent at the moment the server closes the connection is lost. Reproduced on the CPU with a stand-in server that has the same limit and with the unchanged `rollout.py`: 15 of 7,969 requests; in the run that was traced, the server closed idle connections in the same second. On the H100 itself only the error message was seen, so there the cause is inferred.
+
+**Change.** One line in `rollout.py`: every request opens a connection of its own, so there is none the server could have closed. In the same stand-in setup 0 of 4,632 requests were lost, although the program stalled for up to 6 s again. The GPU test still counts: `same_on_gpu` compares `rollout.py` with the tested version and allows exactly this line to differ.
+
+**Training.** In a training step a failed request was never a bad attempt: the attempt is repeated with the same seed, the server is restarted, nothing is left out. Runs before and after the change have the same method, tickets, seeds and settings; the later ones only lose less time. They can be compared as seeds of one condition.
+
+**Repair** (`ops/rl_run.sh repair`, part `repair` of the queue):
+- Only the lost attempts of finished dev runs are repeated, each with the model of its file, served as it was then: SFT epochs merged, RL steps as adapters on the SFT epoch named in their summary, whose checksum must match.
+- What is lost follows the rule of the training: a failed request, except a full context (HTTP 400 after the first turn), which is the fault of the attempt. It does not depend on the result.
+- The files as they were are kept in `before_repair/` next to them. A repeat with another model name, setting or split is refused.
+- Then the numbers, intervals, the choice of the checkpoint (the same rule) and the comparisons are computed again. A changed choice is reported.
+- Later dev runs of RL and SFT repeat lost attempts at once, before they are evaluated (`ops/lib/mend.sh`). An attempt that is lost three times stops the part.
+- **Small remaining bias:** an attempt with many turns sends more requests and was therefore lost a little more often; the repeat is a new draw of the same ticket. With at most 1.9% lost attempts per run the effect on the solved rate is far below the confidence interval.
+
+**The final evaluation** has to use this version, repeat lost attempts by the same rule and report how many there were.
