@@ -8,6 +8,8 @@ All runs so far allow 3,072 tokens per message (teacher, RL attempts, dev). Mari
 
 **When:** after the first RL run (decided by Marius, 30 Dec 2026). The script can be started at any time. It queues for the card while `sft_rl_s42` holds it, so it gets the gap right after that run. If that run stops without a result, it gives the card back and waits on.
 
+**No ticket is lost through the connection.** In the stored dev runs, 4 to 18 of the 935 attempts ended with "Server disconnected without sending a response" and count as unsolved. vLLM closes a connection after 5 s without a request, and httpx still uses one of that age. Here such a request is repeated on a new connection, and an attempt that is lost all the same is made again, for both models alike. The report counts both. The comparison with the stored runs leaves the lost attempts out.
+
 **One run answers all limits.** The limit does not change how a message is sampled, it only ends it. With a lower limit, the same attempt would be identical up to the first message that is longer and would end there, unsolved. `report` applies this for 3,072 to 16,384 (`tests/test_length_limit.py` compares it with attempts really made with the lower limit).
 
 - No second run with 3,072 is needed as a control. The stored one is only compared as a check that nothing else differs.

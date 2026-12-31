@@ -55,3 +55,32 @@ def test_repeated():
     assert ll.repeated("Wait, let me check the crew again and again now. " * 100) > 0.9
     assert ll.repeated(" ".join(f"w{i}" for i in range(2000))) == 0.0
     assert ll.repeated("short") == 0.0
+
+
+def test_broken_connection_is_repeated():
+    import httpx
+    fail = [httpx.RemoteProtocolError("Server disconnected without sending a response."), httpx.ConnectError("x"), None, None]
+
+    def call(messages, tools):
+        if e := fail.pop(0):
+            raise e
+        call.usage.append((1, 2))
+        call.candidates = [("a", [], "stop")]
+        return call.candidates[0]
+
+    call.usage, call.tokens, call.candidates = [], [], []
+    again = ll.patient(call, pause=0)
+    assert again([], []) == ("a", [], "stop") and again([], [])[0] == "a"
+    assert again.repeated == 2 and again.usage == [(1, 2)] * 2 and again.candidates == call.candidates
+    fail[:] = [httpx.ReadTimeout("slow"), None]
+    with pytest.raises(httpx.ReadTimeout):      # depends on the length of the message, so repeating would favour short ones
+        again([], [])
+    fail[:] = [httpx.ConnectError("x")] * 6
+    with pytest.raises(httpx.ConnectError):
+        again([], [])
+
+
+def test_lost_attempts_are_recognized():
+    for reason in ("teacher_error:RemoteProtocolError: Server disconnected without sending a response.", "teacher_error:ConnectError: refused", "teacher_error:RuntimeError: HTTP 500: x"):
+        assert ll.SERVER.search(reason)
+    assert not ll.SERVER.search('teacher_error:RuntimeError: HTTP 400: {"error":{"message":"This model\'s maximum context length is 32768 tokens')

@@ -8,15 +8,15 @@
 # - holds the card for at most LIMIT per model plus about 20 min for merging and loading; the next training waits and goes on by itself
 # - the RL adapter is loaded next to the SFT model and never merged, as in the dev runs of ops/rl_run.sh. Both models use the same server
 # - reads the adapters and the stored dev runs; writes only to $WORK. The merged SFT model (8 GB) is deleted at the end
-#   cat /data/msc/length_both/status.txt      what it does right now
-#   cat /data/msc/length_both/summary.txt     send this back
-# The same command continues after a stop. Stop: tmux kill-session -t lengthboth
-# Env: SEED (42), TOKENS (16384), POOL ($B/fill/pool_0), WORK ($B/length_both), LIMIT (90m), CONCURRENCY (48), PORT, RETRY (120)
+#   cat /data/msc/length_both2/status.txt      what it does right now
+#   cat /data/msc/length_both2/summary.txt     send this back
+# The same command continues after a stop. Stop: tmux kill-session -t lengthboth2
+# Env: SEED (42), TOKENS (16384), POOL ($B/fill/pool_0), WORK ($B/length_both2), LIMIT (90m), CONCURRENCY (48), PORT, RETRY (120)
 # =============================================================================
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 export B=${B:-/data/msc}
-SEED=${SEED:-42} TOKENS=${TOKENS:-16384} SFT=${SFT:-$B/sft} POOL=${POOL:-$B/fill/pool_0} RL=${RL:-$B/rl} WORK=${WORK:-$B/length_both} LIMIT=${LIMIT:-90m} CONCURRENCY=${CONCURRENCY:-48}
+SEED=${SEED:-42} TOKENS=${TOKENS:-16384} SFT=${SFT:-$B/sft} POOL=${POOL:-$B/fill/pool_0} RL=${RL:-$B/rl} WORK=${WORK:-$B/length_both2} LIMIT=${LIMIT:-90m} CONCURRENCY=${CONCURRENCY:-48}
 PY=${SFT_PY:-$SFT/venv/bin/python}
 TAU2PY=${TAU2PY:-$B/pool2_boosted/venv-tau2/bin/python} VLLM_BIN=${VLLM_BIN:-$B/wp0_smoke/venv-vllm/bin/vllm}
 export PYTHONPATH=$PWD LOGURU_LEVEL=ERROR PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
@@ -68,20 +68,25 @@ trap 'exit 143' TERM HUP INT
 RUN=$RL/sft_rl_s$SEED DONE=$RL/summary_sft_rl_s$SEED.txt
 rl_finished() { grep -q '^finished' "$DONE" 2>/dev/null && [ -e "$RUN/run/selected/adapter_config.json" ]; }
 have() { cat "$1" 2>/dev/null | wc -l; }
-bad='"finish_reason": "\(teacher_\)\?error:[^"]*\(Connect\|Timeout\|HTTP 5\|Disconnected\)'
+bad='"finish_reason": "\(teacher_\)\?error:[^"]*\(Connect\|Timeout\|HTTP 5\|[Dd]isconnected\|ProtocolError\|ReadError\|WriteError\)'
 solve() {     # solve NAME MODEL ADAPTER: all dev tickets once; an attempt that the server broke off is made again
   local runs=$WORK/runs_$1.jsonl stamp="$COMMIT $TOKENS $(sha "$3")" rc
   [ ! -f "$runs.done" ] || [ "$(cat "$runs.version")" != "$stamp" ] || return 0
   [ ! -s "$runs" ] || [ "$(cat "$runs.version" 2>/dev/null)" = "$stamp" ] || stop_here "$runs belongs to another version; move it away"
   echo "$stamp" >"$runs.version"
-  if [ -s "$runs" ]; then grep -v "$bad" "$runs" >"$runs.part"; mv "$runs.part" "$runs"; fi
-  say "$1 solves the $WANT dev tickets with $TOKENS tokens per message, at most $LIMIT ($(have "$runs") done before)"
-  timeout -k 30 "$LIMIT" "$TAU2PY" evaluation/length_limit.py run -- --config config/pipeline_config.yaml --model "$2" --teacher-name "$1-s$SEED-$TOKENS" --native-tools \
-    --tool-parser client --api-base "http://localhost:$PORT/v1" --k 1 --max-regen 0 --max-turns 20 "${FLAGS[@]}" --max-tokens-per-turn "$TOKENS" --concurrency "$CONCURRENCY" \
-    --rollout-timeout-s 1800 --request-timeout-s 1800 --split dev --output "$runs" >>"$LOG" 2>&1 8>&- 9>&- & ROLL=$!
-  wait "$ROLL"; rc=$?; ROLL=""
+  # evaluation/length_limit.py repeats a request whose connection broke; an attempt that was lost all the same is made again, up to twice
+  for try in 1 2 3; do
+    if [ -s "$runs" ]; then grep -v "$bad" "$runs" >"$runs.part"; mv "$runs.part" "$runs"; fi
+    say "$1 solves the $WANT dev tickets with $TOKENS tokens per message, at most $LIMIT ($(have "$runs") done before)"
+    timeout -k 30 "$LIMIT" "$TAU2PY" evaluation/length_limit.py run -- --config config/pipeline_config.yaml --model "$2" --teacher-name "$1-s$SEED-$TOKENS" --native-tools \
+      --tool-parser client --api-base "http://localhost:$PORT/v1" --k 1 --max-regen 0 --max-turns 20 "${FLAGS[@]}" --max-tokens-per-turn "$TOKENS" --concurrency "$CONCURRENCY" \
+      --rollout-timeout-s 1800 --request-timeout-s 1800 --split dev --output "$runs" >>"$LOG" 2>&1 8>&- 9>&- & ROLL=$!
+    wait "$ROLL"; rc=$?; ROLL=""
+    [ "$rc" = 0 ] && grep -q "$bad" "$runs" || break
+    echo "$1: $(grep -c "$bad" "$runs") attempts were lost through the server in round $try" >>"$SUM"
+  done
   [ "$rc" = 0 ] && [ "$(have "$runs")" = "$WANT" ] && ! grep -q "$bad" "$runs" && touch "$runs.done" \
-    || echo "$1 NOT COMPLETE: code $rc, $(have "$runs") of $WANT tickets, $(grep -c "$bad" "$runs" 2>/dev/null) broken off by the server; the same command continues" >>"$SUM"
+    || echo "$1 NOT COMPLETE: code $rc, $(have "$runs") of $WANT tickets, $(grep -c "$bad" "$runs" 2>/dev/null) lost through the server; the same command continues" >>"$SUM"
 }
 if [ ! -f "$WORK/runs_sft.jsonl.done" ] || [ ! -f "$WORK/runs_sft_rl.jsonl.done" ]; then
   while :; do

@@ -27,7 +27,9 @@ from functools import cache
 from pathlib import Path
 
 LIMITS = (3072, 4096, 6144, 8192, 12288, 16384)
-SERVER = re.compile(r"error:.*(Connect|Timeout|HTTP 5|Disconnected)")
+# an attempt that the connection or the server ended. "RemoteProtocolError: Server disconnected" ended 4 to 18 of the 935 attempts of the stored dev
+# runs, whose own check looks for "Disconnected" and missed it
+SERVER = re.compile(r"error:.*(Connect|Timeout|HTTP 5|[Dd]isconnected|ProtocolError|ReadError|WriteError)")
 
 
 @cache      # the comparison of both models uses the same records, with what `under` stored in them
@@ -109,17 +111,42 @@ def look(pools: list[Path], files: list[Path], examples: int) -> None:
 
 
 # --- run ---------------------------------------------------------------------------------------------
+def patient(call, tries: int = 6, pause: float = 1.0):
+    """The same request again, on a new connection, when the connection broke before there was an answer. vLLM closes a connection after 5 s without a
+    request, and httpx still uses one of that age, so a request can meet a closed connection. The model has not answered then, so nothing is chosen
+    by repeating. Not repeated: an answer with an error code, and a time-out, which depends on the length of the message."""
+    import time
+
+    import httpx
+
+    def again(messages, tools):
+        for n in range(tries):
+            try:
+                out = call(messages, tools)
+                again.candidates = call.candidates
+                return out
+            except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError, httpx.WriteError):
+                if n == tries - 1:
+                    raise
+                again.repeated += 1
+                time.sleep(pause * n)
+
+    again.candidates, again.usage, again.tokens, again.repeated = call.candidates, call.usage, call.tokens, 0
+    return again
+
+
 def run(flags: list[str]) -> None:
     from sdg_pipeline.db_bahn import rollout
-    original = rollout.run_rollout
+    original, make = rollout.run_rollout, rollout.make_teacher_call
 
     def with_requests(task, key, teacher_call, *a, **kw):
         res = original(task, key, teacher_call, *a, **kw)
         if "usage" in res:
-            res["usage"]["per_request"] = [list(u) for u in teacher_call.usage]
+            res["usage"].update(per_request=[list(u) for u in teacher_call.usage], repeated=teacher_call.repeated)
         return res
 
     rollout.run_rollout = with_requests
+    rollout.make_teacher_call = lambda *a, **kw: patient(make(*a, **kw))
     sys.argv = ["rollout.py", *flags]
     rollout.main()
 
@@ -163,6 +190,8 @@ def report(pool: Path, runs: Path, stored: Path | None) -> list[str]:
     ids, units = [r["task_id"] for r in recs], paired([r["task_id"] for r in recs], keys)
     mean = lambda xs: sum(xs) / max(1, len(xs))      # noqa: E731
     out = [f"{len(recs)} of {wanted} dev tickets, one attempt each, made with {top:,} tokens per message; {len(lost)} lost through the server"]
+    broken = [(r.get("usage") or {}).get("repeated", 0) for r in recs]
+    out.append(f"requests repeated on a new connection: {sum(broken)} of {sum(len(r['usage']['per_request']) for r in recs if r.get('usage'))}, in {sum(b > 0 for b in broken)} attempts")
     if len(recs) < wanted:
         out.append("WARNING: not complete. The attempts that are missing are the slow and long ones, so the table is too favourable")
     out += ["", "the same attempts under each limit:", "   limit  solved  format  checks  reward  cut off  tokens/ticket  (median, solved only)   solved against 3,072"]
@@ -191,12 +220,14 @@ def report(pool: Path, runs: Path, stored: Path | None) -> list[str]:
             a, b = (mean([sc[x][t]["score"] for t in some]) for x in (limits[0], top))
             out.append(f"{name} ({len(some)}): solved {a:.1%} at {limits[0]:,}, {b:.1%} at {top:,}")
     if stored:
-        old = {r["task_id"]: r["score"] for r in rows(stored) if r["task_id"] in sc[top]}
-        cuts = mean([bool(r.get("truncated")) for r in rows(stored)])
+        kept = [r for r in rows(stored) if r["task_id"] in sc[top] and not SERVER.search(str(r["finish_reason"]))]
+        old = {r["task_id"]: r["score"] for r in kept}
+        cuts, gone = mean([bool(r.get("truncated")) for r in kept]), sum(bool(SERVER.search(str(r["finish_reason"]))) for r in rows(stored))
         d = interval(paired(list(old), keys), old, {t: sc[limits[0]][t] for t in old}, "score")
         out += ["", f"control, this run at {limits[0]:,} against the stored run made with {limits[0]:,} (only chance should differ):",
+                f"  without the {gone} attempts that the stored run lost through the connection and counted as unsolved, so on {len(old)} tickets",
                 f"  solved {mean([sc[limits[0]][t]['score'] for t in old]):.1%} against {mean([z['score'] for z in old.values()]):.1%}, {100 * d[0]:+.1f} [{100 * d[1]:+.1f}, {100 * d[2]:+.1f}] points; "
-                f"cut off {mean([z['cut'] for z in at[limits[0]].values()]):.1%} against {cuts:.1%}; "
+                f"cut off {mean([at[limits[0]][t]['cut'] for t in old]):.1%} against {cuts:.1%}; "
                 f"format-valid {mean([sc[limits[0]][t]['format_valid'] for t in old]):.1%} against {mean([z['format_valid'] for z in old.values()]):.1%}"]
     return out
 
