@@ -19,6 +19,12 @@ All runs so far allow 3,072 tokens per message (teacher, RL attempts, dev). Mari
 
 **The context stays at 32,768.** vLLM 0.33.0 shortens the limit of a message to what is left of the context and refuses nothing (`get_max_tokens`, read in the source). A higher limit therefore takes no room from the conversation. The report counts the attempts that filled the context.
 
+## The same for the untrained model and RL only
+
+`ops/length_limit_check.sh base` (prepared 1 Jan 2027, seed 42): the untrained Qwen3-4B and RL only solve the dev tickets in the same way, in `length_base/`. Both learned nothing from demonstrations, which hold no message over 3,072 tokens, so they may need more room than the two models above. In their stored dev runs, 129 and 87 of 935 attempts were cut off (SFT 52, SFT + RL 37). The RL adapter is loaded next to the untrained model. The step is fixed when the card is taken, and a continued run keeps it, also if the repair of the lost dev attempts chooses another one in between.
+
+It queues for the card at once and gets it after the run that holds it. The trainings and the repair only look for the lock now and then, so they wait and go on by themselves.
+
 ## The value is not decided by this check
 
 Marius, 30 Dec 2026: the check shows the effects, he decides afterwards. No automatic rule (an earlier draft of this file had one). Still fixed: the same limit for every model, decided before any test result, and no test ticket is used here.

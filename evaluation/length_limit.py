@@ -232,8 +232,8 @@ def report(pool: Path, runs: Path, stored: Path | None) -> list[str]:
     return out
 
 
-def both(pool: Path, sft: Path, rl: Path) -> list[str]:
-    """SFT + RL against SFT under every limit. Two separate runs, so each difference holds chance; how much it CHANGES with the limit does not
+def both(pool: Path, sft: Path, rl: Path, names: tuple[str, str] = ("SFT", "SFT + RL")) -> list[str]:
+    """The model after RL against the one before under every limit. Two separate runs, so each difference holds chance; how much it CHANGES with the limit does not
     depend on a second run, because every limit is read off the same attempts."""
     from ops.lib.rl_stats import interval, paired
     load = lambda name: json.loads((pool / name).read_text(encoding="utf-8"))      # noqa: E731
@@ -243,8 +243,8 @@ def both(pool: Path, sft: Path, rl: Path) -> list[str]:
     units, top = paired(ids, keys), a[ids[0]]["gen_params"]["max_tokens"]
     mean = lambda xs: sum(xs) / len(xs)      # noqa: E731
     show = lambda g: f"{100 * g[0]:+.1f} [{100 * g[1]:+.1f}, {100 * g[2]:+.1f}]"      # noqa: E731
-    out = [f"SFT + RL against SFT on the same {len(ids)} dev tickets:", "   limit  solved SFT -> SFT + RL       difference in points   cut off          tokens/ticket    change of the difference against 3,072"]
-    first = None
+    out = [f"{names[1]} against {names[0]} on the same {len(ids)} dev tickets:", f"   limit  solved {names[0]} -> {names[1]}       difference in points   cut off          tokens/ticket    change of the difference against 3,072"]
+    first, more = None, []
     for x in [x for x in LIMITS if x < top] + [top]:
         u, v = ({t: under(d[t], x, tasks[t], keys[t]) for t in ids} for d in (a, b))
         gap = {t: {"g": v[t]["score"]["score"] - u[t]["score"]["score"]} for t in ids}
@@ -252,7 +252,10 @@ def both(pool: Path, sft: Path, rl: Path) -> list[str]:
         s, r = (mean([w[t]["score"]["score"] for t in ids]) for w in (u, v))
         out.append(f"  {x:6,}  {s:6.1%} -> {r:6.1%}  {show(interval(units, {t: {} for t in ids}, gap, 'g')):>32}   {mean([u[t]['cut'] for t in ids]):5.1%} -> {mean([v[t]['cut'] for t in ids]):5.1%}"
                    f"  {mean([u[t]['tokens'] for t in ids]):6.0f} -> {mean([v[t]['tokens'] for t in ids]):6.0f}" + ("" if gap is first else f"   {show(interval(units, first, gap, 'g'))}"))
-    return out
+        row = lambda w: {t: {**w[t]["score"], "tokens": w[t]["tokens"]} for t in ids}      # noqa: E731
+        d = {k: interval(units, row(u), row(v), k) for k in ("format_valid", "check_score", "tokens")}
+        more.append(f"  {x:6,}  {show(d['format_valid']):>22}   " + "   ".join("{:+.{p}f} [{:+.{p}f}, {:+.{p}f}]".format(*d[k], p=p) for k, p in (("check_score", 3), ("tokens", 0))))
+    return [*out, "   limit  format-valid, points      check score               tokens/ticket", *more]
 
 
 def main() -> None:
@@ -270,13 +273,14 @@ def main() -> None:
     p.add_argument("--stored", type=Path)
     p.add_argument("--rl", type=Path, help="the same for the model after RL; adds the comparison of both")
     p.add_argument("--rl-stored", type=Path)
+    p.add_argument("--names", nargs=2, default=["SFT", "SFT + RL"], help="what the two models are called in the report")
     a = ap.parse_args()
     if a.part == "look":
         look(a.pool, a.files, a.examples)
     else:
         out = report(a.pool, a.runs, a.stored)
         if a.rl:
-            out = ["", "######## SFT", *out, "", "######## SFT + RL", *report(a.pool, a.rl, a.rl_stored), "", "######## BOTH", *both(a.pool, a.runs, a.rl)]
+            out = ["", f"######## {a.names[0]}", *out, "", f"######## {a.names[1]}", *report(a.pool, a.rl, a.rl_stored), "", "######## BOTH", *both(a.pool, a.runs, a.rl, tuple(a.names))]
         print("\n".join(out))
 
 
