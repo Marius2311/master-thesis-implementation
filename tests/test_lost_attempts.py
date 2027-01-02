@@ -91,6 +91,16 @@ def test_the_gpu_test_still_counts_because_only_that_line_changed():
     show = lambda c: subprocess.run(["git", "show", f"{c}:sdg_pipeline/db_bahn/rollout.py"], cwd=ROOT, capture_output=True, text=True)      # noqa: E731
     if show(old).returncode:
         pytest.skip("the tested commit is not in this clone")
-    line = next(x for x in (ROOT / "ops/rl_run.sh").read_text().splitlines() if x.startswith("  one_line() {"))
-    now = subprocess.run(["bash", "-c", line + "; one_line"], input=(ROOT / "sdg_pipeline/db_bahn/rollout.py").read_text(), capture_output=True, text=True).stdout
+    now = subprocess.run(["bash", "-c", "source ops/lib/code_version.sh; one_line"], cwd=ROOT, input=(ROOT / "sdg_pipeline/db_bahn/rollout.py").read_text(), capture_output=True, text=True).stdout
     assert now == show(old).stdout
+
+
+def test_runs_of_the_teacher_from_before_that_line_still_count():
+    """On 2 Jan 2027 the chain refused the 27B's first 120 tickets because of it."""
+    if subprocess.run(["git", "cat-file", "-e", "26136dc3fb219eead2794a74cd590afa57a1ca42"], cwd=ROOT, capture_output=True).returncode:
+        pytest.skip("that commit is not in this clone")
+    run = lambda c: subprocess.run(["bash", "-c", c], cwd=ROOT, capture_output=True, text=True).stdout.strip()      # noqa: E731
+    parts = "sdg_pipeline/db_bahn agent_format config/pipeline_config.yaml".split()
+    if run("git diff --name-only 26136dc HEAD -- " + " ".join(parts)) != "sdg_pipeline/db_bahn/rollout.py":
+        pytest.skip("more has changed since then, so another version is right")
+    assert run("source ops/lib/code_version.sh; code_of_runs") == "749898b9b7b830b7"

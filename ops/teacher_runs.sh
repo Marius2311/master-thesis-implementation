@@ -5,6 +5,7 @@
 #   bash ops/teacher_runs.sh react_twins      every ticket the main model was trained on, solved again without plans and checks (ReAct)
 #   bash ops/teacher_runs.sh react_clean      the further clean tickets, also with ReAct; the other half of this set are the runs of react_twins, which come first
 #   bash ops/teacher_runs.sh outcome_only     free runs with the prompt of the main set, for the tickets that have no solved one yet (ablation A1)
+#   ... check                                 only the check whether the tickets and the code still fit the runs that are there: CPU, a minute, changes nothing in $WORK
 #   ... trial                                 only the first TRIAL_N tickets, sets in $WORK/trial. The full run keeps these tickets and goes on
 # Only the outcome selects: a ticket is tried up to FREE_RUNS times until one run solves it.
 # The same command continues after a stop. Needs the GPU lock $B/gpu.lock only while the 27B works.
@@ -14,7 +15,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 KIND=${1:-} TRIAL=${2:-}
-case "$KIND/$TRIAL" in react_twins/|react_twins/trial|react_clean/|outcome_only/|outcome_only/trial) ;; *) sed -n '3,14p' "$0"; exit 2 ;; esac
+case "$KIND/$TRIAL" in react_twins/|react_twins/trial|react_clean/|outcome_only/|outcome_only/trial|react_twins/check|react_clean/check|outcome_only/check) ;; *) sed -n '3,15p' "$0"; exit 2 ;; esac
 export B=${B:-/data/msc}
 SFT=${SFT:-$B/sft} FILL=${FILL:-$B/fill} WORK=${WORK:-$B/compare/$KIND} POLL=${POLL:-30} CONCURRENCY=48 FREE_RUNS=${FREE_RUNS:-8}
 MAIN=${MAIN:-$SFT/full_s42/data} TRACES=${TRACES:-$FILL/final/traces_sft.jsonl} OLD_POOL=${OLD_POOL:-$B/night/pool_full}
@@ -22,11 +23,13 @@ if [ "$KIND" != outcome_only ]; then TRIAL_N=${TRIAL_N:-120} STOP_BELOW=${STOP_B
 TAU2PY=${TAU2PY:-$B/pool2_boosted/venv-tau2/bin/python} VLLM_BIN=${VLLM_BIN:-$B/wp0_smoke/venv-vllm/bin/vllm} PY=${SFT_PY:-$SFT/venv/bin/python}
 export PYTHONPATH=$PWD LOGURU_LEVEL=ERROR PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
 export no_proxy="localhost,127.0.0.1${no_proxy:+,$no_proxy}"; export NO_PROXY=$no_proxy
-OUT=$WORK${TRIAL:+/trial}; mkdir -p "$OUT" "$WORK/tmp" || exit 1
+OUT=$WORK${TRIAL:+/$TRIAL}; CHECK=""; [ "$TRIAL" != check ] || { CHECK=1; OUT=$WORK/tmp/check; }
+mkdir -p "$OUT" "$WORK/tmp" || exit 1
 export TMPDIR=$WORK/tmp XDG_CACHE_HOME=$WORK/cache
-SUM=$OUT/summary.txt LOG=$WORK/teacher.log GEN=$WORK/traces.jsonl IDS=$WORK/ids.txt
+SUM=$OUT/summary.txt LOG=$WORK/teacher.log GEN=$WORK/traces.jsonl IDS=$WORK/ids.txt POOL=$WORK/pool
+[ -z "$CHECK" ] || { LOG=$OUT/check.log IDS=$OUT/ids.txt POOL=$OUT/pool; status() { :; }; }
 exec 9>"$WORK/.lock"; flock -n 9 || { echo "already active, see $WORK/status.txt"; exit 1; }
-status() { echo "$(date '+%d %b %H:%M') teacher $KIND: $*" >"$WORK/status.txt"; }
+[ -n "$CHECK" ] || status() { echo "$(date '+%d %b %H:%M') teacher $KIND: $*" >"$WORK/status.txt"; }
 say() { echo "== $(date '+%d %b %H:%M') $*" | tee -a "$LOG"; status "$*"; }
 note() { echo "$*" | tee -a "$SUM"; }
 stop_here() { say "STOPPED: $*"; note "STOPPED: $* (details: $LOG)"; exit 1; }
@@ -43,16 +46,17 @@ for f in "$TEACHER/config.json" "$STUDENT/config.json" "$MAIN/full_train.jsonl" 
 for f in "$TAU2PY" "$VLLM_BIN" "$PY"; do [ -x "$f" ] || stop_here "missing: $f"; done
 [ "$KIND" != outcome_only ] || [ -s "$TRACES" ] || stop_here "missing: $TRACES"
 TWINS=$(dirname "$WORK")/react_twins/traces.jsonl      # for react_clean
-[ "$KIND" != react_clean ] || [ -f "$TWINS.done" ] || stop_here "first: bash ops/teacher_runs.sh react_twins"
+[ "$KIND" != react_clean ] || [ -n "$CHECK" ] || [ -f "$TWINS.done" ] || stop_here "first: bash ops/teacher_runs.sh react_twins"
 free=$(($(df --output=avail "$WORK" | tail -1) / 1048576)); [ "$free" -ge 15 ] || stop_here "only $free GB free in $WORK, 15 needed"
 # the tickets exactly as the main model saw them; no single pool of the generation holds all of them
-POOL=$WORK/pool
 ORIGIN=$(nice "$TAU2PY" data_pipeline/follow_up_runs.py ids --kind "$KIND" --main "$MAIN" --fill "$FILL" --old "$OLD_POOL" --pool "$POOL" --out "$IDS.new" 2>>"$LOG") || stop_here "$(last)"
 FLAGS=$("$TAU2PY" ops/lib/setup_flags.py config/agent_setup.json $([ "$KIND" = outcome_only ] || echo --react) 2>>"$LOG") || stop_here "the frozen setup cannot be used: $(last)"
 read -ra FLAGS <<<"$FLAGS"
 # one set = the same tickets, pool, teacher and code of the runs, also after a restart from a later commit
-STAMP="$(cat "$IDS.new" "$POOL"/{db,tasks,answer_keys}.json | sha256sum | cut -c1-16) $(git rev-parse HEAD:sdg_pipeline/db_bahn HEAD:agent_format HEAD:config/pipeline_config.yaml | sha256sum | cut -c1-16) $TEACHER ${FLAGS[*]} $FREE_RUNS"
+source ops/lib/code_version.sh; CODE=$(code_of_runs) || stop_here "the version of the code could not be named"
+STAMP="$(cat "$IDS.new" "$POOL"/{db,tasks,answer_keys}.json | sha256sum | cut -c1-16) $CODE $TEACHER ${FLAGS[*]} $FREE_RUNS"
 [ ! -s "$GEN" ] || [ "$(cat "$WORK/version.txt" 2>/dev/null)" = "$STAMP" ] || stop_here "$GEN belongs to other tickets or another version of the code; move $WORK away. There: $(cat "$WORK/version.txt"), now: $STAMP"
+[ -z "$CHECK" ] || { note "CHECK PASSED: $KIND, $(wc -l <"$IDS.new") tickets, $(cat "$GEN" 2>/dev/null | wc -l) of them already done and kept; version $STAMP"; rm -rf "$OUT/pool"; exit 0; }
 echo "$STAMP" >"$WORK/version.txt"; mv "$IDS.new" "$IDS"
 export DB_BAHN_DATA=$POOL
 WANT=$(wc -l <"$IDS"); [ -z "$TRIAL" ] || WANT=$((WANT < TRIAL_N ? WANT : TRIAL_N))
@@ -80,6 +84,7 @@ serve() {
   tail -5 "$WORK/vllm.log"; return 1
 }
 have() { cat "$GEN" 2>/dev/null | wc -l; }
+[ ! -s "$GEN" ] || [ -f "$GEN.done" ] || [ -e "$WORK/traces_before.jsonl" ] || cp "$GEN" "$WORK/traces_before.jsonl" || stop_here "no copy of the runs so far"      # new ones are only added behind them, this is for comparison
 if [ ! -f "$GEN.done" ] && { [ -z "$TRIAL" ] || [ "$(have)" -lt "$WANT" ]; } && [ "$WANT" -gt 0 ]; then
   exec 8>"$B/gpu.lock"
   until flock -n 8; do status "waiting for the lock $B/gpu.lock"; sleep "$POLL"; done

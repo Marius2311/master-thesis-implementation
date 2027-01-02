@@ -75,7 +75,7 @@ same_on_gpu() {
     serving/merge_adapter.py requirements ops/lib/hw_profile.sh training_pipeline/hw_profile.py config/hardware config/pipeline_config.yaml config/agent_setup.json \
     || { echo "changed since the test: $(git diff --name-only "$old" HEAD | tr '\n' ' ')"; return 1; }
   # rollout.py is the same as well, except for one line: since 31 Dec 2026 every request has a connection of its own (section 9)
-  one_line() { sed 's/^    client = httpx\.Client(timeout=timeout, limits=httpx\.Limits(max_keepalive_connections=0)) .*$/    client = httpx.Client(timeout=timeout)/'; }
+  source ops/lib/code_version.sh
   [ "$(git show "$old:sdg_pipeline/db_bahn/rollout.py" | one_line)" = "$(git show HEAD:sdg_pipeline/db_bahn/rollout.py | one_line)" ] || { echo "changed since the test: sdg_pipeline/db_bahn/rollout.py"; return 1; }
   # the functions that start the programs, and the environment they get
   part() { sed -n -e '/^rl() {/,/^dev_stats()/p' -e '/^HW_PYTHON=/,/^export PATH=/p' -e '/^export PYTHONPATH=/p'; }
