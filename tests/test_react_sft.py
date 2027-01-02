@@ -43,6 +43,24 @@ def test_a_ticket_the_teacher_did_not_solve_takes_its_twin_along():
     assert man["lost_with_deviation"] == 1
 
 
+def test_the_model_with_deviations_alone_needs_no_extra_tickets():
+    out, man = build(MAIN, [_record(t) for t in MAIN], KEYS, EXTRA, [], 0.0, ("react_twins",))
+    both, _ = build(MAIN, [_record(t) for t in MAIN | EXTRA], KEYS, EXTRA, [], 0.0)
+    assert list(out) == ["react_twins"] and man["traces_per_variant"] == 5
+    assert out["react_twins"]["train"] == both["react_twins"]["train"]
+    # trial: tickets that were not run yet are left out, and half a pair with them
+    out, _ = build(MAIN, [_record(t) for t in ("a", "a__dev", "b")], KEYS, EXTRA, [], 0.0, ("react_twins",), partial=True)
+    assert _ids(out["react_twins"]) == ["a", "a__dev"]
+
+
+def test_a_few_missing_replacements_are_accepted_only_on_request_and_counted():
+    recs = [_record(t) for t in MAIN | {"x1"}]
+    with pytest.raises(SystemExit, match="1 clean tickets are missing"):
+        build(MAIN, recs, KEYS, EXTRA, [], 0.0, ("react_clean",), may_miss=0.4)
+    out, man = build(MAIN, recs, KEYS, EXTRA, [], 0.0, ("react_clean",), may_miss=0.5)
+    assert _ids(out["react_clean"]) == ["a", "b", "s", "x1"] and man["not_replaced"] == 1
+
+
 def test_gaps_are_named_and_never_filled_silently():
     with pytest.raises(SystemExit, match="clean tickets are missing"):
         replacements(["a__dev", "b__dev"], ["x1"], KEYS)

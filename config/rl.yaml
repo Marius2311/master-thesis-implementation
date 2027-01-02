@@ -1,0 +1,29 @@
+# RL (GRPO) of the primary student: the settings of every run and what differs between the conditions.
+# Read by training_pipeline/rl_core.py; started by ops/rl_run.sh. Spec and sources of the values: docs/rl-training.md.
+settings:                        # the same for every condition
+  steps: 64                      # updates of the model (decided 29 Dec 2026)
+  tickets_per_step: 16           # 8 twin pairs, every ticket equally often
+  attempts: 8                    # attempts per ticket = the group of GRPO
+  save_every: 8                  # a candidate for the choice on dev after this many updates
+  learning_rate: 2.0e-5
+  warmup_steps: 4                # linear, then a cosine down to min_lr_ratio
+  min_lr_ratio: 0.1
+  grad_clip: 1.0
+  kl_coef: 0.01                  # keeps the model close to the one it started from
+  lora: {r: 16, alpha: 32}       # a new adapter on top of the starting model; no dropout, so that the policy that is trained is the one
+                                 #   that acted. The matrices are those of the SFT (config/pipeline_config.yaml)
+  temperature: 1.0               # of the attempts; the evaluation keeps config/agent_setup.json
+  top_p: 0.95
+  top_k: 20
+  max_turns: 20                  # this and the next two as in the evaluation
+  max_tokens_per_turn: 3072
+  context: 32768
+conditions:
+  # start: base = untrained model | the SFT data variant whose model of the same seed is continued
+  # reward: combined = outcome and checks (Eq. setup-reward) | outcome | combined_injected = self-caused deviations are not scored
+  rl_only:       {start: base,         reward: combined}
+  sft_rl:        {start: full,         reward: combined}
+  outcome_only:  {start: outcome_only, reward: outcome}
+  no_self_caused: {start: full,        reward: combined_injected}
+  react_twins:   {start: react_twins,  reward: outcome, react: true}
+  react_clean:   {start: react_clean,  reward: outcome, react: true, clean_tickets: true}

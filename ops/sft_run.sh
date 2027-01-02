@@ -8,12 +8,12 @@
 #                                merge, vLLM, the prompt compared token by token, some dev tasks; estimate for the real run
 #   SEED=42 bash ops/sft_run.sh train
 #                                the real training, then every epoch on the dev tasks. Refused until the test has passed with
-#                                this commit
+#                                this commit or with one that trains the same (same_training below)
 # Start test and train in tmux. Both wait for the GPU: for the end of ops/night_run.sh, for the lock $B/gpu.lock, and until no other
 # program uses the card. The same command continues after a stop.
 #   cat /data/msc/sft/status.txt           what it does right now
 #   cat /data/msc/sft/summary_test.txt     send this back (train: summary_<variant>_s<seed>.txt)
-# Env: SFT_DATA (folder with <variant>_train.jsonl; train: $B/fill/final/sft, test: $B/night/sft_full/sft), VARIANT (full | outcome_only),
+# Env: SFT_DATA (folder with <variant>_train.jsonl; train: $B/fill/final/sft, test: $B/night/sft_full/sft), VARIANT (full | outcome_only | react_twins | react_clean),
 #   SEED (42), EPOCHS (3), POOL (dev tasks; train: $B/fill/pool_0, test: $B/night/pool_full), OUT ($B/sft), PORT
 # The checkpoint is chosen on dev, never on test.
 # =============================================================================
@@ -51,7 +51,8 @@ STUDENT=${STUDENT:-$(snapshot)}
 export HF_HOME=$OUT/cache/hf       # the one of the shell there cannot be written to
 unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE TRANSFORMERS_CACHE AGENT_SETUP
 for f in "$TAU2PY" "$VLLM_BIN"; do [ -x "$f" ] || stop_here "missing: $f"; done
-free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge 50 ] || stop_here "only $free GB free in $OUT, 50 needed"
+need=50; [ "$MODE" != train ] || need=20      # a merged model of 8 GB and about 3 GB of the run
+free=$(($(df --output=avail "$OUT" | tail -1) / 1048576)); [ "$free" -ge "$need" ] || stop_here "only $free GB free in $OUT, $need needed"
 
 # --- prep: CPU only --------------------------------------------------------------------------------
 if [ "$MODE" = prep ]; then
@@ -76,10 +77,21 @@ PY
 fi
 
 # --- test and train: checks before the GPU is taken --------------------------------------------------
+# The test counts for a later commit too, as long as the training, its settings and the way the programs are started are the same.
+same_training() {
+  local old=$1
+  git cat-file -e "$old^{commit}" 2>/dev/null || { echo "the tested commit $old is not in this clone"; return 1; }
+  git diff --quiet "$old" HEAD -- training_pipeline/train_traj.py training_pipeline/collator_multiturn.py training_pipeline/hw_profile.py serving/merge_adapter.py data_pipeline/common.py \
+    requirements/sft.lock.txt config/pipeline_config.yaml config/hardware config/agent_setup.json ops/lib/hw_profile.sh sdg_pipeline/db_bahn/tau2_domain agent_format \
+    || { echo "changed since the test: $(git diff --name-only "$old" HEAD | tr '\n' ' ')"; return 1; }
+  part() { sed -n -e '/^KEEP=0 /,/^stats()/p' -e '/^HW_PYTHON=/,/^export PATH=/p' -e '/^export PYTHONPATH=/p' -e '/^  real=(/p'; }
+  [ "$(git show "$old:ops/sft_run.sh" | part)" = "$(git show HEAD:ops/sft_run.sh | part)" ] || { echo "ops/sft_run.sh starts the programs differently since the test"; return 1; }
+}
 [ -n "${SFT_PY:-}" ] || cmp -s requirements/sft.lock.txt "$VENV/ok" || stop_here "first: bash ops/sft_run.sh prep"
 if [ "$MODE" = train ]; then
   DATA=${SFT_DATA:-$FILL/final/sft} POOL=${POOL:-$FILL/pool_0}
-  [ "$(cat "$OUT/test_passed" 2>/dev/null)" = "$COMMIT" ] || stop_here "the GPU test has not passed with commit $COMMIT: bash ops/sft_run.sh test"
+  tested=$(cat "$OUT/test_passed" 2>/dev/null) || stop_here "the GPU test has not passed yet: bash ops/sft_run.sh test"
+  [ "$tested" = "$COMMIT" ] || why=$(same_training "$tested") || stop_here "the GPU test of $tested does not count for commit $COMMIT ($why): bash ops/sft_run.sh test"
 else
   DATA=${SFT_DATA:-$NIGHT/sft_full/sft} POOL=${POOL:-$NIGHT/pool_full} VARIANT=full SEED=42
 fi
@@ -94,7 +106,8 @@ until [ ! -e "$NIGHT/.lock" ] || flock -n "$NIGHT/.lock" true 2>/dev/null; do st
 gpu_free() { local used; command -v nvidia-smi >/dev/null || return 0; while used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1); [ "${used:-0}" -ge 2000 ]; do status "WAITING for the GPU, another program uses $used MiB"; sleep "$POLL"; done; }
 for f in "$DATA/${VARIANT}_train.jsonl" "$DATA/${VARIANT}_val.jsonl" "$DATA/manifest.json" "$POOL/split_tasks.json" "$POOL/db.json"; do [ -s "$f" ] || stop_here "missing: $f"; done
 export DB_BAHN_DATA=$POOL
-FLAGS=$("$TAU2PY" ops/lib/setup_flags.py "$SETUP" 2>>"$LOG") || stop_here "the frozen setup cannot be used: $(tail -1 "$LOG")"
+# a model without plans and checks is measured with the prompt it was trained with
+FLAGS=$("$TAU2PY" ops/lib/setup_flags.py "$SETUP" $([[ $VARIANT != react_* ]] || echo --react) 2>>"$LOG") || stop_here "the frozen setup cannot be used: $(tail -1 "$LOG")"
 read -ra FLAGS <<<"$FLAGS"
 HW_PYTHON="$TAU2PY" HW_PROFILE=h100 source ops/lib/hw_profile.sh || exit 1
 export HW_PROFILE=h100 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda} PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -140,6 +153,7 @@ dev_run() {   # dev_run MODEL NAME OUTPUT [flags]: one attempt per dev task, as 
 }
 stats() { "$PY" ops/lib/sft_stats.py "$@" 2>>"$LOG" | tee -a "$SUM" || { tail -5 "$LOG"; stop_here "the numbers of $2 are not usable"; }; }
 
+source ops/lib/mend.sh
 # --- test ------------------------------------------------------------------------------------------
 if [ "$MODE" = test ]; then
   T=$OUT/test; rm -rf "$T" "$OUT/test_passed"; mkdir -p "$T"
@@ -213,11 +227,14 @@ for ep in $(seq "$EPOCHS"); do
   say "epoch $ep on all dev tasks"
   merge "$R/run/ep$ep" "$R/merged_ep$ep" || { tail -5 "$LOG"; stop_here "merging epoch $ep failed"; }
   serve "$R/merged_ep$ep" || stop_here "vLLM cannot serve epoch $ep"
-  dev_run "$R/merged_ep$ep" "$NAME-ep$ep" "$R/dev_ep$ep.jsonl" || { tail -5 "$LOG"; stop_here "the dev run of epoch $ep failed; the same command repeats it"; }
+  dev_run "$R/merged_ep$ep" "$NAME-ep$ep" "$R/dev_ep$ep.jsonl" ${DEV_FLAGS:-} || { tail -5 "$LOG"; stop_here "the dev run of epoch $ep failed; the same command repeats it"; }
+  mend "$R/merged_ep$ep" "$NAME-ep$ep" "$R/dev_ep$ep.jsonl" || { tail -5 "$LOG"; stop_here "attempts of epoch $ep were lost for good; the same command repeats the dev run"; }
   stop_vllm; touch "$R/dev_ep$ep.jsonl.done"
   rm -rf "$R/merged_ep$ep"        # 8 GB; serving/merge_adapter.py makes it again from the adapter
 done
 stats dev "$POOL" "$R"/dev_ep*.jsonl
-best=$("$PY" ops/lib/sft_stats.py best "$R"/dev_ep*.jsonl) && ln -sfn "${best#dev_}" "$R/run/selected" || stop_here "no epoch could be chosen"
-note "chosen: ${best#dev_}, the highest task success on dev (docs/sft-training.md, section 3); adapter: $R/run/selected"
+# the same rule as in ops/rl_run.sh
+case "$VARIANT" in react_*|outcome_only) WITHIN=0 rule="the highest task success on dev" ;; *) WITHIN=0.01 rule="the highest reward among the epochs at most 1 point below the best task success on dev" ;; esac
+best=$("$PY" ops/lib/sft_stats.py best --within "$WITHIN" "$R"/dev_ep*.jsonl) && ln -sfn "${best#dev_}" "$R/run/selected" || stop_here "no epoch could be chosen"
+note "chosen: ${best#dev_}, $rule (docs/sft-training.md, section 3); adapter: $R/run/selected"
 note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"

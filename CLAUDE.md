@@ -16,7 +16,7 @@ It compares SFT, RL and SFT→RL plus two ablations under equal conditions, in a
 - `agent_format/`: the output format of the target behaviour (O1): spec, the one system-prompt builder for every condition and model, the trace parser. Spec: `docs/agent-format.md`. `harness.py`: optional aids around the loop and their selection, spec `docs/harness-selection.md`.
 - `evaluation/`: the check on dev that the task pool is neither too easy nor too hard (`calibration.py`), the deterministic verifier (`trajectory_reward.py`), the step-by-step scoring of the checks (`check_scoring.py`, spec: `docs/check-scoring.md`), the metrics, the LM judge and the report (`metrics/`, spec: `docs/metrics.md`), the GRPO reward seam, eval reports, benchmark harnesses (`benchmarks/bfcl`, `benchmarks/tau2`).
 - `data_pipeline/`: training data; `build_sft_variants.py` selects the SFT data of every variant from one teacher run (spec: `docs/training-data.md`).
-- `training_pipeline/`: SFT (LoRA, multi-turn collator) and GRPO on verl.
+- `training_pipeline/`: SFT (LoRA, multi-turn collator) and RL (own GRPO loop, spec: `docs/rl-training.md`; the `grpo_*` files are the unused older verl version).
 - `ops/`: the scripts that launch generation, training and evaluation; they are the source of truth for how runs were started.
 - `config/`: pipeline and GRPO configs. `tests/`: pytest suite, CPU only. `docker/`: images (originally built for the GB10) plus a CPU override.
 - `data/`: gitignored, except the committed frozen GTFS snapshot. It lives on Marius's GPU machines (cloud cluster, H100); scripts take data paths as arguments.
