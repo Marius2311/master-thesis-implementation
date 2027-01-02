@@ -14,7 +14,7 @@
 #   cat /data/msc/sft/status.txt           what it does right now
 #   cat /data/msc/sft/summary_test.txt     send this back (train: summary_<variant>_s<seed>.txt)
 # Env: SFT_DATA (folder with <variant>_train.jsonl; train: $B/fill/final/sft, test: $B/night/sft_full/sft), VARIANT (full | outcome_only | react_twins | react_clean),
-#   SEED (42), EPOCHS (3), POOL (dev tasks; train: $B/fill/pool_0, test: $B/night/pool_full), OUT ($B/sft), PORT
+#   SEED (42), EPOCHS (3), TAG (added to the name of the run), EVAL_EPOCHS ("1 2 3": the epochs that run on dev and can be chosen; default all), POOL (dev tasks; train: $B/fill/pool_0, test: $B/night/pool_full), OUT ($B/sft), PORT
 # The checkpoint is chosen on dev, never on test.
 # =============================================================================
 set -uo pipefail
@@ -30,7 +30,7 @@ export PYTHONPATH=$PWD LOGURU_LEVEL=ERROR PYTHONUNBUFFERED=1 TOKENIZERS_PARALLEL
 export XDG_CACHE_HOME=$OUT/cache PIP_CACHE_DIR=$OUT/cache/pip HF_DATASETS_CACHE=$OUT/cache/datasets TMPDIR=$OUT/tmp
 export no_proxy="localhost,127.0.0.1${no_proxy:+,$no_proxy}"; export NO_PROXY=$no_proxy
 mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
-NAME=$MODE; [ "$MODE" = train ] && NAME=${VARIANT}_s$SEED
+NAME=$MODE; [ "$MODE" = train ] && NAME=$VARIANT${TAG:-}_s$SEED
 SUM=$OUT/summary_$NAME.txt LOG=$OUT/$NAME.log
 exec 9>"$OUT/.lock_$MODE"
 flock -n 9 || { echo "already active, see $OUT/status.txt"; exit 1; }
@@ -222,7 +222,8 @@ if [ ! -f "$R/run/done" ]; then
   [ -f "$R/run/done" ] || train "$R/run" "${real[@]}" || { tail -5 "$LOG"; stop_here "the training failed; the same command continues"; }
 fi
 stats step "$R/run"
-for ep in $(seq "$EPOCHS"); do
+EVAL_EPOCHS=${EVAL_EPOCHS:-$(seq "$EPOCHS")}
+for ep in $EVAL_EPOCHS; do
   [ -f "$R/dev_ep$ep.jsonl.done" ] && continue
   say "epoch $ep on all dev tasks"
   merge "$R/run/ep$ep" "$R/merged_ep$ep" || { tail -5 "$LOG"; stop_here "merging epoch $ep failed"; }
@@ -237,4 +238,7 @@ stats dev "$POOL" "$R"/dev_ep*.jsonl
 case "$VARIANT" in react_*|outcome_only) WITHIN=0 rule="the highest task success on dev" ;; *) WITHIN=0.01 rule="the highest reward among the epochs at most 1 point below the best task success on dev" ;; esac
 best=$("$PY" ops/lib/sft_stats.py best --within "$WITHIN" "$R"/dev_ep*.jsonl) && ln -sfn "${best#dev_}" "$R/run/selected" || stop_here "no epoch could be chosen"
 note "chosen: ${best#dev_}, $rule (docs/sft-training.md, section 3); adapter: $R/run/selected"
+for ep in $(seq "$EPOCHS"); do      # an adapter that no dev run has measured can never be chosen
+  case " $(echo $EVAL_EPOCHS) " in *" $ep "*) ;; *) rm -rf "$R/run/ep$ep" ;; esac
+done
 note "finished $(date '+%d %b %H:%M')"; say "ALL DONE, send back $SUM"
